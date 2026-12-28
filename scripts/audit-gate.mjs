@@ -240,6 +240,94 @@ assert(
   "Both platforms: require >=2 core-auth 401 failures and never invalidate on quota action or arbitrary /api/* errors"
 );
 
+// 12. PoC dedicated group-chat WebView invariants (friendfish/muse-switcher#1, default off)
+assert(
+  macApp.includes('ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_GROUP_WEBVIEW"] == "1"'),
+  "macOS AppController: PoC group WebView flag is env-gated and default off"
+);
+assert(
+  macApp.includes("POC_GROUP_WEBVIEW_ENABLED ? groupPool[accountId] : warmPool[accountId]"),
+  "macOS AppController: groupTurnView resolves to groupPool only when PoC flag is on (no main-view fallback)"
+);
+assert(
+  macApp.includes("entry = try ensureGroupView(member.key.id)"),
+  "macOS AppController: group turn entry swaps to dedicated group view under PoC flag"
+);
+assert(
+  macApp.includes("guard let entry = groupTurnView(forAccountId: accId) else { continue }") &&
+    macApp.includes("let entry = groupTurnView(forAccountId: sender.id)") &&
+    macApp.includes("let prevEntry = groupTurnView(forAccountId: prevSender.id)") &&
+    macApp.includes("let wv = groupTurnView(forAccountId: member.key.id)?.webView") &&
+    !macApp.includes("warmPool[sender.id]") &&
+    !macApp.includes("warmPool[prevSender.id]") &&
+    !macApp.includes("warmPool[member.key.id]?.webView"),
+  "macOS AppController: group stop/skip/reroute/capture bypasses resolve via groupTurnView, never warmPool directly"
+);
+assert(
+  (macApp.match(/if role == \.group \{/g) || []).length === 4,
+  "macOS AppController: WarmMuseView group-role gates present in didFinish, process-terminate and navigation-error paths"
+);
+const ensureGroupBody = macApp.slice(
+  macApp.indexOf("private func ensureGroupView"),
+  macApp.indexOf("private func scheduleGroupViewIdleRelease")
+);
+assert(
+  ensureGroupBody.includes("role: .group") &&
+    !ensureGroupBody.includes("releaseSameProxyPeers") &&
+    !ensureGroupBody.includes("ensureAccountView"),
+  "macOS AppController: ensureGroupView creates a .group view without warm-pool eviction or main-view creation"
+);
+assert(
+  macApp.includes("if POC_GROUP_WEBVIEW_ENABLED && !entry.ready {") &&
+    macApp.includes("群聊专用视图未就绪（PoC），已阻止发送以免污染主聊天，请重试"),
+  "macOS AppController: PoC group view not-ready fails closed instead of sending via main chat"
+);
+
+assert(
+  macApp.includes("for entry in groupPool.values { await syncPluginsToView(entry) }"),
+  "macOS AppController: plugin sync (auto-approve toggle) reaches dedicated group views"
+);
+assert(
+  macApp.includes("strictGuard: pocMuseMember") &&
+    macApp.includes("cancelJobIds: [info.jobId]") &&
+    macApp.includes("invalidateAccountSession(id)") &&
+    macApp.includes("let maybeSubmitted"),
+  "macOS AppController: PoC strict send guard, pending-job cancellation and session invalidation wired"
+);
+const macScriptsGuard = read("macos/Sources/MuseScripts.swift");
+assert(
+  macScriptsGuard.includes("window.__museCancelGroupJobs") &&
+    macScriptsGuard.includes("submitBlockedReason") &&
+    macScriptsGuard.includes("jobRec.submitted = true") &&
+    macScriptsGuard.includes("wrong_host") &&
+    macScriptsGuard.includes("route_changed"),
+  "macOS MuseScripts: strict guard revokes pending submits and submits at most once per job"
+);
+
+assert(
+  macApp.includes("guard POC_GROUP_WEBVIEW_ENABLED else { return }") &&
+    macApp.includes('#"^/(thread|c|chat|s)/(new|new-chat|new_chat|create|draft)(/|$)"#') &&
+    macApp.includes('m.status == "queued" || m.status == "sending" || m.status == "streaming"'),
+  "macOS AppController: session invalidation marking is PoC-gated, placeholder path exact, targeted stop status-guarded"
+);
+
+assert(
+  macApp.includes("info.msgGen == (messageTurnGen[messageId] ?? 0)") &&
+    macApp.includes("expectedMsgGen: job.msgGen") &&
+    macApp.includes("expectedMsgGen: wj.msgGen"),
+  "macOS AppController: dispatch carries enqueue msgGen, targeted stop verifies job generation"
+);
+
+assert(
+  macApp.includes("clickStopButton: false") && macScriptsGuard.includes("remote_stop_unproven"),
+  "macOS PoC stop is fail-closed: revokes pending jobs, never clicks page stop button (P05)"
+);
+
+assert(
+  macScriptsGuard.includes("const urlOnlyOk = urlMatch === true && !job.strictGuard;"),
+  "macOS PoC poll sampling requires new user-turn evidence, same-path URL alone never captures previous reply"
+);
+
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);
 if (errors.length > 0) {
   for (const e of errors) console.error("  " + e);
