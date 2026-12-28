@@ -11,6 +11,7 @@ struct GroupSession {
 
   private(set) var generation = 0
   private(set) var awaitingRecovery = false
+  private(set) var pendingLoginVerification = false
 
   func source(view: AnyObject, document: UUID) -> Source {
     Source(view: ObjectIdentifier(view), document: document, generation: generation)
@@ -20,13 +21,38 @@ struct GroupSession {
     case expiry, configuration, replacement
   }
 
-  /// A configuration edit revokes independently, but can't prove a login.
-  /// Changed login data needs verification even after a previously healthy session.
+  /// A configuration edit revokes independently, while preserving any pending
+  /// imported-login verification onto the new generation.
   mutating func revoke(_ change: Change) -> Bool {
-    if change == .expiry && awaitingRecovery { return false }
+    if change == .expiry && awaitingRecovery {
+      pendingLoginVerification = false
+      return false
+    }
     generation += 1
-    if change != .configuration { awaitingRecovery = true }
+    switch change {
+    case .expiry:
+      awaitingRecovery = true
+      pendingLoginVerification = false
+    case .replacement:
+      awaitingRecovery = true
+      pendingLoginVerification = false
+    case .configuration:
+      break
+    }
     return true
+  }
+
+  /// Marks that new login cookies were actually written during the current
+  /// awaiting-recovery episode, so cold checks, refreshes, and proxy/timezone
+  /// edits continue verifying it until confirmed or proven expired.
+  mutating func noteLoginDataWritten() {
+    if awaitingRecovery {
+      pendingLoginVerification = true
+    }
+  }
+
+  mutating func clearPendingLoginVerification() {
+    pendingLoginVerification = false
   }
 
   /// Retire only outstanding turns of this account, including jobs which
@@ -53,11 +79,27 @@ struct GroupSession {
   mutating func recover(started: Source, current: Source?, verified: Bool) -> Bool {
     guard awaitingRecovery, verified, started.generation == generation, started == current else { return false }
     awaitingRecovery = false
+    pendingLoginVerification = false
     return true
   }
 
   func isAccountEligible(authState: String, hasPageError: Bool) -> Bool {
     !awaitingRecovery && authState != "logged_out" && !hasPageError
+  }
+
+  /// Verifies that a Muse member still matches the account generation captured
+  /// when the user initiated the dispatch and remains eligible for new stages.
+  static func isMuseDispatchValid(
+    accountId: String,
+    dispatchGenerations: [String: Int],
+    sessions: [String: GroupSession],
+    authState: String,
+    hasPageError: Bool
+  ) -> Bool {
+    guard let expectedGen = dispatchGenerations[accountId] else { return false }
+    let session = sessions[accountId] ?? GroupSession()
+    guard session.generation == expectedGen else { return false }
+    return session.isAccountEligible(authState: authState, hasPageError: hasPageError)
   }
 
   // MARK: - Explicit Stop Action & Receipt State Machine
@@ -224,32 +266,95 @@ struct GroupSession {
 
     private var order: [String] = []
     private var byAccount: [String: Ticket] = [:]
+    private var inFlight: [String: Ticket] = [:]
+    private var cooldowns: [String: (generation: Int, notBefore: ContinuousClock.Instant)] = [:]
     private(set) var draining = false
 
-    var isEmpty: Bool { byAccount.isEmpty }
+    var isEmpty: Bool { byAccount.isEmpty && inFlight.isEmpty }
 
     func ticket(for accountId: String) -> Ticket? {
-      byAccount[accountId]
+      byAccount[accountId] ?? inFlight[accountId]
+    }
+
+    func isInFlight(accountId: String, generation: Int? = nil) -> Bool {
+      guard let active = inFlight[accountId] else { return false }
+      return generation == nil || active.generation == generation
     }
 
     /// Enqueues or supersedes an account's cold recovery check by generation.
+    /// Coalesces with both queued and currently executing checks of the same
+    /// (or newer) generation, and preserves any active same-generation cooldown.
     @discardableResult
     mutating func enqueue(accountId: String, generation: Int, now: ContinuousClock.Instant = .now) -> Bool {
+      if let active = inFlight[accountId] {
+        guard generation > active.generation else { return false }
+        inFlight.removeValue(forKey: accountId)
+      }
       if let existing = byAccount[accountId] {
         guard generation > existing.generation else { return false }
+        cooldowns.removeValue(forKey: accountId)
         byAccount[accountId] = Ticket(accountId: accountId, generation: generation, attempt: 0, notBefore: now)
         return true
       }
-      order.append(accountId)
-      byAccount[accountId] = Ticket(accountId: accountId, generation: generation, attempt: 0, notBefore: now)
+      let effectiveNotBefore: ContinuousClock.Instant
+      if let cd = cooldowns[accountId] {
+        if cd.generation == generation {
+          effectiveNotBefore = cd.notBefore > now ? cd.notBefore : now
+        } else if generation < cd.generation {
+          return false
+        } else {
+          cooldowns.removeValue(forKey: accountId)
+          effectiveNotBefore = now
+        }
+      } else {
+        effectiveNotBefore = now
+      }
+      if !order.contains(accountId) {
+        order.append(accountId)
+      }
+      byAccount[accountId] = Ticket(
+        accountId: accountId,
+        generation: generation,
+        attempt: 0,
+        notBefore: effectiveNotBefore
+      )
       return true
     }
 
     mutating func discard(accountId: String, throughGeneration: Int? = nil) {
-      guard let existing = byAccount[accountId] else { return }
-      if let maxGen = throughGeneration, existing.generation > maxGen { return }
-      byAccount.removeValue(forKey: accountId)
-      order.removeAll { $0 == accountId }
+      if let active = inFlight[accountId] {
+        if throughGeneration == nil || active.generation <= throughGeneration! {
+          inFlight.removeValue(forKey: accountId)
+        }
+      }
+      if let cd = cooldowns[accountId] {
+        if throughGeneration == nil || cd.generation <= throughGeneration! {
+          cooldowns.removeValue(forKey: accountId)
+        }
+      }
+      if let existing = byAccount[accountId] {
+        if let maxGen = throughGeneration, existing.generation > maxGen { return }
+        byAccount.removeValue(forKey: accountId)
+        order.removeAll { $0 == accountId }
+      }
+    }
+
+    mutating func finishInFlight(
+      _ ticket: Ticket,
+      cooldownUntil: ContinuousClock.Instant? = nil
+    ) {
+      if let cooldownUntil {
+        if let cur = cooldowns[ticket.accountId], cur.generation == ticket.generation {
+          if cooldownUntil > cur.notBefore {
+            cooldowns[ticket.accountId] = (ticket.generation, cooldownUntil)
+          }
+        } else if cooldowns[ticket.accountId] == nil || cooldowns[ticket.accountId]!.generation <= ticket.generation {
+          cooldowns[ticket.accountId] = (ticket.generation, cooldownUntil)
+        }
+      }
+      if inFlight[ticket.accountId] == ticket {
+        inFlight.removeValue(forKey: ticket.accountId)
+      }
     }
 
     mutating func beginDrain() -> Bool {
@@ -291,6 +396,7 @@ struct GroupSession {
 
       if let id = chosenId, let t = byAccount.removeValue(forKey: id) {
         order.removeAll { $0 == id }
+        inFlight[id] = t
         return .run(t)
       }
       if let deadline = earliestWait {
@@ -309,13 +415,28 @@ struct GroupSession {
       stillAwaitingRecovery: Bool,
       hasWarmView: Bool
     ) -> Bool {
+      if inFlight[ticket.accountId] == ticket {
+        inFlight.removeValue(forKey: ticket.accountId)
+      }
+      if currentGeneration == ticket.generation {
+        if let cur = cooldowns[ticket.accountId], cur.generation == ticket.generation {
+          if retryAt > cur.notBefore {
+            cooldowns[ticket.accountId] = (ticket.generation, retryAt)
+          }
+        } else {
+          cooldowns[ticket.accountId] = (ticket.generation, retryAt)
+        }
+      }
       guard stillAwaitingRecovery, !hasWarmView,
             currentGeneration == ticket.generation,
             ticket.attempt + 1 < Self.maxAttempts,
-            byAccount[ticket.accountId] == nil else {
+            byAccount[ticket.accountId] == nil,
+            inFlight[ticket.accountId] == nil else {
         return false
       }
-      order.append(ticket.accountId)
+      if !order.contains(ticket.accountId) {
+        order.append(ticket.accountId)
+      }
       byAccount[ticket.accountId] = Ticket(
         accountId: ticket.accountId,
         generation: ticket.generation,

@@ -664,7 +664,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private var coldObservers: [String: GroupSessionObserver] = [:]
   private var coldRecoveryQueue = GroupSession.RecoveryQueue()
   private var coldRecoveryWaitTask: Task<Void, Never>?
-  private var pendingColdLoginGen: [String: Int] = [:]
   // PoC: per-message group job identity so skip/reroute/stop revoke only the
   // corresponding job and verify view/session/route before clicking stop.
   private struct GroupJobInfo {
@@ -1727,7 +1726,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       entry.webView.removeFromSuperview()
       if POC_GROUP_WEBVIEW_ENABLED, !isQuitting,
          groupSessions[accountId]?.awaitingRecovery == true,
-         pendingColdLoginGen[accountId] == generation(accountId) {
+         groupSessions[accountId]?.pendingLoginVerification == true {
         enqueueColdRecovery(accountId: accountId, generation: generation(accountId))
       }
     }
@@ -1787,7 +1786,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           groupSessions[id]?.recover(started: started, current: current, verified: true) == true else {
       return .failed
     }
-    pendingColdLoginGen.removeValue(forKey: id)
     discardColdRecovery(accountId: id, throughGeneration: started.generation)
     target.observer.renewBinding()
     store.accounts[idx].authState = "authenticated"
@@ -1826,7 +1824,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let previous = generation(accountId)
     guard groupSessions[accountId, default: GroupSession()].revoke(POC_GROUP_WEBVIEW_ENABLED ? change : .configuration) else {
       if POC_GROUP_WEBVIEW_ENABLED && change == .expiry {
-        pendingColdLoginGen.removeValue(forKey: accountId)
         discardColdRecovery(accountId: accountId, throughGeneration: previous)
       }
       return
@@ -1844,7 +1841,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     if change != .configuration {
       typedEmailHints.removeValue(forKey: accountId)
       metaEmailProbedAtMs.removeValue(forKey: accountId)
-      pendingColdLoginGen.removeValue(forKey: accountId)
     }
     if change == .expiry {
       discardColdRecovery(accountId: accountId, throughGeneration: generation(accountId))
@@ -2384,7 +2380,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   private func enqueueColdRecovery(accountId: String, generation: Int) {
     guard POC_GROUP_WEBVIEW_ENABLED else { return }
-    pendingColdLoginGen[accountId] = generation
     if coldRecoveryQueue.enqueue(accountId: accountId, generation: generation) {
       coldRecoveryWaitTask?.cancel()
       coldRecoveryWaitTask = nil
@@ -2417,8 +2412,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           await self.runColdRecoveryTicket(ticket)
           try? await Task.sleep(nanoseconds: 400_000_000)
         case .waitUntil(let deadline):
-          let waiter = Task {
-            try? await ContinuousClock().sleep(until: deadline)
+          let waiter = Task<Void, Never> {
+            _ = try? await ContinuousClock().sleep(until: deadline)
           }
           self.coldRecoveryWaitTask = waiter
           await waiter.value
@@ -2433,6 +2428,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   /// takeover, or generation change; schedules a bounded retry after the
   /// observer's 15s cooldown on transient failures instead of spinning against the lock.
   private func runColdRecoveryTicket(_ ticket: GroupSession.RecoveryQueue.Ticket) async {
+    defer { coldRecoveryQueue.finishInFlight(ticket) }
     let accountId = ticket.accountId
     guard POC_GROUP_WEBVIEW_ENABLED, !isQuitting,
           warmPool[accountId] == nil,
@@ -2487,7 +2483,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       if isQuitting || warmPool[accountId] != nil || generation(accountId) != ticket.generation { return }
       if coldObservers[accountId]?.view !== tempWv { return }
       if observer.sawExpiry {
-        pendingColdLoginGen.removeValue(forKey: accountId)
+        groupSessions[accountId]?.clearPendingLoginVerification()
         if let idx = store.accounts.firstIndex(where: { $0.id == accountId }),
            store.accounts[idx].authState != "logged_out" {
           store.accounts[idx].authState = "logged_out"
@@ -2501,7 +2497,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         return
       }
       if observer.sawExpiry {
-        pendingColdLoginGen.removeValue(forKey: accountId)
+        groupSessions[accountId]?.clearPendingLoginVerification()
         if let idx = store.accounts.firstIndex(where: { $0.id == accountId }),
            store.accounts[idx].authState != "logged_out" {
           store.accounts[idx].authState = "logged_out"
@@ -2520,16 +2516,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     }
 
     let deadline = retryDeadline ?? ContinuousClock.now.advanced(by: .seconds(15))
-    let scheduled = coldRecoveryQueue.scheduleRetry(
+    _ = coldRecoveryQueue.scheduleRetry(
       for: ticket,
       retryAt: deadline,
       currentGeneration: generation(accountId),
       stillAwaitingRecovery: groupSessions[accountId]?.awaitingRecovery == true,
       hasWarmView: warmPool[accountId] != nil
     )
-    if !scheduled && generation(accountId) == ticket.generation {
-      pendingColdLoginGen.removeValue(forKey: accountId)
-    }
   }
 
   /// Syncs a cold (not in warmPool) Muse account via a short-lived off-screen hidden WKWebView
@@ -2626,7 +2619,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       try? await Task.sleep(nanoseconds: 600_000_000)
     }
     if includeCold && POC_GROUP_WEBVIEW_ENABLED {
-      for acc in store.accounts where warmPool[acc.id] == nil && groupSessions[acc.id]?.awaitingRecovery == true && (acc.authState != "logged_out" || pendingColdLoginGen[acc.id] == generation(acc.id)) {
+      for acc in store.accounts where warmPool[acc.id] == nil && groupSessions[acc.id]?.awaitingRecovery == true {
         enqueueColdRecovery(accountId: acc.id, generation: generation(acc.id))
       }
     }
@@ -3221,7 +3214,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       store.accounts.append(rec)
       if POC_GROUP_WEBVIEW_ENABLED && !cookies.isEmpty {
         _ = groupSessions[id, default: GroupSession()].revoke(.replacement)
-        pendingColdLoginGen[id] = generation(id)
+        groupSessions[id]?.noteLoginDataWritten()
       }
       activeAccountId = id
       store.lastActiveAccountId = id
@@ -3305,18 +3298,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
       if let importedCookies {
         if POC_GROUP_WEBVIEW_ENABLED {
-          pendingColdLoginGen[id] = generation(id)
+          groupSessions[id]?.noteLoginDataWritten()
         }
         metaEmailProbedAtMs.removeValue(forKey: id)
         _ = try await ensureAccountView(id, foreground: activeAccountId == id, initialCookies: importedCookies, clearBeforeImport: true)
         if store.accounts.first(where: { $0.id == id })?.email == nil {
           scheduleSilentMetaEmailProbe(accountId: id, cookies: importedCookies)
         }
-      } else if needsRecreate, let old = warmPool.removeValue(forKey: id) {
-        old.sessionObserver?.detach()
-        old.webView.removeFromSuperview()
+      } else if needsRecreate {
+        if let old = warmPool.removeValue(forKey: id) {
+          old.sessionObserver?.detach()
+          old.suspendTask?.cancel()
+          old.suspendTask = nil
+          old.webView.stopLoading()
+          old.webView.removeFromSuperview()
+        }
         if activeAccountId == id || splitSecondaryAccountId == id {
           _ = try await ensureAccountView(id, foreground: true)
+        } else if POC_GROUP_WEBVIEW_ENABLED,
+                  warmPool[id] == nil,
+                  groupSessions[id]?.pendingLoginVerification == true {
+          // Proxy/timezone change took effect on store.accounts[idx]: migrate
+          // unverified imported login data onto the new generation immediately.
+          enqueueColdRecovery(accountId: id, generation: generation(id))
         }
       }
       return try toJsonObj(persistAndEmit())
@@ -3330,7 +3334,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         entry.webView.removeFromSuperview()
       }
       invalidateAccountSession(id)
-      pendingColdLoginGen.removeValue(forKey: id)
       discardColdRecovery(accountId: id)
       groupSessions.removeValue(forKey: id)
       typedEmailHints.removeValue(forKey: id)
@@ -3371,7 +3374,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let uuid = deterministicDataStoreUUID(for: id)
       let ds = warmPool[id]?.dataStore ?? WKWebsiteDataStore(forIdentifier: uuid)
       invalidateAccountSession(id, change: .replacement)
-      pendingColdLoginGen.removeValue(forKey: id)
       discardColdRecovery(accountId: id)
       let clearing = generation(id)
       if POC_GROUP_WEBVIEW_ENABLED { removeWarmEntry(id) }
@@ -4872,7 +4874,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             }
             let n = await writeCookies(item.cookies, toAccountId: id)
             if POC_GROUP_WEBVIEW_ENABLED && n > 0 {
-              pendingColdLoginGen[id] = generation(id)
+              groupSessions[id]?.noteLoginDataWritten()
               if warmPool[id] == nil {
                 enqueueColdRecovery(accountId: id, generation: generation(id))
               }
@@ -5227,6 +5229,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     return "[引用「\(who.isEmpty ? "历史消息" : who)」的发言]\n\(snip)\n\n\(text)"
   }
 
+  private func captureDispatchAccountGenerations() -> [String: Int] {
+    Dictionary(uniqueKeysWithValues: store.accounts.map { ($0.id, generation($0.id)) })
+  }
+
+  private func isMemberValidForDispatch(_ key: MemberKey, dispatchAccountGens: [String: Int]) -> Bool {
+    guard POC_GROUP_WEBVIEW_ENABLED, key.kind == "muse" else { return true }
+    guard let acc = store.accounts.first(where: { $0.id == key.id }) else { return false }
+    return GroupSession.isMuseDispatchValid(
+      accountId: key.id,
+      dispatchGenerations: dispatchAccountGens,
+      sessions: groupSessions,
+      authState: acc.authState,
+      hasPageError: accountErrors[key.id] != nil
+    )
+  }
+
   private func sendGroupMessage(
     groupId: String,
     content: String,
@@ -5247,6 +5265,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
       throw AppError(awaiting ? "当前群聊账号正在校验新会话或等待登录恢复，请稍候或在主视图确认登录" : "当前群聊没有可用的在线成员")
     }
+    let dispatchAccountGens = captureDispatchAccountGenerations()
     let totalRounds = g.workflowMode == "a2a_relay" ? 1 : max(1, min(5, rawRounds))
     let cleanQuote: GroupQuoteRef? = rawQuote.flatMap { q in
       let snip = String(q.snippet.trimmingCharacters(in: .whitespacesAndNewlines).prefix(320))
@@ -5314,17 +5333,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     if g.workflowMode == "commander" && jobs.count >= 2 {
       trackGroupTask(groupId: groupId) { [weak self] in
         guard let self else { return }
-        let round1Replies = await self.runCommanderPipeline(groupId: groupId, rawContent: promptText, jobs: jobs, attachments: attachments, expectedGen: runGen)
+        let round1Replies = await self.runCommanderPipeline(groupId: groupId, rawContent: promptText, jobs: jobs, attachments: attachments, expectedGen: runGen, dispatchAccountGens: dispatchAccountGens)
         if totalRounds >= 2 && !round1Replies.isEmpty && !self.isGroupRunCancelled(groupId, expectedGen: runGen) {
-          await self.runExtraDiscussionRounds(groupId: groupId, rawContent: promptText, participants: jobs.map { ($0.member, $0.autoCh) }, initialReplies: round1Replies, totalRounds: totalRounds, expectedGen: runGen)
+          await self.runExtraDiscussionRounds(groupId: groupId, rawContent: promptText, participants: jobs.map { ($0.member, $0.autoCh) }, initialReplies: round1Replies, totalRounds: totalRounds, expectedGen: runGen, dispatchAccountGens: dispatchAccountGens)
         }
       }
     } else if g.workflowMode == "review" && jobs.count >= 2 {
       trackGroupTask(groupId: groupId) { [weak self] in
         guard let self else { return }
-        let round1Replies = await self.runReviewPipeline(groupId: groupId, rawContent: promptText, jobs: jobs, attachments: attachments, expectedGen: runGen)
+        let round1Replies = await self.runReviewPipeline(groupId: groupId, rawContent: promptText, jobs: jobs, attachments: attachments, expectedGen: runGen, dispatchAccountGens: dispatchAccountGens)
         if totalRounds >= 2 && !round1Replies.isEmpty && !self.isGroupRunCancelled(groupId, expectedGen: runGen) {
-          await self.runExtraDiscussionRounds(groupId: groupId, rawContent: promptText, participants: jobs.map { ($0.member, $0.autoCh) }, initialReplies: round1Replies, totalRounds: totalRounds, expectedGen: runGen)
+          await self.runExtraDiscussionRounds(groupId: groupId, rawContent: promptText, participants: jobs.map { ($0.member, $0.autoCh) }, initialReplies: round1Replies, totalRounds: totalRounds, expectedGen: runGen, dispatchAccountGens: dispatchAccountGens)
         }
       }
     } else if g.workflowMode == "a2a_relay" {
@@ -5337,7 +5356,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         trackGroupTask(groupId: groupId) { [weak self] in
           guard let self else { return }
           defer { if job.member.key.kind == "muse" { self.releaseGroupMember(job.member.key.keyId) } }
-          await self.runA2aChain(groupId: groupId, member: job.member, msgId: job.msgId, rawContent: promptText, hopDepth: 0, visited: visited, autoCh: job.autoCh, attachments: attachments, expectedGen: runGen, expectedMsgGen: job.msgGen)
+          await self.runA2aChain(groupId: groupId, member: job.member, msgId: job.msgId, rawContent: promptText, hopDepth: 0, visited: visited, autoCh: job.autoCh, attachments: attachments, expectedGen: runGen, expectedMsgGen: job.msgGen, dispatchAccountGens: dispatchAccountGens)
         }
       }
     } else {
@@ -5368,7 +5387,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                 try? await Task.sleep(nanoseconds: job.delayMs * 1_000_000)
                 if self.isGroupRunCancelled(groupId, expectedGen: runGen) { return nil }
               }
-              if let res = await self.runMemberTurnWithFailover(groupId: groupId, member: job.member, msgId: job.msgId, rawContent: promptText, stageInstr: nil, hopDepth: 0, autoCh: job.autoCh, attachments: attachments, expectedGen: runGen, expectedMsgGen: job.msgGen) {
+              if let res = await self.runMemberTurnWithFailover(groupId: groupId, member: job.member, msgId: job.msgId, rawContent: promptText, stageInstr: nil, hopDepth: 0, autoCh: job.autoCh, attachments: attachments, expectedGen: runGen, expectedMsgGen: job.msgGen, dispatchAccountGens: dispatchAccountGens) {
                 return (res.member.alias, res.reply)
               }
               return nil
@@ -5379,7 +5398,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           }
         }
         if totalRounds >= 2 && !round1Replies.isEmpty && !self.isGroupRunCancelled(groupId, expectedGen: runGen) {
-          await self.runExtraDiscussionRounds(groupId: groupId, rawContent: promptText, participants: jobs.map { ($0.member, $0.autoCh) }, initialReplies: round1Replies, totalRounds: totalRounds, expectedGen: runGen)
+          await self.runExtraDiscussionRounds(groupId: groupId, rawContent: promptText, participants: jobs.map { ($0.member, $0.autoCh) }, initialReplies: round1Replies, totalRounds: totalRounds, expectedGen: runGen, dispatchAccountGens: dispatchAccountGens)
         }
       }
     }
@@ -5414,9 +5433,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     }
     let snap = persistAndEmit()
     let runGen = groupRunGen[groupId] ?? 0
+    let dispatchAccountGens = captureDispatchAccountGenerations()
     trackGroupTask(groupId: groupId) { [weak self] in
       guard let self else { return }
-      _ = await self.runMemberTurnWithFailover(groupId: groupId, member: EligibleMember(key: sender, alias: alias), msgId: messageId, rawContent: promptText, stageInstr: nil, hopDepth: 0, autoCh: autoCh, attachments: attachments, expectedGen: runGen, expectedMsgGen: nextMsgGen)
+      _ = await self.runMemberTurnWithFailover(groupId: groupId, member: EligibleMember(key: sender, alias: alias), msgId: messageId, rawContent: promptText, stageInstr: nil, hopDepth: 0, autoCh: autoCh, attachments: attachments, expectedGen: runGen, expectedMsgGen: nextMsgGen, dispatchAccountGens: dispatchAccountGens)
     }
     return snap
   }
@@ -5480,9 +5500,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       prevEntry.webView.evaluateJavaScript(stopJs, completionHandler: nil)
     }
     let runGen = groupRunGen[groupId] ?? 0
+    let dispatchAccountGens = captureDispatchAccountGenerations()
     trackGroupTask(groupId: groupId) { [weak self] in
       guard let self else { return }
-      _ = await self.runMemberTurnWithFailover(groupId: groupId, member: EligibleMember(key: newKey, alias: targetAcc.alias), msgId: messageId, rawContent: promptText, stageInstr: nil, hopDepth: 0, autoCh: "muse", attachments: attachments, expectedGen: runGen, expectedMsgGen: nextMsgGen)
+      _ = await self.runMemberTurnWithFailover(groupId: groupId, member: EligibleMember(key: newKey, alias: targetAcc.alias), msgId: messageId, rawContent: promptText, stageInstr: nil, hopDepth: 0, autoCh: "muse", attachments: attachments, expectedGen: runGen, expectedMsgGen: nextMsgGen, dispatchAccountGens: dispatchAccountGens)
     }
     return snap
   }
@@ -5504,7 +5525,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     rawContent: String,
     jobs: [(member: EligibleMember, msgId: String, autoCh: String?, msgGen: Int)],
     attachments: [GroupChatAttachment],
-    expectedGen: Int
+    expectedGen: Int,
+    dispatchAccountGens: [String: Int]
   ) async -> [(String, String)] {
     let commanderJob = jobs[0]
     let workerJobs = Array(jobs.dropFirst())
@@ -5527,7 +5549,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       autoCh: commanderJob.autoCh,
       attachments: attachments,
       expectedGen: expectedGen,
-      expectedMsgGen: commanderJob.msgGen
+      expectedMsgGen: commanderJob.msgGen,
+      dispatchAccountGens: dispatchAccountGens
     ) else {
       if !isGroupRunCancelled(groupId, expectedGen: expectedGen) {
         for rest in workerJobs {
@@ -5567,7 +5590,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             try? await Task.sleep(nanoseconds: staggerMs * 1_000_000)
             if self.isGroupRunCancelled(groupId, expectedGen: expectedGen) { return nil }
           }
-          if let res = await self.runMemberTurnWithFailover(groupId: groupId, member: wj.member, msgId: wj.msgId, rawContent: rawContent, stageInstr: execInstr, hopDepth: 0, autoCh: wj.autoCh, attachments: workerAttachments, expectedGen: expectedGen, expectedMsgGen: wj.msgGen) {
+          if let res = await self.runMemberTurnWithFailover(groupId: groupId, member: wj.member, msgId: wj.msgId, rawContent: rawContent, stageInstr: execInstr, hopDepth: 0, autoCh: wj.autoCh, attachments: workerAttachments, expectedGen: expectedGen, expectedMsgGen: wj.msgGen, dispatchAccountGens: dispatchAccountGens) {
             let genMedia = await self.captureRelayAttachments(from: res.member, expectedMsgId: wj.msgId)
             return (res.member.alias, res.reply, genMedia)
           }
@@ -5589,6 +5612,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
     var allReplies = [(planRes.member.alias, planRes.reply)] + workerResults
     guard !workerResults.isEmpty, !isGroupRunCancelled(groupId, expectedGen: expectedGen),
+          isMemberValidForDispatch(planRes.member.key, dispatchAccountGens: dispatchAccountGens),
           let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }) else {
       return allReplies
     }
@@ -5607,7 +5631,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       planText: planRes.reply,
       workerResults: workerResults
     )
-    if let synthRes = await runMemberTurnWithFailover(groupId: groupId, member: planRes.member, msgId: synthMsgId, rawContent: rawContent, stageInstr: synthInstr, hopDepth: 0, autoCh: commanderJob.autoCh, attachments: synthAttachments, expectedGen: expectedGen, expectedMsgGen: messageTurnGen[synthMsgId] ?? 0) {
+    if let synthRes = await runMemberTurnWithFailover(groupId: groupId, member: planRes.member, msgId: synthMsgId, rawContent: rawContent, stageInstr: synthInstr, hopDepth: 0, autoCh: commanderJob.autoCh, attachments: synthAttachments, expectedGen: expectedGen, expectedMsgGen: messageTurnGen[synthMsgId] ?? 0, dispatchAccountGens: dispatchAccountGens) {
       allReplies.append((synthRes.member.alias, synthRes.reply))
     }
     return allReplies
@@ -5619,16 +5643,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     participants: [(member: EligibleMember, autoCh: String?)],
     initialReplies: [(String, String)],
     totalRounds: Int,
-    expectedGen: Int
+    expectedGen: Int,
+    dispatchAccountGens: [String: Int]
   ) async {
     var prevReplies = initialReplies
     guard totalRounds >= 2, !participants.isEmpty else { return }
     for roundIdx in 2...totalRounds {
       guard !isGroupRunCancelled(groupId, expectedGen: expectedGen), !prevReplies.isEmpty else { break }
+      let activeParticipants = participants.filter {
+        isMemberValidForDispatch($0.member.key, dispatchAccountGens: dispatchAccountGens)
+      }
+      guard !activeParticipants.isEmpty else { break }
       guard let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }) else { break }
       var roundJobs: [(member: EligibleMember, msgId: String, autoCh: String?, msgGen: Int)] = []
       let baseTs = nowMs()
-      for (i, p) in participants.enumerated() {
+      for (i, p) in activeParticipants.enumerated() {
         let mid = UUID().uuidString.lowercased()
         store.groupChats[gIdx].messages.append(GroupChatMessage(
           id: mid, role: "assistant", sender: p.member.key, senderName: p.member.alias,
@@ -5648,7 +5677,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         for job in roundJobs {
           let instr = buildDiscussionRoundInstruction(roundIndex: roundIdx, totalRounds: totalRounds, memberAlias: job.member.alias, prevRoundReplies: prevReplies)
           tg.addTask { @MainActor in
-            if let res = await self.runMemberTurnWithFailover(groupId: groupId, member: job.member, msgId: job.msgId, rawContent: rawContent, stageInstr: instr, hopDepth: 0, autoCh: job.autoCh, attachments: [], expectedGen: expectedGen, expectedMsgGen: job.msgGen) {
+            if let res = await self.runMemberTurnWithFailover(groupId: groupId, member: job.member, msgId: job.msgId, rawContent: rawContent, stageInstr: instr, hopDepth: 0, autoCh: job.autoCh, attachments: [], expectedGen: expectedGen, expectedMsgGen: job.msgGen, dispatchAccountGens: dispatchAccountGens) {
               return (res.member.alias, res.reply)
             }
             return nil
@@ -5665,15 +5694,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     }
   }
 
-  private func runReviewPipeline(groupId: String, rawContent: String, jobs: [(member: EligibleMember, msgId: String, autoCh: String?, msgGen: Int)], attachments: [GroupChatAttachment], expectedGen: Int) async -> [(String, String)] {
+  private func runReviewPipeline(
+    groupId: String,
+    rawContent: String,
+    jobs: [(member: EligibleMember, msgId: String, autoCh: String?, msgGen: Int)],
+    attachments: [GroupChatAttachment],
+    expectedGen: Int,
+    dispatchAccountGens: [String: Int]
+  ) async -> [(String, String)] {
     let draftJob = jobs[0]
     guard let draftRes = await runMemberTurnWithFailover(
       groupId: groupId, member: draftJob.member, msgId: draftJob.msgId, rawContent: rawContent,
       stageInstr: buildReviewStageInstruction(stage: "draft", draftText: "", draftAuthor: draftJob.member.alias),
-      hopDepth: 0, autoCh: draftJob.autoCh, attachments: attachments, expectedGen: expectedGen, expectedMsgGen: draftJob.msgGen
+      hopDepth: 0, autoCh: draftJob.autoCh, attachments: attachments, expectedGen: expectedGen, expectedMsgGen: draftJob.msgGen,
+      dispatchAccountGens: dispatchAccountGens
     ) else {
       if !isGroupRunCancelled(groupId, expectedGen: expectedGen) {
-        for rest in jobs.dropFirst() { updateMsg(groupId: groupId, msgId: rest.msgId, status: "error", error: .some("初稿失败，评审已跳过"), persist: true) }
+        for rest in jobs.dropFirst() { updateMsg(groupId: groupId, msgId: rest.msgId, status: "error", error: .some("初稿失败，评审已跳过"), persist: true, expectedMsgGen: rest.msgGen) }
       }
       return []
     }
@@ -5685,14 +5722,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     var critiques: [(String, String)] = []
     for cj in critiqueJobs {
       if isGroupRunCancelled(groupId, expectedGen: expectedGen) { return collected }
-      if let res = await runMemberTurnWithFailover(groupId: groupId, member: cj.member, msgId: cj.msgId, rawContent: rawContent, stageInstr: critInstr, hopDepth: 0, autoCh: cj.autoCh, attachments: attachments, expectedGen: expectedGen, expectedMsgGen: cj.msgGen) {
+      if let res = await runMemberTurnWithFailover(groupId: groupId, member: cj.member, msgId: cj.msgId, rawContent: rawContent, stageInstr: critInstr, hopDepth: 0, autoCh: cj.autoCh, attachments: attachments, expectedGen: expectedGen, expectedMsgGen: cj.msgGen, dispatchAccountGens: dispatchAccountGens) {
         critiques.append((res.member.alias, res.reply))
         collected.append((res.member.alias, res.reply))
       }
     }
     if hasSynth, !isGroupRunCancelled(groupId, expectedGen: expectedGen), let synthJob = jobs.last {
       let synthInstr = buildReviewStageInstruction(stage: "synthesis", draftText: draftRes.reply, draftAuthor: draftRes.member.alias, critiques: critiques)
-      if let synthRes = await runMemberTurnWithFailover(groupId: groupId, member: synthJob.member, msgId: synthJob.msgId, rawContent: rawContent, stageInstr: synthInstr, hopDepth: 0, autoCh: synthJob.autoCh, attachments: [], expectedGen: expectedGen, expectedMsgGen: synthJob.msgGen) {
+      if let synthRes = await runMemberTurnWithFailover(groupId: groupId, member: synthJob.member, msgId: synthJob.msgId, rawContent: rawContent, stageInstr: synthInstr, hopDepth: 0, autoCh: synthJob.autoCh, attachments: [], expectedGen: expectedGen, expectedMsgGen: synthJob.msgGen, dispatchAccountGens: dispatchAccountGens) {
         collected.append((synthRes.member.alias, synthRes.reply))
       }
     }
@@ -5736,19 +5773,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     return out
   }
 
-  private func runA2aChain(groupId: String, member: EligibleMember, msgId: String, rawContent: String, hopDepth: Int, visited: [MemberKey], autoCh: String?, attachments: [GroupChatAttachment], expectedGen: Int, expectedMsgGen: Int) async {
+  private func runA2aChain(
+    groupId: String,
+    member: EligibleMember,
+    msgId: String,
+    rawContent: String,
+    hopDepth: Int,
+    visited: [MemberKey],
+    autoCh: String?,
+    attachments: [GroupChatAttachment],
+    expectedGen: Int,
+    expectedMsgGen: Int,
+    dispatchAccountGens: [String: Int]
+  ) async {
     guard !isGroupRunCancelled(groupId, expectedGen: expectedGen),
-          let res = await runMemberTurnWithFailover(groupId: groupId, member: member, msgId: msgId, rawContent: rawContent, stageInstr: nil, hopDepth: hopDepth, autoCh: autoCh, attachments: attachments, expectedGen: expectedGen, expectedMsgGen: expectedMsgGen),
+          let res = await runMemberTurnWithFailover(groupId: groupId, member: member, msgId: msgId, rawContent: rawContent, stageInstr: nil, hopDepth: hopDepth, autoCh: autoCh, attachments: attachments, expectedGen: expectedGen, expectedMsgGen: expectedMsgGen, dispatchAccountGens: dispatchAccountGens),
           !isGroupRunCancelled(groupId, expectedGen: expectedGen),
-          let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }),
+          let gIdx = store.groupChats.first(where: { $0.id == groupId }).flatMap({ _ in store.groupChats.firstIndex(where: { $0.id == groupId }) }),
           hopDepth < store.groupChats[gIdx].maxRelayHops else { return }
-    let eligible = eligibleMembers(for: store.groupChats[gIdx])
+    let eligible = eligibleMembers(for: store.groupChats[gIdx]).filter {
+      isMemberValidForDispatch($0.key, dispatchAccountGens: dispatchAccountGens)
+    }
     let parsed = parseAtMentions(res.reply, eligible: eligible)
     let nextKeys = parsed.keys.filter { !visited.contains($0) }.prefix(2)
     guard !nextKeys.isEmpty else { return }
     let relayedMedia = await captureRelayAttachments(from: res.member, expectedMsgId: msgId)
     for nk in nextKeys {
       guard !isGroupRunCancelled(groupId, expectedGen: expectedGen) else { return }
+      guard isMemberValidForDispatch(nk, dispatchAccountGens: dispatchAccountGens) else { continue }
       guard let curIdx = store.groupChats.firstIndex(where: { $0.id == groupId }) else { return }
       guard let nextM = eligible.first(where: { $0.key == nk }) else { continue }
       let nextMsgId = UUID().uuidString.lowercased()
@@ -5761,14 +5813,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       persistAndEmit()
       let mediaNote = relayedMedia.isEmpty ? "" : "\n[已自动附带前序成员生成的 \(relayedMedia.count) 张图片]"
       let handoff = "前序成员「\(res.member.alias)」向你接力：\(mediaNote)\n---\n\(res.reply.prefix(3200))\n---\n原始问题：\(rawContent)"
-      await runA2aChain(groupId: groupId, member: nextM, msgId: nextMsgId, rawContent: handoff, hopDepth: hopDepth + 1, visited: visited + [nk], autoCh: nil, attachments: relayedMedia, expectedGen: expectedGen, expectedMsgGen: messageTurnGen[nextMsgId] ?? 0)
+      await runA2aChain(groupId: groupId, member: nextM, msgId: nextMsgId, rawContent: handoff, hopDepth: hopDepth + 1, visited: visited + [nk], autoCh: nil, attachments: relayedMedia, expectedGen: expectedGen, expectedMsgGen: messageTurnGen[nextMsgId] ?? 0, dispatchAccountGens: dispatchAccountGens)
     }
   }
 
-  private func runMemberTurnWithFailover(groupId: String, member: EligibleMember, msgId: String, rawContent: String, stageInstr: String?, hopDepth: Int, autoCh: String?, attachments: [GroupChatAttachment], expectedGen: Int, expectedMsgGen: Int) async -> (member: EligibleMember, reply: String)? {
+  private func runMemberTurnWithFailover(
+    groupId: String,
+    member: EligibleMember,
+    msgId: String,
+    rawContent: String,
+    stageInstr: String?,
+    hopDepth: Int,
+    autoCh: String?,
+    attachments: [GroupChatAttachment],
+    expectedGen: Int,
+    expectedMsgGen: Int,
+    dispatchAccountGens: [String: Int]
+  ) async -> (member: EligibleMember, reply: String)? {
     let msgGen = expectedMsgGen
     if isMessageTurnCancelled(groupId, msgId: msgId, expectedGen: expectedGen, expectedMsgGen: msgGen) { return nil }
-    if let reply = await runSingleMemberTurn(groupId: groupId, member: member, msgId: msgId, rawContent: rawContent, stageInstr: stageInstr, hopDepth: hopDepth, attachments: attachments, expectedGen: expectedGen, expectedMsgGen: msgGen) {
+    guard isMemberValidForDispatch(member.key, dispatchAccountGens: dispatchAccountGens) else {
+      if POC_GROUP_WEBVIEW_ENABLED && member.key.kind == "muse" &&
+          dispatchAccountGens[member.key.id] == generation(member.key.id) {
+        updateMsg(groupId: groupId, msgId: msgId, status: "error", error: .some("账号当前不可用，已阻止发送"), persist: true, expectedMsgGen: msgGen)
+      }
+      return nil
+    }
+    let expectedAccGen = member.key.kind == "muse" ? dispatchAccountGens[member.key.id] : nil
+    if let reply = await runSingleMemberTurn(groupId: groupId, member: member, msgId: msgId, rawContent: rawContent, stageInstr: stageInstr, hopDepth: hopDepth, attachments: attachments, expectedGen: expectedGen, expectedMsgGen: msgGen, expectedAccountGen: expectedAccGen) {
       if isMessageTurnCancelled(groupId, msgId: msgId, expectedGen: expectedGen, expectedMsgGen: msgGen) { return nil }
       stickyChannelAccount["\(groupId):\(member.key.kind)"] = member.key
       cooldownUntilMs.removeValue(forKey: member.key.keyId)
@@ -5783,11 +5855,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     }
     cooldownUntilMs[member.key.keyId] = nowMs() + AUTO_ROUTE_COOLDOWN_MS
     guard let ch = autoCh, let g = store.groupChats.first(where: { $0.id == groupId }) else { return nil }
-    guard let nextM = try? pickAutoChannel(group: g, channel: ch, eligible: eligibleMembers(for: g), excluded: [member.key]) else { return nil }
+    let failoverEligible = eligibleMembers(for: g).filter {
+      isMemberValidForDispatch($0.key, dispatchAccountGens: dispatchAccountGens)
+    }
+    guard let nextM = try? pickAutoChannel(group: g, channel: ch, eligible: failoverEligible, excluded: [member.key]) else { return nil }
     if isMessageTurnCancelled(groupId, msgId: msgId, expectedGen: expectedGen, expectedMsgGen: msgGen) { return nil }
     lastAssignedMs[nextM.key.keyId] = nowMs()
     updateMsg(groupId: groupId, msgId: msgId, status: "queued", content: "", error: .some(nil), sender: nextM.key, senderName: nextM.alias, persist: true, expectedMsgGen: msgGen)
-    if let reply2 = await runSingleMemberTurn(groupId: groupId, member: nextM, msgId: msgId, rawContent: rawContent, stageInstr: stageInstr, hopDepth: hopDepth, attachments: attachments, expectedGen: expectedGen, expectedMsgGen: msgGen) {
+    let nextExpectedAccGen = nextM.key.kind == "muse" ? dispatchAccountGens[nextM.key.id] : nil
+    if let reply2 = await runSingleMemberTurn(groupId: groupId, member: nextM, msgId: msgId, rawContent: rawContent, stageInstr: stageInstr, hopDepth: hopDepth, attachments: attachments, expectedGen: expectedGen, expectedMsgGen: msgGen, expectedAccountGen: nextExpectedAccGen) {
       if isMessageTurnCancelled(groupId, msgId: msgId, expectedGen: expectedGen, expectedMsgGen: msgGen) { return nil }
       stickyChannelAccount["\(groupId):\(nextM.key.kind)"] = nextM.key
       return (nextM, reply2)
@@ -5833,8 +5909,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     }
   }
 
-  private func runSingleMemberTurn(groupId: String, member: EligibleMember, msgId: String, rawContent: String, stageInstr: String?, hopDepth: Int, attachments: [GroupChatAttachment], expectedGen: Int, expectedMsgGen: Int = 0) async -> String? {
-    let sessionGenAtStart = generation(member.key.id)
+  private func runSingleMemberTurn(groupId: String, member: EligibleMember, msgId: String, rawContent: String, stageInstr: String?, hopDepth: Int, attachments: [GroupChatAttachment], expectedGen: Int, expectedMsgGen: Int = 0, expectedAccountGen: Int? = nil) async -> String? {
+    if POC_GROUP_WEBVIEW_ENABLED && member.key.kind == "muse" && expectedAccountGen == nil {
+      return nil
+    }
+    let sessionGenAtStart = expectedAccountGen ?? generation(member.key.id)
     let isCancelled = { [weak self] () -> Bool in
       guard let self else { return true }
       if POC_GROUP_WEBVIEW_ENABLED && member.key.kind == "muse"
@@ -5856,6 +5935,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       try? await Task.sleep(nanoseconds: 250_000_000)
     }
     if isCancelled() { return nil }
+    if POC_GROUP_WEBVIEW_ENABLED && member.key.kind == "muse" &&
+        !isMemberValidForDispatch(member.key, dispatchAccountGens: [member.key.id: sessionGenAtStart]) {
+      if generation(member.key.id) == sessionGenAtStart {
+        updateMsg(groupId: groupId, msgId: msgId, status: "error", error: .some("账号当前不可用，已阻止发送"), persist: true, expectedMsgGen: expectedMsgGen)
+      }
+      return nil
+    }
     activeMemberTurns.insert(busyKey)
     defer { activeMemberTurns.remove(busyKey) }
 
@@ -6485,21 +6571,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     var s = SyncImportSummary(addedAccounts: 0, updatedAccounts: 0, importedCookieAccounts: 0, mergedGroups: 0, mergedExternalAgents: 0, mergedSkills: 0, mergedPlugins: 0)
     for acc in payload.accounts {
       let hasPayloadCookies = payload.accountCookies[acc.id]?.isEmpty == false
+      var configChanged = false
       var restoreView = false
       if let idx = store.accounts.firstIndex(where: { $0.id == acc.id }) {
-        let configChanged = (acc.proxyUrl != nil && acc.proxyUrl != store.accounts[idx].proxyUrl)
+        configChanged = (acc.proxyUrl != nil && acc.proxyUrl != store.accounts[idx].proxyUrl)
           || (acc.timezone != nil && acc.timezone != store.accounts[idx].timezone)
-        if configChanged || hasPayloadCookies {
-          invalidateAccountSession(acc.id, change: hasPayloadCookies ? .replacement : .configuration)
-          if POC_GROUP_WEBVIEW_ENABLED {
-            restoreView = warmPool[acc.id] != nil
-            removeWarmEntry(acc.id)
-          }
-        }
         store.accounts[idx].email = acc.email ?? store.accounts[idx].email
         store.accounts[idx].proxyUrl = acc.proxyUrl ?? store.accounts[idx].proxyUrl
         store.accounts[idx].timezone = acc.timezone ?? store.accounts[idx].timezone
         s.updatedAccounts += 1
+        if configChanged || hasPayloadCookies {
+          invalidateAccountSession(acc.id, change: hasPayloadCookies ? .replacement : .configuration)
+          if POC_GROUP_WEBVIEW_ENABLED, let old = warmPool.removeValue(forKey: acc.id) {
+            restoreView = true
+            old.sessionObserver?.detach()
+            old.suspendTask?.cancel()
+            old.suspendTask = nil
+            old.webView.stopLoading()
+            old.webView.removeFromSuperview()
+          }
+        }
       } else {
         store.accounts.append(acc)
         s.addedAccounts += 1
@@ -6522,11 +6613,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
       if POC_GROUP_WEBVIEW_ENABLED && wroteLoginData {
         accountErrors.removeValue(forKey: acc.id)
-        pendingColdLoginGen[acc.id] = generation(acc.id)
+        groupSessions[acc.id]?.noteLoginDataWritten()
       }
       if restoreView {
         _ = try? await ensureAccountView(acc.id, foreground: activeAccountId == acc.id || splitSecondaryAccountId == acc.id)
-      } else if POC_GROUP_WEBVIEW_ENABLED && wroteLoginData && warmPool[acc.id] == nil {
+      } else if POC_GROUP_WEBVIEW_ENABLED,
+                warmPool[acc.id] == nil,
+                (wroteLoginData || (configChanged && groupSessions[acc.id]?.pendingLoginVerification == true)) {
         enqueueColdRecovery(accountId: acc.id, generation: generation(acc.id))
       }
     }

@@ -182,16 +182,16 @@ enum MuseScripts {
   """#
 
   // Passive stream tracker injected ONLY into dedicated .group WebViews when
-  // MUSE_SWITCHER_POC_STOP_MODE=abort_stream. Never sets an ambient action mode
-  // and never stamps requests by time window: a stream can be aborted only when
-  // an explicit per-call stop proves unique thread + current-turn ownership.
+  // MUSE_SWITCHER_POC_STOP_MODE=abort_stream. Never sets an ambient action mode,
+  // never stamps requests by time window, and never matches prompt text or
+  // arbitrary scalars: a stream can be aborted only when an explicit per-call
+  // stop proves unique structured conversation + current-turn ID ownership.
   static let groupStreamTrackerInitJs: String = #"""
   (() => {
     if (window !== window.top || location.protocol !== 'https:' ||
         !/^(?:.+\.)?muse\.ai$/i.test(location.hostname)) return;
     if (window.__museGroupStreams) return;
 
-    const normWs = (v) => String(v || '').replace(/\s+/g, ' ').trim();
     const isPlaceholder = (id) => /^(?:new|new-chat|new_chat|create|draft|undefined|null)$/i.test(String(id || ''));
     const threadIdOfPath = (v) => {
       const s = String(v || '');
@@ -204,55 +204,91 @@ enum MuseScripts {
     const ALLOW_GEN_PATH_RE = /^(?:\/api\/(?:chat|messages|responses|completions)(?:\/|$)|\/api\/(?:conversations|threads|chats)\/[^/?#]+(?:\/(?:chat|messages|stream|completions|runs|turns))?\/?$|\/(?:thread|c|chat|s)\/[^/?#]+\/?$)/i;
     const DENY_SUBPATH_RE = /\/(?:preferences?|settings?|rename|title|pin|archive|delete|feedback|rating|reaction|share|export|upload|files?|media|attachments?|auth|client-version|falco|marketing|logout|metaconfig)(?:\/|$)/i;
     const THREAD_KEY_RE = /^(?:thread_?id|conversation_?id|chat_?id)$/i;
-    const USER_TURN_KEY_RE = /^(?:user_?message_?id|turn_?id|prompt_?id)$/i;
-    const ANY_MSG_KEY_RE = /^(?:id|message_?id|user_?message_?id|parent_?message_?id|turn_?id|prompt_?id|reply_?id|assistant_?message_?id)$/i;
-    const PROMPT_KEY_RE = /^(?:prompt|input|query)$/i;
+    const USER_TURN_KEY_RE = /^(?:user_?message_?id|turn_?id|prompt_?id|request_?message_?id)$/i;
+    const ASST_TURN_KEY_RE = /^(?:assistant_?message_?id|response_?message_?id|reply_?id)$/i;
+    const SINGLE_MSG_OBJ_KEY_RE = /^(?:message|input_?message|new_?message|user_?message)$/i;
+    const SKIP_SUBTREE_KEY_RE = /^(?:messages|history|content|parts|attachments|tools|system_?prompt)$/i;
 
     const active = new Set();
 
+    const pushUnique = (arr, v) => {
+      if (v && !arr.includes(v)) arr.push(v);
+    };
+
+    const readMsgId = (obj) => {
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+      const raw = obj.id ?? obj.message_id ?? obj.messageId ?? '';
+      return typeof raw === 'string' ? raw.trim() : '';
+    };
+
+    const readMsgRole = (obj) => {
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+      const raw = obj.role ?? (obj.author && obj.author.role) ?? '';
+      return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    };
+
     const inspectBody = (rawBody) => {
-      if (typeof rawBody !== 'string' || !rawBody || rawBody.length > 262144) return null;
+      if (typeof rawBody !== 'string') return null;
+      if (!rawBody) return { threadIds: [], userTurnIds: [], assistantTurnIds: [] };
+      if (rawBody.length > 262144) return null;
       const trimmed = rawBody.trim();
-      if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null;
+      if (!trimmed || trimmed[0] !== '{') return null;
       let parsed;
       try { parsed = JSON.parse(trimmed); } catch (_) { return null; }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+
       const threadIds = [];
       const userTurnIds = [];
-      const allTurnIds = [];
-      const promptFields = [];
-      const scalars = [];
-      let budget = 400;
-      const walk = (node, depth) => {
-        if (budget <= 0 || depth > 8 || node == null) return;
+      const assistantTurnIds = [];
+      let budget = 200;
+
+      const walkEnvelope = (node, depth) => {
+        if (budget <= 0 || depth > 4 || !node || typeof node !== 'object' || Array.isArray(node)) return;
         budget--;
-        if (typeof node === 'string') {
-          const s = node.trim();
-          if (s) scalars.push(s);
-          return;
-        }
-        if (Array.isArray(node)) {
-          for (let i = 0; i < node.length && budget > 0; i++) walk(node[i], depth + 1);
-          return;
-        }
-        if (typeof node === 'object') {
-          for (const k of Object.keys(node)) {
-            if (budget <= 0) break;
-            const val = node[k];
-            if (typeof val === 'string') {
-              const sv = val.trim();
-              if (sv) {
-                if (THREAD_KEY_RE.test(k) && !isPlaceholder(sv)) threadIds.push(sv);
-                if (USER_TURN_KEY_RE.test(k)) userTurnIds.push(sv);
-                if (ANY_MSG_KEY_RE.test(k)) allTurnIds.push(sv);
-                if (depth <= 1 && PROMPT_KEY_RE.test(k)) promptFields.push(normWs(sv));
+        for (const k of Object.keys(node)) {
+          if (budget <= 0) break;
+          if (SKIP_SUBTREE_KEY_RE.test(k)) continue;
+          const val = node[k];
+          if (typeof val === 'string') {
+            const sv = val.trim();
+            if (!sv) continue;
+            if (THREAD_KEY_RE.test(k) && !isPlaceholder(sv)) pushUnique(threadIds, sv);
+            else if (USER_TURN_KEY_RE.test(k)) pushUnique(userTurnIds, sv);
+            else if (ASST_TURN_KEY_RE.test(k)) pushUnique(assistantTurnIds, sv);
+          } else if (val && typeof val === 'object' && !Array.isArray(val)) {
+            if (SINGLE_MSG_OBJ_KEY_RE.test(k)) {
+              const mid = readMsgId(val);
+              const mrole = readMsgRole(val);
+              if (mid) {
+                if (mrole === 'assistant') pushUnique(assistantTurnIds, mid);
+                else if (!mrole || mrole === 'user') pushUnique(userTurnIds, mid);
               }
+            } else {
+              walkEnvelope(val, depth + 1);
             }
-            walk(val, depth + 1);
           }
         }
       };
-      walk(parsed, 0);
-      return { isArray: Array.isArray(parsed), threadIds, userTurnIds, allTurnIds, promptFields, scalars };
+      walkEnvelope(parsed, 0);
+
+      if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
+        const last = parsed.messages[parsed.messages.length - 1];
+        const lastId = readMsgId(last);
+        const lastRole = readMsgRole(last);
+        if (lastRole === 'assistant') {
+          if (lastId) pushUnique(assistantTurnIds, lastId);
+          if (parsed.messages.length >= 2) {
+            const prev = parsed.messages[parsed.messages.length - 2];
+            const prevId = readMsgId(prev);
+            const prevRole = readMsgRole(prev);
+            if (prevId && (!prevRole || prevRole === 'user')) pushUnique(userTurnIds, prevId);
+          }
+        } else if (!lastRole || lastRole === 'user') {
+          if (lastId) pushUnique(userTurnIds, lastId);
+        }
+      }
+
+      return { threadIds, userTurnIds, assistantTurnIds };
     };
 
     window.__museGroupStreams = {
@@ -269,47 +305,45 @@ enum MuseScripts {
         const threadId = String(spec.threadId || '').trim();
         const pinnedUserId = String(spec.pinnedUserId || '').trim();
         const confirmedTailId = String(spec.confirmedTailId || '').trim();
-        const promptNorm = normWs(spec.promptText || '');
-        if (!threadId || isPlaceholder(threadId) || (!pinnedUserId && !confirmedTailId && !promptNorm)) {
+        const baseSet = new Set(Array.isArray(spec.baselineMessageIds) ? spec.baselineMessageIds : []);
+        if (!threadId || isPlaceholder(threadId) || !pinnedUserId || baseSet.has(pinnedUserId)) {
+          return { aborted: 0, reason: 'remote_stop_unproven' };
+        }
+        if (confirmedTailId && baseSet.has(confirmedTailId)) {
           return { aborted: 0, reason: 'remote_stop_unproven' };
         }
         if (active.size > 64) {
           return { aborted: 0, reason: 'ambiguous_stream' };
         }
-        const baseSet = new Set(Array.isArray(spec.baselineMessageIds) ? spec.baselineMessageIds : []);
         const curEpoch = window.__museGroupSession?.epoch;
         const matched = [];
 
         for (const rec of active) {
-          if (rec.done || rec.epoch !== curEpoch || rec.urlThreadConflict) continue;
-          if (rec.urlThreadId && rec.urlThreadId !== threadId) continue;
+          if (rec.done || rec.epoch !== curEpoch) continue;
           const info = inspectBody(rec.rawBody);
           if (!info) continue;
-          if (info.threadIds.some((t) => t !== threadId)) continue;
-          const hasThreadProof =
-            rec.urlThreadId === threadId ||
-            info.threadIds.includes(threadId) ||
-            (info.isArray && info.scalars.includes(threadId));
-          if (!hasThreadProof) continue;
 
-          if (info.userTurnIds.some((id) => baseSet.has(id) || (pinnedUserId && id !== pinnedUserId))) continue;
-          if (info.allTurnIds.length > 0 && baseSet.size > 0 && info.allTurnIds.every((id) => baseSet.has(id))) continue;
-          if (promptNorm && info.promptFields.some((pf) => pf && pf !== promptNorm && !pf.includes(promptNorm))) continue;
+          const allThreads = [];
+          for (const t of rec.urlThreads) pushUnique(allThreads, t);
+          for (const t of info.threadIds) pushUnique(allThreads, t);
+          if (allThreads.length === 0 || allThreads.some((t) => t !== threadId)) continue;
 
-          const normScalars = promptNorm ? info.scalars.map(normWs) : [];
-          const matchesPinned = Boolean(
-            pinnedUserId && !baseSet.has(pinnedUserId) &&
-            (info.allTurnIds.includes(pinnedUserId) || info.scalars.includes(pinnedUserId))
+          const allUserIds = [];
+          for (const id of rec.urlUserTurnIds) pushUnique(allUserIds, id);
+          for (const id of info.userTurnIds) pushUnique(allUserIds, id);
+
+          const allAsstIds = [];
+          for (const id of rec.urlAssistantTurnIds) pushUnique(allAsstIds, id);
+          for (const id of info.assistantTurnIds) pushUnique(allAsstIds, id);
+
+          if (allUserIds.some((id) => baseSet.has(id) || id !== pinnedUserId)) continue;
+          if (allAsstIds.some((id) => baseSet.has(id) || !confirmedTailId || id !== confirmedTailId)) continue;
+
+          const hasUserProof = allUserIds.length > 0 && allUserIds.every((id) => id === pinnedUserId);
+          const hasAsstProof = Boolean(
+            confirmedTailId && allAsstIds.length > 0 && allAsstIds.every((id) => id === confirmedTailId)
           );
-          const matchesTail = Boolean(
-            confirmedTailId && !baseSet.has(confirmedTailId) &&
-            (info.allTurnIds.includes(confirmedTailId) || info.scalars.includes(confirmedTailId))
-          );
-          const matchesPrompt = Boolean(
-            promptNorm &&
-            normScalars.some((s) => s === promptNorm || (promptNorm.length >= 12 && s.includes(promptNorm)))
-          );
-          if (!matchesPinned && !matchesTail && !matchesPrompt) continue;
+          if (!hasUserProof && !hasAsstProof) continue;
           matched.push(rec);
         }
 
@@ -353,14 +387,17 @@ enum MuseScripts {
         }
 
         const urlThreads = [];
+        const urlUserTurnIds = [];
+        const urlAssistantTurnIds = [];
         const pathThread = threadIdOfPath(pathname);
-        if (pathThread) urlThreads.push(pathThread);
+        if (pathThread) pushUnique(urlThreads, pathThread);
         if (u.searchParams) {
           for (const [k, v] of u.searchParams.entries()) {
             const sv = String(v || '').trim();
-            if (sv && THREAD_KEY_RE.test(k) && !isPlaceholder(sv) && !urlThreads.includes(sv)) {
-              urlThreads.push(sv);
-            }
+            if (!sv) continue;
+            if (THREAD_KEY_RE.test(k) && !isPlaceholder(sv)) pushUnique(urlThreads, sv);
+            else if (USER_TURN_KEY_RE.test(k)) pushUnique(urlUserTurnIds, sv);
+            else if (ASST_TURN_KEY_RE.test(k)) pushUnique(urlAssistantTurnIds, sv);
           }
         }
         const syncBody = hasInitBody && typeof init.body === 'string' ? init.body : '';
@@ -376,8 +413,9 @@ enum MuseScripts {
         }
         const rec = {
           ctrl,
-          urlThreadId: urlThreads.length === 1 ? urlThreads[0] : '',
-          urlThreadConflict: urlThreads.length > 1,
+          urlThreads,
+          urlUserTurnIds,
+          urlAssistantTurnIds,
           rawBody: syncBody,
           epoch: window.__museGroupSession?.epoch,
           done: false
@@ -3318,28 +3356,25 @@ enum MuseScripts {
             const ids = rows.map(id).filter(Boolean);
             if (new Set(ids).size !== ids.length) return { state: 'ambiguous', tail: null };
             const base = job.baselineMessageIds;
-            if (!job.pinnedUserId) {
-              if (base.length) {
-                const prior = rows.findIndex(el => id(el) === base[base.length - 1] || el === job.baselineTailEl);
-                if (prior < 0) return { state: 'unavailable', tail: null };
-                const afterPriorUsers = rows.slice(prior + 1).filter(el => role(el) === 'user');
-                if (afterPriorUsers.length > 1) return { state: 'unavailable', tail: null };
-              } else if (rows.filter(el => role(el) === 'user').length > 1) {
-                return { state: 'unavailable', tail: null };
-              }
-              return { state: 'pre_pin', tail: null };
+            if (!job.pinnedUserId || base.includes(job.pinnedUserId)) {
+              return { state: 'unavailable', tail: null };
             }
             const pin = rows.findIndex(el => id(el) === job.pinnedUserId);
-            if (base.length) {
-              const prior = rows.findIndex(el => id(el) === base[base.length - 1] || el === job.baselineTailEl);
+            if (base.length || job.baselineTailEl) {
+              const lastBaseId = base.length ? base[base.length - 1] : '';
+              const prior = rows.findIndex(el => (lastBaseId && id(el) === lastBaseId) || (job.baselineTailEl && el === job.baselineTailEl));
               if (prior < 0 || prior >= pin) return { state: 'unavailable', tail: null };
             }
-            if (pin < 0 || role(rows[pin]) !== 'user' || rows[pin] !== job.pinnedUserEl) {
+            if (pin < 0 || role(rows[pin]) !== 'user' || rows[pin] !== job.pinnedUserEl ||
+                (job.baselineDomEls && job.baselineDomEls.has(rows[pin]))) {
               return { state: 'unavailable', tail: null };
             }
             const afterPin = rows.slice(pin + 1);
             // Any subsequent user row ("下一问") or baseline row invalidates current-turn ownership.
-            if (!afterPin.every(el => role(el) === 'assistant' && id(el) && !base.includes(id(el)))) {
+            if (!afterPin.every(el =>
+              role(el) === 'assistant' && id(el) && !base.includes(id(el)) &&
+              (!job.baselineDomEls || !job.baselineDomEls.has(el))
+            )) {
               return { state: 'unavailable', tail: null };
             }
             if (afterPin.length === 0) {
@@ -3360,59 +3395,66 @@ enum MuseScripts {
           const explicitTestIdRe = /^(chat[-_]?stop|stop[-_]?(generating|generation|streaming|response|reply|turn)|muse[-_]?stop)([-_]?(button|btn))?$/i;
           const nonGenMetaRe = /(aloud|tts|speech|speak|voice|audio|sound|listen|dictat|record|mic|share|sharing|upload|download|player|video|media|朗读|朗讀|语音|語音|播报|播報|播放|录音|錄音|分享)/i;
 
+          const classifyStopButton = (b) => {
+            if (!b || b.disabled || b.getAttribute?.('aria-disabled') === 'true' ||
+                b.closest?.('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]') ||
+                !isVis(b) || b.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) {
+              return 'ignore';
+            }
+            const rawLabels = [
+              b.getAttribute?.('aria-label'),
+              b.getAttribute?.('title'),
+              b.innerText,
+              b.textContent
+            ];
+            if (typeof b.querySelectorAll === 'function') {
+              for (const sub of b.querySelectorAll('[aria-label], [title], title')) {
+                rawLabels.push(sub.getAttribute?.('aria-label'), sub.getAttribute?.('title'));
+                if (String(sub.tagName || '').toLowerCase() === 'title') rawLabels.push(sub.textContent);
+              }
+            }
+            const labels = [];
+            for (const rl of rawLabels) {
+              const nl = norm(rl);
+              if (nl && !labels.includes(nl)) labels.push(nl);
+            }
+            const testId = norm(b.getAttribute?.('data-testid'));
+            const meta = norm([
+              testId,
+              b.getAttribute?.('id'),
+              b.getAttribute?.('name'),
+              typeof b.className === 'string' ? b.className : ''
+            ].join(' '));
+            const hasExplicitLabel = labels.some(l => explicitStopRe.test(l));
+            const hasGenericLabel = labels.some(l => genericStopRe.test(l));
+            const hasExplicitTestId = Boolean(testId && explicitTestIdRe.test(testId));
+            if (!hasExplicitLabel && !hasGenericLabel && !hasExplicitTestId) return 'ignore';
+
+            const allLabelsConsistent = labels.every(l => explicitStopRe.test(l) || genericStopRe.test(l));
+            const hasMetaConflict = nonGenMetaRe.test(meta);
+            if (!allLabelsConsistent || hasMetaConflict) {
+              return (hasExplicitLabel || hasExplicitTestId) ? 'conflict' : 'ignore';
+            }
+            return (hasExplicitLabel || hasExplicitTestId) ? 'specific' : 'generic';
+          };
+
           let matchedControl = null;
           let matchedSpecific = false;
           const domTurn = inspectDomTurn();
           const inspectTarget = () => {
+            matchedControl = null;
+            matchedSpecific = false;
             if (domTurn.state === 'ambiguous') return 'ambiguous';
             if (domTurn.state !== 'tail_ready' || !domTurn.tail) return 'unavailable';
             let candidate = null;
             let candidateSpecific = false;
             for (const b of document.querySelectorAll('button, [role="button"]')) {
-              if (b.disabled || b.closest?.('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]') ||
-                  !isVis(b) || b.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) continue;
-              const rawLabels = [
-                b.getAttribute?.('aria-label'),
-                b.getAttribute?.('title'),
-                b.innerText,
-                b.textContent
-              ];
-              if (typeof b.querySelectorAll === 'function') {
-                for (const sub of b.querySelectorAll('[aria-label], [title], title')) {
-                  rawLabels.push(sub.getAttribute?.('aria-label'), sub.getAttribute?.('title'));
-                  if (String(sub.tagName || '').toLowerCase() === 'title') rawLabels.push(sub.textContent);
-                }
-              }
-              const labels = [];
-              for (const rl of rawLabels) {
-                const nl = norm(rl);
-                if (nl && !labels.includes(nl)) labels.push(nl);
-              }
-              const testId = norm(b.getAttribute?.('data-testid'));
-              const meta = norm([
-                testId,
-                b.getAttribute?.('id'),
-                b.getAttribute?.('name'),
-                typeof b.className === 'string' ? b.className : ''
-              ].join(' '));
-              const hasExplicitLabel = labels.some(l => explicitStopRe.test(l));
-              const hasGenericLabel = labels.some(l => genericStopRe.test(l));
-              const hasExplicitTestId = Boolean(testId && explicitTestIdRe.test(testId));
-              if (!hasExplicitLabel && !hasGenericLabel && !hasExplicitTestId) continue;
-
-              const allLabelsConsistent = labels.every(l => explicitStopRe.test(l) || genericStopRe.test(l));
-              const hasMetaConflict = nonGenMetaRe.test(meta);
-              if (!allLabelsConsistent || hasMetaConflict) {
-                // If an element combines an explicit generation-stop marker with a
-                // conflicting title/meta, fail closed as ambiguous; if it only had a
-                // generic "Stop" clarified by e.g. title="Stop reading aloud", skip it
-                // as a non-generation control.
-                if (hasExplicitLabel || hasExplicitTestId) return 'ambiguous';
-                continue;
-              }
+              const kind = classifyStopButton(b);
+              if (kind === 'ignore') continue;
+              if (kind === 'conflict') return 'ambiguous';
               if (candidate) return 'ambiguous';
               candidate = b;
-              candidateSpecific = Boolean(hasExplicitLabel || hasExplicitTestId);
+              candidateSpecific = kind === 'specific';
             }
             if (!candidate) return 'none';
             if (candidate.closest(rowSelector) === domTurn.tail &&
@@ -3429,17 +3471,37 @@ enum MuseScripts {
           if (requestedAction === 'current_turn') {
             if (target === 'current_turn' && matchedControl && matchedSpecific &&
                 !job.remoteStopClicked && !job.remoteStopAborted) {
-              job.remoteStopClicked = true;
-              try {
-                const r = matchedControl.getBoundingClientRect();
-                const opts = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
-                if (typeof PointerEvent === 'function') matchedControl.dispatchEvent(new PointerEvent('pointerdown', opts));
-                if (typeof MouseEvent === 'function') matchedControl.dispatchEvent(new MouseEvent('mousedown', opts));
-                if (typeof PointerEvent === 'function') matchedControl.dispatchEvent(new PointerEvent('pointerup', opts));
-                if (typeof MouseEvent === 'function') matchedControl.dispatchEvent(new MouseEvent('mouseup', opts));
-              } catch (_) {}
-              matchedControl.click();
-              return JSON.stringify({ clicked: true, cancelledJobs: safeCancelled, blocked: '', target, mode: 'current_turn', abortedStreams: 0 });
+              const controlToClick = matchedControl;
+              if (classifyStopButton(controlToClick) === 'specific' &&
+                  controlToClick.closest(rowSelector) === domTurn.tail) {
+                let clickDelivered = typeof controlToClick.addEventListener !== 'function';
+                const onClickProbe = (ev) => {
+                  const stillValid =
+                    !ev?.defaultPrevented &&
+                    classifyStopButton(controlToClick) === 'specific' &&
+                    controlToClick.closest(rowSelector) === domTurn.tail;
+                  if (!stillValid) {
+                    try { ev?.stopImmediatePropagation?.(); ev?.preventDefault?.(); } catch (_) {}
+                    clickDelivered = false;
+                    return;
+                  }
+                  clickDelivered = true;
+                };
+                if (typeof controlToClick.addEventListener === 'function') {
+                  controlToClick.addEventListener('click', onClickProbe, { capture: true, once: true });
+                }
+                try {
+                  controlToClick.click();
+                } finally {
+                  if (typeof controlToClick.removeEventListener === 'function') {
+                    try { controlToClick.removeEventListener('click', onClickProbe, true); } catch (_) {}
+                  }
+                }
+                if (clickDelivered) {
+                  job.remoteStopClicked = true;
+                  return JSON.stringify({ clicked: true, cancelledJobs: safeCancelled, blocked: '', target, mode: 'current_turn', abortedStreams: 0 });
+                }
+              }
             }
             return JSON.stringify({ clicked: false, cancelledJobs: safeCancelled, blocked: 'remote_stop_unproven', target, mode: 'current_turn', abortedStreams: 0 });
           }
@@ -3447,14 +3509,13 @@ enum MuseScripts {
             const turnEligibleForStreamAbort =
               jobValid && !job.remoteStopAborted && !job.remoteStopClicked &&
               (domTurn.state === 'tail_ready' || domTurn.state === 'awaiting_tail_confirm' ||
-               domTurn.state === 'awaiting_reply' || domTurn.state === 'pre_pin');
+               domTurn.state === 'awaiting_reply');
             const res = turnEligibleForStreamAbort
               ? window.__museGroupStreams?.abortProvenTurn?.({
                   threadId: thread,
                   sessionGen,
                   pinnedUserId: job.pinnedUserId || '',
                   confirmedTailId: job.confirmedTail?.role === 'assistant' ? (job.confirmedTail.id || '') : '',
-                  promptText: job.promptText || '',
                   baselineMessageIds: job.baselineMessageIds || []
                 })
               : null;

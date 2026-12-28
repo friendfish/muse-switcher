@@ -23,13 +23,15 @@ const streamTrackerInitScript = swift
   .split("static let groupStreamTrackerInitJs: String = #\"\"\"")[1]
   .split('"""#')[0];
 
-function row(id: string, role: string) {
-  const attrs: Record<string, string> = { "data-message-id": id, "data-message-role": role };
+function row(id: string | null, role: string) {
+  const attrs: Record<string, string> = { "data-message-role": role };
+  if (id !== null) attrs["data-message-id"] = id;
   return { getAttribute: (key: string) => attrs[key] ?? null };
 }
 
 type ButtonOverrides = {
   disabled?: boolean;
+  ariaDisabled?: string | null;
   hidden?: boolean;
   label?: string | null;
   title?: string | null;
@@ -40,6 +42,13 @@ type ButtonOverrides = {
   name?: string | null;
   className?: string;
   subElements?: Array<{ tagName?: string; ariaLabel?: string | null; title?: string | null; textContent?: string }>;
+};
+
+type ListenerEntry = {
+  type: string;
+  fn: (ev: any) => void;
+  capture: boolean;
+  once: boolean;
 };
 
 function page() {
@@ -71,8 +80,13 @@ function page() {
         return null;
       },
     }));
+    const listeners: ListenerEntry[] = [];
+    const normalizeCapture = (opts?: boolean | { capture?: boolean; once?: boolean }) =>
+      typeof opts === "boolean" ? opts : Boolean(opts?.capture);
+
     const btn: Record<string, any> = {
       disabled: overrides.disabled ?? false,
+      ariaDisabled: overrides.ariaDisabled ?? null,
       isConnected: true,
       hidden: overrides.hidden ?? false,
       label: overrides.label !== undefined ? overrides.label : "Stop generating",
@@ -89,6 +103,7 @@ function page() {
       },
       getAttribute(key: string) {
         if (key === "aria-label") return this.label;
+        if (key === "aria-disabled") return this.ariaDisabled;
         if (key === "title") return this.titleAttr;
         if (key === "data-testid") return this.testId;
         if (key === "id") return this.elId;
@@ -99,11 +114,91 @@ function page() {
         return subs;
       },
       closest: (selector: string) => (selector.includes("[data-message-id]") ? owner : null),
-      dispatchEvent() {
-        return true;
+      addEventListener(type: string, fn: (ev: any) => void, opts?: boolean | { capture?: boolean; once?: boolean }) {
+        const capture = normalizeCapture(opts);
+        const once = typeof opts === "object" && opts !== null ? Boolean(opts.once) : false;
+        listeners.push({ type, fn, capture, once });
+      },
+      removeEventListener(type: string, fn: (ev: any) => void, opts?: boolean | { capture?: boolean; once?: boolean }) {
+        const capture = normalizeCapture(opts);
+        const idx = listeners.findIndex((l) => l.type === type && l.fn === fn && l.capture === capture);
+        if (idx >= 0) listeners.splice(idx, 1);
+      },
+      dispatchEvent(rawEv: any) {
+        const type = String(rawEv?.type ?? "");
+        let immediateStopped = false;
+        let propagationStopped = false;
+        const ev = Object.assign(rawEv ?? {}, {
+          type,
+          target: this,
+          currentTarget: this,
+          defaultPrevented: Boolean(rawEv?.defaultPrevented),
+          preventDefault() {
+            this.defaultPrevented = true;
+          },
+          stopPropagation() {
+            propagationStopped = true;
+          },
+          stopImmediatePropagation() {
+            immediateStopped = true;
+            propagationStopped = true;
+          },
+        });
+        for (const phaseCapture of [true, false]) {
+          if (propagationStopped) break;
+          for (const entry of [...listeners]) {
+            if (entry.type !== type || entry.capture !== phaseCapture) continue;
+            if (entry.once) {
+              const i = listeners.indexOf(entry);
+              if (i >= 0) listeners.splice(i, 1);
+            }
+            entry.fn.call(this, ev);
+            if (immediateStopped) break;
+          }
+        }
+        return !ev.defaultPrevented;
       },
       click() {
+        // HTML5 spec: disabled form controls do not fire click activation events.
+        if (this.disabled) return;
+        let immediateStopped = false;
+        let propagationStopped = false;
+        const ev = {
+          type: "click",
+          target: this,
+          currentTarget: this,
+          defaultPrevented: false,
+          preventDefault() {
+            this.defaultPrevented = true;
+          },
+          stopPropagation() {
+            propagationStopped = true;
+          },
+          stopImmediatePropagation() {
+            immediateStopped = true;
+            propagationStopped = true;
+          },
+        };
+        for (const entry of [...listeners]) {
+          if (entry.type !== "click" || !entry.capture) continue;
+          if (entry.once) {
+            const i = listeners.indexOf(entry);
+            if (i >= 0) listeners.splice(i, 1);
+          }
+          entry.fn.call(this, ev);
+          if (immediateStopped) break;
+        }
+        if (propagationStopped || this.disabled) return;
         clicks++;
+        for (const entry of [...listeners]) {
+          if (entry.type !== "click" || entry.capture) continue;
+          if (entry.once) {
+            const i = listeners.indexOf(entry);
+            if (i >= 0) listeners.splice(i, 1);
+          }
+          entry.fn.call(this, ev);
+          if (immediateStopped) break;
+        }
       },
     };
     return btn;
@@ -629,5 +724,271 @@ describe("group stop UI evidence & P05b target selection", () => {
     assert.equal(p.other.cancelled, false);
     assert.equal(p.getClicks(), 0);
     assert.equal(calls[0].signal?.aborted, false);
+  });
+
+  it("P05b turn proof 1: same side chat retries identical prompt while only old stream is active and historical rows have no data-message-id -> 0 aborts", () => {
+    const p = page();
+    const oldUserNoId = row(null, "user");
+    const oldReplyNoId = row(null, "assistant");
+    p.rows.splice(0, p.rows.length, oldUserNoId, oldReplyNoId);
+    p.job.baselineMessageIds = [];
+    p.job.baselineTailEl = oldReplyNoId;
+    p.job.baselineDomEls = new Set([oldUserNoId, oldReplyNoId]);
+    p.job.pinnedUserId = "";
+    p.job.pinnedUserEl = null;
+    p.job.confirmedTail = null;
+
+    const { calls } = installStreamHarness(p);
+    // Old still-active stream carrying the exact same prompt text on the same side chat, without current-turn ID
+    void p.window.fetch("/api/chat", {
+      method: "POST",
+      body: JSON.stringify({
+        thread_id: "side_private",
+        prompt: "请给出本轮隔离架构评估结论",
+        messages: [{ role: "user", content: "请给出本轮隔离架构评估结论" }],
+      }),
+    });
+
+    // 1. Before new user row mounts (pre-pin): must NOT abort the old stream.
+    assert.deepEqual(p.runRaw("abort_stream"), {
+      clicked: false,
+      cancelledJobs: 0,
+      blocked: "remote_stop_unproven",
+      target: "unavailable",
+      mode: "abort_stream",
+      abortedStreams: 0,
+    });
+    assert.equal(calls[0].signal?.aborted, false);
+
+    // 2. After new user row mounts with its own turn ID, while ONLY the old stream is active: still 0 aborts!
+    const newUser = row("question_retry_2", "user");
+    p.rows.push(newUser);
+    p.job.pinnedUserId = "question_retry_2";
+    p.job.pinnedUserEl = newUser;
+    assert.deepEqual(p.runRaw("abort_stream"), {
+      clicked: false,
+      cancelledJobs: 0,
+      blocked: "remote_stop_unproven",
+      target: "unavailable",
+      mode: "abort_stream",
+      abortedStreams: 0,
+    });
+    assert.equal(calls[0].signal?.aborted, false);
+
+    // 3. If baselineTailEl boundary is missing or out of order relative to newUser, DOM turn fails closed.
+    p.rows.splice(1, 1); // remove oldReplyNoId (baselineTailEl)
+    assert.deepEqual(p.runRaw("current_turn"), {
+      clicked: false,
+      cancelledJobs: 0,
+      blocked: "remote_stop_unproven",
+      target: "unavailable",
+      mode: "current_turn",
+      abortedStreams: 0,
+    });
+  });
+
+  it("P05b turn proof 2: old stream has identical prompt text only while new stream carries current user message ID -> aborts ONLY new stream", () => {
+    const p = page();
+    const { calls } = installStreamHarness(p);
+
+    // Old stream: same thread + same prompt text, no current-turn ID
+    void p.window.fetch("/api/chat", {
+      method: "POST",
+      body: JSON.stringify({
+        thread_id: "side_private",
+        prompt: "请给出本轮隔离架构评估结论",
+        messages: [{ role: "user", content: "请给出本轮隔离架构评估结论" }],
+      }),
+    });
+
+    // New stream: same thread + same prompt text + structured current-turn user message ID
+    void p.window.fetch("/api/chat", {
+      method: "POST",
+      body: JSON.stringify({
+        thread_id: "side_private",
+        user_message_id: "question_private",
+        messages: [
+          { role: "user", content: "请给出本轮隔离架构评估结论" },
+          { role: "assistant", content: "上一轮旧回答" },
+          { id: "question_private", role: "user", content: "请给出本轮隔离架构评估结论" },
+        ],
+      }),
+    });
+
+    assert.equal(calls.length, 2);
+    assert.deepEqual(p.runRaw("abort_stream"), {
+      clicked: false,
+      cancelledJobs: 0,
+      blocked: "",
+      target: "current_turn",
+      mode: "abort_stream",
+      abortedStreams: 1,
+    });
+    assert.equal(calls[0].signal?.aborted, false, "old identical-prompt stream must not be aborted");
+    assert.equal(calls[1].signal?.aborted, true, "new current-turn stream must be aborted");
+
+    // Also verify a later Turn 3 stream that includes question_private earlier in messages[] is NOT matched for Turn 2
+    const pLater = page();
+    const { calls: laterCalls } = installStreamHarness(pLater);
+    void pLater.window.fetch("/api/chat", {
+      method: "POST",
+      body: JSON.stringify({
+        thread_id: "side_private",
+        messages: [
+          { id: "question_private", role: "user", content: "请给出本轮隔离架构评估结论" },
+          { id: "answer_private", role: "assistant", content: "本轮回复" },
+          { id: "question_turn_3", role: "user", content: "下一问" },
+        ],
+      }),
+    });
+    assert.deepEqual(pLater.runRaw("abort_stream"), {
+      clicked: false,
+      cancelledJobs: 0,
+      blocked: "remote_stop_unproven",
+      target: "current_turn",
+      mode: "abort_stream",
+      abortedStreams: 0,
+    });
+    assert.equal(laterCalls[0].signal?.aborted, false);
+  });
+
+  it("P05b turn proof 3: unique stop button that switches to Retry on pointerdown or right before click activation triggers 0 retries", () => {
+    // 1. Button has a pointerdown/mousedown listener that switches it to "Retry":
+    // current_turn never dispatches synthetic pointerdown/mousedown, so 0 pointerdowns and 0 Retry clicks occur.
+    const p1 = page();
+    const btn1 = p1.buttons[0];
+    let pointerDowns = 0;
+    let retryClicks = 0;
+    let stopClicks = 0;
+    btn1.addEventListener("pointerdown", () => {
+      pointerDowns++;
+      btn1.label = "Retry";
+    });
+    btn1.addEventListener("mousedown", () => {
+      pointerDowns++;
+      btn1.label = "Retry";
+    });
+    btn1.addEventListener("click", () => {
+      if (btn1.label === "Retry") retryClicks++;
+      else stopClicks++;
+    });
+
+    assert.deepEqual(p1.runRaw("current_turn"), {
+      clicked: true,
+      cancelledJobs: 0,
+      blocked: "",
+      target: "current_turn",
+      mode: "current_turn",
+      abortedStreams: 0,
+    });
+    assert.equal(pointerDowns, 0);
+    assert.equal(retryClicks, 0);
+    assert.equal(stopClicks, 1);
+
+    // 2. Race where the button mutates to "Retry" right as click begins (before target bubble activation):
+    // capture probe cancels propagation and reports clicked: false with 0 Retry clicks.
+    const p2 = page();
+    const btn2 = p2.buttons[0];
+    let racedRetryClicks = 0;
+    btn2.addEventListener(
+      "click",
+      () => {
+        btn2.label = "Retry";
+      },
+      { capture: true }
+    );
+    btn2.addEventListener("click", () => {
+      racedRetryClicks++;
+    });
+
+    assert.deepEqual(p2.runRaw("current_turn"), {
+      clicked: false,
+      cancelledJobs: 0,
+      blocked: "remote_stop_unproven",
+      target: "current_turn",
+      mode: "current_turn",
+      abortedStreams: 0,
+    });
+    assert.equal(racedRetryClicks, 0);
+    assert.equal(p2.getClicks(), 0);
+    assert.ok(!p2.job.remoteStopClicked);
+  });
+
+  it("P05b turn proof 4: stop button that becomes disabled on press / before click delivery emits 0 stop events and does not record clicked=true", () => {
+    // 1. Button disables via native `disabled = true` right before target click delivery:
+    const pNative = page();
+    const btnNative = pNative.buttons[0];
+    let nativeStopEvents = 0;
+    btnNative.addEventListener(
+      "click",
+      () => {
+        btnNative.disabled = true;
+      },
+      { capture: true }
+    );
+    btnNative.addEventListener("click", () => {
+      nativeStopEvents++;
+    });
+
+    assert.deepEqual(pNative.runRaw("current_turn"), {
+      clicked: false,
+      cancelledJobs: 0,
+      blocked: "remote_stop_unproven",
+      target: "current_turn",
+      mode: "current_turn",
+      abortedStreams: 0,
+    });
+    assert.equal(nativeStopEvents, 0);
+    assert.equal(pNative.getClicks(), 0);
+    assert.ok(!pNative.job.remoteStopClicked);
+
+    // 2. Button disables via `aria-disabled="true"` right before target click delivery:
+    const pAria = page();
+    const btnAria = pAria.buttons[0];
+    let ariaStopEvents = 0;
+    btnAria.addEventListener(
+      "click",
+      () => {
+        btnAria.ariaDisabled = "true";
+      },
+      { capture: true }
+    );
+    btnAria.addEventListener("click", () => {
+      ariaStopEvents++;
+    });
+
+    assert.deepEqual(pAria.runRaw("current_turn"), {
+      clicked: false,
+      cancelledJobs: 0,
+      blocked: "remote_stop_unproven",
+      target: "current_turn",
+      mode: "current_turn",
+      abortedStreams: 0,
+    });
+    assert.equal(ariaStopEvents, 0);
+    assert.equal(pAria.getClicks(), 0);
+    assert.ok(!pAria.job.remoteStopClicked);
+
+    // 3. Normal stop button that disables itself INSIDE its own bubble onClick handler after receiving the stop click:
+    // counts as 1 stop event and clicked=true!
+    const pNormal = page();
+    const btnNormal = pNormal.buttons[0];
+    let normalStopEvents = 0;
+    btnNormal.addEventListener("click", () => {
+      normalStopEvents++;
+      btnNormal.disabled = true;
+    });
+
+    assert.deepEqual(pNormal.runRaw("current_turn"), {
+      clicked: true,
+      cancelledJobs: 0,
+      blocked: "",
+      target: "current_turn",
+      mode: "current_turn",
+      abortedStreams: 0,
+    });
+    assert.equal(normalStopEvents, 1);
+    assert.equal(pNormal.getClicks(), 1);
+    assert.equal(pNormal.job.remoteStopClicked, true);
   });
 });

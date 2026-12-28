@@ -341,6 +341,14 @@ assert(
   "macOS PoC recovery coalesces cold account verifications with cooldown-aware bounded retries"
 );
 
+const streamTrackerBody = macScriptsGuard.slice(
+  macScriptsGuard.indexOf("static let groupStreamTrackerInitJs:"),
+  macScriptsGuard.indexOf("static let runtimeInitJs:")
+);
+const stopJsBody = macScriptsGuard.slice(
+  macScriptsGuard.indexOf("static func buildStopGroupWebViewJs("),
+  macScriptsGuard.indexOf("for (const sel of (adapter.stopButtonSelectors")
+);
 assert(
   macApp.includes('ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_STOP_MODE"]') &&
     macApp.includes("if role == .group && POC_GROUP_STOP_MODE == .abortStream") &&
@@ -349,8 +357,27 @@ assert(
     macApp.includes("GroupSession.preserveStoppedContent(") &&
     macApp.includes("GroupSession.applyStopReceipt(") &&
     macScriptsGuard.includes("static let groupStreamTrackerInitJs:") &&
-    !macScriptsGuard.includes("window.__musePocStopMode"),
-  "macOS PoC opt-in P05b stop modes use per-call authorization, proven stream ownership, and receipt-consistent state"
+    !macScriptsGuard.includes("window.__musePocStopMode") &&
+    !streamTrackerBody.includes("matchesPrompt") &&
+    !streamTrackerBody.includes("promptFields") &&
+    !streamTrackerBody.includes("promptText") &&
+    !stopJsBody.includes("promptText") &&
+    stopJsBody.includes("onClickProbe") &&
+    !stopJsBody.includes("pointerdown") &&
+    !stopJsBody.includes("mousedown"),
+  "macOS PoC opt-in P05b stop modes use per-call authorization, structured turn-ID ownership, and click-delivery probing without synthetic press events"
+);
+
+assert(
+  macApp.includes("let waiter = Task<Void, Never>") &&
+    macGroupSession.includes("static func isMuseDispatchValid(") &&
+    macGroupSession.includes("private(set) var pendingLoginVerification = false") &&
+    macGroupSession.includes("private var inFlight: [String: Ticket] = [:]") &&
+    macApp.includes("private func captureDispatchAccountGenerations()") &&
+    macApp.includes("dispatchAccountGens: dispatchAccountGens") &&
+    macApp.includes("groupSessions[id]?.noteLoginDataWritten()") &&
+    !macApp.includes("pendingColdLoginGen"),
+  "macOS PoC multi-round dispatch generation isolation, pending cold login migration, and in-flight queue coalescing wired"
 );
 
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);
