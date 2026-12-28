@@ -181,6 +181,129 @@ enum MuseScripts {
   })();
   """#
 
+  // Opt-in P05b remote-stop experiment script injected ONLY into dedicated .group WebViews
+  // when MUSE_SWITCHER_POC_STOP_MODE is "current_turn" or "abort_stream".
+  static func groupStopModeInitJs(mode: String) -> String {
+    let modeJson = jsonString(mode)
+    return #"""
+    (() => {
+      if (window !== window.top || location.protocol !== 'https:' ||
+          !/^(?:.+\.)?muse\.ai$/i.test(location.hostname)) return;
+      const stopMode = __STOP_MODE__;
+      window.__musePocStopMode = stopMode;
+      if (stopMode !== 'abort_stream') return;
+
+      const threadIdOf = (v) => {
+        const m = String(v || '').match(/^\/(?:thread|c|chat|s)\/([^/?#]+)/);
+        if (!m) return '';
+        return /^(?:new|new-chat|new_chat|create|draft|undefined|null)$/i.test(m[1]) ? '' : m[1];
+      };
+      let activeClaim = null;
+      const records = [];
+      const NON_GEN_PATH_RE = /^\/api\/(?:auth\/|client-version\b|falco\b|marketing\/|logout\b|metaconfig\/)/i;
+      const NOISE_URL_RE = /google-analytics|googletagmanager|\/cdn-cgi\/rum|\/otlp\/|\/pixel\//i;
+
+      window.__museGroupStreams = {
+        claim(jobId, sessionGen, expectedPath) {
+          if (!jobId || !Number.isInteger(sessionGen) || sessionGen < 0) return;
+          activeClaim = {
+            jobId: String(jobId),
+            sessionGen,
+            threadId: threadIdOf(expectedPath || location.pathname || ''),
+            epoch: window.__museGroupSession?.epoch,
+            claimedAt: Date.now()
+          };
+        },
+        abort(jobId, sessionGen, expectedPath) {
+          if (!jobId || !Number.isInteger(sessionGen) || sessionGen < 0) return 0;
+          if (window.__museGroupSession?.blocked) return 0;
+          if (window.__museInvalidatedThroughGen !== undefined && sessionGen <= window.__museInvalidatedThroughGen) return 0;
+          const expectedThread = threadIdOf(expectedPath || '');
+          const curEpoch = window.__museGroupSession?.epoch;
+          let aborted = 0;
+          for (const rec of records) {
+            if (rec.done || rec.jobId !== jobId || rec.sessionGen !== sessionGen || rec.epoch !== curEpoch) continue;
+            if (expectedThread && rec.threadId && rec.threadId !== expectedThread) continue;
+            rec.done = true;
+            try { rec.ctrl.abort(); aborted++; } catch (_) {}
+          }
+          if (activeClaim && activeClaim.jobId === jobId) activeClaim = null;
+          return aborted;
+        }
+      };
+
+      if (typeof window.fetch === 'function') {
+        const prevFetch = window.fetch;
+        window.fetch = function(input, init) {
+          let method = 'GET', rawUrl = '';
+          try {
+            rawUrl = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
+            method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+          } catch (_) {}
+          const claim = activeClaim;
+          if (method !== 'POST' || !claim || window.__museGroupSession?.blocked ||
+              claim.epoch !== window.__museGroupSession?.epoch || Date.now() - claim.claimedAt > 45000 ||
+              (rawUrl && NOISE_URL_RE.test(rawUrl))) {
+            return prevFetch.apply(this, arguments);
+          }
+          let sameOrigin = false, pathname = '';
+          try {
+            const u = new URL(rawUrl || '', location.origin);
+            sameOrigin = u.origin === location.origin;
+            pathname = u.pathname || '';
+          } catch (_) {}
+          if (!sameOrigin || NON_GEN_PATH_RE.test(pathname)) {
+            return prevFetch.apply(this, arguments);
+          }
+
+          const ctrl = new AbortController();
+          const upstream = (init && init.signal) || (typeof Request === 'function' && input instanceof Request ? input.signal : null);
+          if (upstream) {
+            if (upstream.aborted) ctrl.abort(upstream.reason);
+            else upstream.addEventListener('abort', () => ctrl.abort(upstream.reason), { once: true });
+          }
+          const rec = {
+            ctrl,
+            jobId: claim.jobId,
+            sessionGen: claim.sessionGen,
+            threadId: claim.threadId || threadIdOf(location.pathname || ''),
+            epoch: claim.epoch,
+            done: false
+          };
+          records.push(rec);
+          if (records.length > 12) records.splice(0, records.length - 12);
+
+          const nextInit = Object.assign({}, init || {}, { signal: ctrl.signal });
+          const p = prevFetch.call(this, input, nextInit);
+          p.then((res) => {
+            try {
+              rec.threadId = rec.threadId || threadIdOf(location.pathname || '');
+              if (!res || res.status >= 400 || res.status === 204 || !res.clone) {
+                rec.done = true;
+                return;
+              }
+              const cloned = res.clone();
+              const reader = cloned.body && typeof cloned.body.getReader === 'function' ? cloned.body.getReader() : null;
+              if (!reader) {
+                cloned.arrayBuffer().then(() => { rec.done = true; }, () => { rec.done = true; });
+                return;
+              }
+              const pump = () => reader.read().then(({ done }) => {
+                if (done) { rec.done = true; return; }
+                return pump();
+              }, () => { rec.done = true; });
+              pump();
+            } catch (_) {
+              rec.done = true;
+            }
+          }, () => { rec.done = true; });
+          return p;
+        };
+      }
+    })();
+    """#.replacingOccurrences(of: "__STOP_MODE__", with: modeJson)
+  }
+
   static let runtimeInitJs: String = #"""
   (() => {
     try {
@@ -2895,6 +3018,13 @@ enum MuseScripts {
           btn.click();
         };
         let submitClicked = false;
+        const markJobSubmitted = () => {
+          submitClicked = true;
+          jobRec.submitted = true;
+          if (strictGuard) {
+            window.__museGroupStreams?.claim?.(jobId, sessionGen, jobRec.lockedThreadPath || expectedPath || location.pathname || '');
+          }
+        };
         const trySubmit = (attempt) => {
           try {
             if (submitClicked) return;
@@ -2903,8 +3033,7 @@ enum MuseScripts {
               if (submitBlockedReason()) { jobRec.cancelled = true; return; }
             }
             if (adapter.preferEnterSubmit && attempt === 0) {
-              submitClicked = true;
-              jobRec.submitted = true;
+              markJobSubmitted();
               dispatchEnter();
               if (strictGuard) return;
               setTimeout(() => {
@@ -2921,8 +3050,7 @@ enum MuseScripts {
             }
             const sendBtn = findSendBtn(attempt >= 8);
             if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') {
-              submitClicked = true;
-              jobRec.submitted = true;
+              markJobSubmitted();
               composer.focus();
               clickSendButton(sendBtn);
               if (strictGuard) return;
@@ -2939,8 +3067,7 @@ enum MuseScripts {
             }
             if (attempt < 40) { setTimeout(() => trySubmit(attempt + 1), 100); return; }
             if (strictGuard && submitBlockedReason()) { jobRec.cancelled = true; return; }
-            submitClicked = true;
-            jobRec.submitted = true;
+            markJobSubmitted();
             dispatchEnter();
           } catch (_) {}
         };
@@ -3017,16 +3144,22 @@ enum MuseScripts {
           return true;
         };
         if (!(\(clickStopButton ? "true" : "false"))) {
-          // P05: even a control inside this reply cannot prove which remote
-          // generation it would stop. Only report the visible UI association.
+          // P05: default fail-closed reports only the visible UI association.
+          // Opt-in window.__musePocStopMode (injected only in dedicated .group views)
+          // allows testing current_turn click or abort_stream cancellation on Mac.
+          const pocMode = typeof window.__musePocStopMode === 'string' ? window.__musePocStopMode : 'none';
+          const job = cancelJobIds.length === 1 && window.__museGroupJobs?.[cancelJobIds[0]];
+          const thread = threadIdOf(expectedPath);
+          const jobValid = Boolean(
+            job && job.strictGuard === true && job.submitted === true && !job.cancelled &&
+            sessionGen >= 0 && job.sessionGen === sessionGen &&
+            location.protocol === 'https:' && /(^|[.])muse[.]ai[.]?$/i.test(location.hostname) &&
+            thread && threadIdOf(job.lockedThreadPath || job.expectedPath) === thread &&
+            !window.__museGroupSession?.blocked && window.__museAuthCheck?.status !== 'invalid'
+          );
+          let matchedControl = null;
           const inspectTarget = () => {
-            const job = cancelJobIds.length === 1 && window.__museGroupJobs?.[cancelJobIds[0]];
-            const thread = threadIdOf(expectedPath);
-            if (!job || job.strictGuard !== true || job.submitted !== true || job.cancelled ||
-                sessionGen < 0 || job.sessionGen !== sessionGen ||
-                location.protocol !== 'https:' || !/(^|[.])muse[.]ai[.]?$/i.test(location.hostname) ||
-                !thread || threadIdOf(job.lockedThreadPath || job.expectedPath) !== thread ||
-                !Array.isArray(job.baselineMessageIds) || window.__museGroupSession?.blocked || window.__museAuthCheck?.status === 'invalid' ||
+            if (!jobValid || !Array.isArray(job.baselineMessageIds) ||
                 !job.pinnedUserId || job.confirmedTail?.role !== 'assistant' || !job.confirmedTail.id) {
               return 'unavailable';
             }
@@ -3061,11 +3194,41 @@ enum MuseScripts {
               candidate = b;
             }
             if (!candidate) return 'none';
-            return candidate.closest(rowSelector) === tail &&
-              !candidate.closest('nav, aside, header, form, pre, code, [contenteditable="true"]')
-              ? 'current_turn' : 'unscoped';
+            if (candidate.closest(rowSelector) === tail &&
+                !candidate.closest('nav, aside, header, form, pre, code, [contenteditable="true"]')) {
+              matchedControl = candidate;
+              return 'current_turn';
+            }
+            return 'unscoped';
           };
-          return noClick('remote_stop_unproven', inspectTarget());
+          const target = inspectTarget();
+          const safeCancelled = Number.isSafeInteger(cancelledJobs) && cancelledJobs >= 0 ? cancelledJobs : 0;
+          if (pocMode === 'current_turn') {
+            if (target === 'current_turn' && matchedControl && !job.remoteStopClicked) {
+              job.remoteStopClicked = true;
+              try {
+                const r = matchedControl.getBoundingClientRect();
+                const opts = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+                if (typeof PointerEvent === 'function') matchedControl.dispatchEvent(new PointerEvent('pointerdown', opts));
+                if (typeof MouseEvent === 'function') matchedControl.dispatchEvent(new MouseEvent('mousedown', opts));
+                if (typeof PointerEvent === 'function') matchedControl.dispatchEvent(new PointerEvent('pointerup', opts));
+                if (typeof MouseEvent === 'function') matchedControl.dispatchEvent(new MouseEvent('mouseup', opts));
+              } catch (_) {}
+              matchedControl.click();
+              return JSON.stringify({ clicked: true, cancelledJobs: safeCancelled, blocked: '', target, mode: 'current_turn', abortedStreams: 0 });
+            }
+            return JSON.stringify({ clicked: false, cancelledJobs: safeCancelled, blocked: 'remote_stop_unproven', target, mode: 'current_turn', abortedStreams: 0 });
+          }
+          if (pocMode === 'abort_stream') {
+            const rawAborted = jobValid ? Number(window.__museGroupStreams?.abort?.(cancelJobIds[0], sessionGen, expectedPath)) : 0;
+            const abortedStreams = Number.isSafeInteger(rawAborted) && rawAborted >= 0 ? rawAborted : 0;
+            return JSON.stringify({
+              clicked: false, cancelledJobs: safeCancelled,
+              blocked: abortedStreams > 0 ? '' : 'no_active_stream',
+              target, mode: 'abort_stream', abortedStreams
+            });
+          }
+          return noClick('remote_stop_unproven', target);
         }
         for (const sel of (adapter.stopButtonSelectors || [])) {
           if (!sel) continue;

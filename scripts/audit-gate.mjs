@@ -328,6 +328,22 @@ assert(
   "macOS PoC poll sampling requires new user-turn evidence, same-path URL alone never captures previous reply"
 );
 
+const macGroupObserver = read("macos/Sources/GroupSessionObserver.swift");
+assert(
+  macApp.includes("private func recoveryObserver(") &&
+    macApp.includes("customWebView: target.customWebView") &&
+    macGroupObserver.includes("return 'unbound';") &&
+    macGroupObserver.includes('if outcome != "unbound" && document == ticket'),
+  "macOS PoC recovery supports cold account probes and does not burn 15s cooldown on unbound frames"
+);
+
+assert(
+  macApp.includes('ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_STOP_MODE"]') &&
+    macApp.includes("if role == .group && POC_GROUP_STOP_MODE != .none") &&
+    macScriptsGuard.includes("static func groupStopModeInitJs("),
+  "macOS PoC opt-in P05b stop modes default off and inject only into dedicated .group views"
+);
+
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);
 if (errors.length > 0) {
   for (const e of errors) console.error("  " + e);

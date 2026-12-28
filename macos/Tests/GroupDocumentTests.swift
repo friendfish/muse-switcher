@@ -7,7 +7,7 @@ import WebKit
     NSApplication.shared.setActivationPolicy(.prohibited)
     let config = WKWebViewConfiguration()
     config.websiteDataStore = .nonPersistent()
-    let script = "window.__museGroupSession = {bind(key){window.observed = key}};"
+    let script = "window.__museGroupSession = {binding: '', revision: 0, bind(key){window.observed = key; this.binding = key;}};"
     config.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
     let view = WKWebView(frame: .zero, configuration: config)
     var count = 0
@@ -15,9 +15,9 @@ import WebKit
     view.navigationDelegate = observer
     var session = GroupSession()
     let original = observer.document
-    func localPage() async throws -> UUID {
+    func localPage(baseURL: URL? = nil) async throws -> UUID {
       let before = observer.document
-      view.loadHTMLString("<!doctype html><title>Local page</title><p>test</p>", baseURL: nil)
+      view.loadHTMLString("<!doctype html><title>Local page</title><p>test</p>", baseURL: baseURL)
       for _ in 0..<200 {
         try await Task.sleep(nanoseconds: 30_000_000)
         if observer.document != before, !view.isLoading, let text = try? await view.evaluateJavaScript("window.observed") as? String, text == observer.document.uuidString { return observer.document }
@@ -40,5 +40,16 @@ import WebKit
     let rebound = try await view.evaluateJavaScript("window.observed") as? String
     precondition(rebound == observer.document.uuidString && second != observer.document && count == 0)
     print("PASS native binding renewal, no unexpected events")
+
+    let originDoc = try await localPage(baseURL: URL(string: "https://muse.ai/"))
+    precondition(originDoc == observer.document)
+    let preRuntime = await observer.verifyRecovery()
+    precondition(!preRuntime)
+    _ = try await view.evaluateJavaScript("window.__museVerifySession = async () => true; true")
+    let verified = await observer.verifyRecovery()
+    let throttled = await observer.verifyRecovery()
+    precondition(verified && !throttled && count == 0)
+    print("PASS unbound check preserves cooldown, bound check verifies and rate-limits")
+    observer.detach()
   }
 }

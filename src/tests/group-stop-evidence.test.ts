@@ -48,13 +48,27 @@ function page() {
   };
   const location = { protocol: "https:", hostname: "muse.ai", pathname: "/c/side_private" };
   const window = { __museGroupJobs: { job_private: job, other }, __museInvalidatedThroughGen: 6 };
+  function runRaw() {
+    return JSON.parse(vm.runInNewContext(stop, { window, location, document, getComputedStyle: () => ({}) }));
+  }
   function check(target: string, blocked = "remote_stop_unproven", cancelledJobs = 0) {
-    const raw = vm.runInNewContext(stop, { window, location, document, getComputedStyle: () => ({}) });
-    assert.deepEqual(JSON.parse(raw), { clicked: false, cancelledJobs, blocked, target });
+    assert.deepEqual(runRaw(), { clicked: false, cancelledJobs, blocked, target });
     assert.equal(clicks, 0);
     assert.equal(other.cancelled, false);
   }
-  return { job, window, location, document, rows, user, reply, buttons, button, check };
+  return {
+    job, window, location, document, rows, user, reply, buttons, button, check, runRaw,
+    getClicks: () => clicks,
+  };
+}
+
+const stopModeTemplate = swift
+  .split("static func groupStopModeInitJs(")[1]
+  .split('return #"""')[1]
+  .split('"""#.replacingOccurrences')[0];
+
+function buildStopModeInitScript(mode: "current_turn" | "abort_stream"): string {
+  return stopModeTemplate.replace("__STOP_MODE__", JSON.stringify(mode));
 }
 
 describe("group stop UI evidence", () => {
@@ -147,5 +161,112 @@ describe("group stop UI evidence", () => {
     const p = page();
     p.document.querySelectorAll = () => { throw new Error("private document detail"); };
     p.check("unavailable");
+  });
+
+  it("opt-in current_turn mode clicks once only when target is current_turn and refuses unscoped/ambiguous controls", () => {
+    const p = page();
+    Object.assign(p.window, { __musePocStopMode: "current_turn" });
+    assert.deepEqual(p.runRaw(), {
+      clicked: true,
+      cancelledJobs: 0,
+      blocked: "",
+      target: "current_turn",
+      mode: "current_turn",
+      abortedStreams: 0,
+    });
+    assert.equal(p.getClicks(), 1);
+    // Repeated stop on the same job must not click a second time.
+    assert.deepEqual(p.runRaw(), {
+      clicked: false,
+      cancelledJobs: 0,
+      blocked: "remote_stop_unproven",
+      target: "current_turn",
+      mode: "current_turn",
+      abortedStreams: 0,
+    });
+    assert.equal(p.getClicks(), 1);
+
+    // Unscoped composer-level or ambiguous stop buttons must never be clicked.
+    const unscopedPage = page();
+    Object.assign(unscopedPage.window, { __musePocStopMode: "current_turn" });
+    unscopedPage.buttons[0] = unscopedPage.button(null);
+    assert.deepEqual(unscopedPage.runRaw(), {
+      clicked: false,
+      cancelledJobs: 0,
+      blocked: "remote_stop_unproven",
+      target: "unscoped",
+      mode: "current_turn",
+      abortedStreams: 0,
+    });
+    assert.equal(unscopedPage.getClicks(), 0);
+  });
+
+  it("opt-in abort_stream mode aborts only the active job POST stream without clicking DOM buttons", async () => {
+    const p = page();
+    const signals: Array<{ url: string; signal?: AbortSignal }> = [];
+    let releaseStream: (() => void) | null = null;
+    const baseFetch = (input: string, init?: RequestInit) => {
+      signals.push({ url: input, signal: init?.signal ?? undefined });
+      return new Promise((resolve) => {
+        releaseStream = () =>
+          resolve({
+            status: 200,
+            clone: () => ({
+              body: {
+                getReader: () => ({
+                  read: () => new Promise(() => {}), // keep stream open until aborted
+                }),
+              },
+            }),
+          });
+      });
+    };
+    const location = Object.assign(p.location, { origin: "https://muse.ai" });
+    const win: Record<string, any> = Object.assign(p.window, {
+      top: null as any,
+      fetch: baseFetch,
+      __museGroupSession: { epoch: 2, blocked: false },
+    });
+    win.top = win;
+
+    vm.runInNewContext(buildStopModeInitScript("abort_stream"), {
+      window: win,
+      location,
+      URL,
+      AbortController,
+    });
+    assert.equal(win.__musePocStopMode, "abort_stream");
+
+    // Claim job_private and fire an auth check POST (ignored) + a chat generation POST (tracked).
+    win.__museGroupStreams.claim("job_private", 7, "/c/side_private");
+    void win.fetch("/api/auth/check", { method: "POST" });
+    void win.fetch("/api/chat", { method: "POST" });
+    assert.equal(signals.length, 2);
+    assert.equal(signals[0].signal, undefined);
+    assert.ok(signals[1].signal && !signals[1].signal.aborted);
+
+    // Works even before the first assistant row mounts (confirmedTail absent -> target unavailable).
+    (p.job as any).confirmedTail = null;
+    assert.deepEqual(p.runRaw(), {
+      clicked: false,
+      cancelledJobs: 0,
+      blocked: "",
+      target: "unavailable",
+      mode: "abort_stream",
+      abortedStreams: 1,
+    });
+    assert.equal(signals[1].signal?.aborted, true);
+    assert.equal(p.getClicks(), 0);
+    if (releaseStream) (releaseStream as () => void)();
+
+    // Second stop after stream already aborted reports no_active_stream.
+    assert.deepEqual(p.runRaw(), {
+      clicked: false,
+      cancelledJobs: 0,
+      blocked: "no_active_stream",
+      target: "unavailable",
+      mode: "abort_stream",
+      abortedStreams: 0,
+    });
   });
 });

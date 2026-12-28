@@ -72,25 +72,37 @@ final class GroupSessionObserver: NSObject, WKScriptMessageHandler, WKNavigation
     reportExpiry()
   }
 
+  func detach() {
+    urlObservation?.invalidate()
+    urlObservation = nil
+    checking = nil
+    view?.configuration.userContentController.removeScriptMessageHandler(forName: "museGroupSession")
+  }
+
   /// Only the result of a newly started verification can prove recovery.
   /// A busy verifier, a navigation, or an indeterminate result leaves work blocked.
+  /// An unbound pre-finish document returns early without burning the 15s rate limit.
   func verifyRecovery() async -> Bool {
     guard let view, let url = view.url, url.scheme == "https", Self.trusted(url.host?.lowercased() ?? ""),
           !Self.isLogin(url), checking == nil, ContinuousClock.now >= nextCheck else { return false }
     let ticket = document
     let started = observation
     checking = ticket
-    nextCheck = .now.advanced(by: .seconds(15))
     defer { if checking == ticket { checking = nil } }
-    let result = try? await view.callAsyncJavaScript("""
+    let outcome = (try? await view.callAsyncJavaScript("""
       const page = window.__museGroupSession;
-      if (!page || page.binding !== ticket) return false;
+      if (!page || page.binding !== ticket || typeof window.__museVerifySession !== 'function') {
+        return 'unbound';
+      }
       const before = page.revision;
-      const ok = await window.__museVerifySession?.(true);
-      return ok === true && page.binding === ticket && page.revision === before;
-      """, arguments: ["ticket": ticket.uuidString], in: nil, contentWorld: .page)
+      const ok = await window.__museVerifySession(true);
+      return (ok === true && page.binding === ticket && page.revision === before) ? 'ok' : 'failed';
+      """, arguments: ["ticket": ticket.uuidString], in: nil, contentWorld: .page)) as? String
+    if outcome != "unbound" && document == ticket {
+      nextCheck = .now.advanced(by: .seconds(15))
+    }
     guard observation == started, document == ticket, let current = view.url, current.scheme == "https",
           Self.trusted(current.host?.lowercased() ?? ""), !Self.isLogin(current) else { return false }
-    return result as? Bool == true
+    return outcome == "ok"
   }
 }
