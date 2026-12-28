@@ -11,6 +11,7 @@ RES_DIR="$CONTENTS/Resources"
 echo "[1/4] Running audit gate & building Web UI + Mobile PWA (Vite)..."
 cd "$ROOT_DIR"
 npm run audit:gate
+npm run test:group-session
 npm run build:ui
 npm run build:mobile
 
@@ -43,6 +44,8 @@ swiftc -O \
   "$ROOT_DIR/macos/Sources/ExternalTransport.swift" \
   "$ROOT_DIR/macos/Sources/GroupEngine.swift" \
   "$ROOT_DIR/macos/Sources/GroupThreadHelper.swift" \
+  "$ROOT_DIR/macos/Sources/GroupSession.swift" \
+  "$ROOT_DIR/macos/Sources/GroupSessionObserver.swift" \
   "$ROOT_DIR/macos/Sources/Updater.swift" \
   "$ROOT_DIR/macos/Sources/NativeHudToast.swift" \
   "$ROOT_DIR/macos/Sources/RelayService.swift" \

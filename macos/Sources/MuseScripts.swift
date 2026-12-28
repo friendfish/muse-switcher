@@ -139,6 +139,48 @@ enum MuseScripts {
   })();
   """#
 
+  // Loaded only for the dual-view PoC. A loss survives subsequent UI changes
+  // and successful requests until native code acknowledges the binding.
+  static let groupSessionInitJs = #"""
+  (() => {
+    if (window !== window.top || location.protocol !== 'https:' ||
+        !/^(?:.+\.)?muse\.ai$/i.test(location.hostname)) return;
+    let binding = '', lost = false, revision = 0, epoch = 0;
+    const notify = () => {
+      if (binding) window.webkit?.messageHandlers?.museGroupSession?.postMessage(binding);
+    };
+    window.__museGroupSession = {
+      get binding() { return binding; },
+      get epoch() { return epoch; },
+      get revision() { return revision; },
+      get blocked() { return lost; },
+      bind(next) {
+        if (binding === next) return;
+        // Requests made before the first native bind belong to this document.
+        // Only subsequent binds start a new observation period.
+        if (binding) {
+          epoch++;
+          window.__museApiEmail = window.__museApiName = window.__museApiAvatar = '';
+          window.__museIdFetchDone = false;
+        }
+        const pending = !binding && lost;
+        binding = next;
+        lost = pending;
+        if (pending) notify();
+      },
+      expire() {
+        revision++;
+        if (lost) return;
+        lost = true;
+        for (const job of Object.values(window.__museGroupJobs || {})) {
+          if (job?.strictGuard && !job.submitted) job.cancelled = true;
+        }
+        notify();
+      }
+    };
+  })();
+  """#
+
   static let runtimeInitJs: String = #"""
   (() => {
     try {
@@ -161,6 +203,7 @@ enum MuseScripts {
         // preventing transient proxy/WAF/network blips from showing false "logged out".
         if (authCheck.failCount >= 2) {
           authCheck.status = 'invalid';
+          window.__museGroupSession?.expire();
           window.__museQuota = null; window.__museQuotaDetail = null; window.__museScheduledTasks = [];
           try {
             localStorage.removeItem('__muse_cached_quota__');
@@ -680,22 +723,32 @@ enum MuseScripts {
           }
         } catch (_) {}
 
+        const inspectCurrentText = epoch => text => {
+          if (epoch === window.__museGroupSession?.epoch) inspectText(text);
+        };
         window.__museVerifySession = async (force) => {
           if (authCheck.inflight) return;
           const cooldown = (authCheck.status === 'ok' && !(authCheck.failCount > 0)) ? 120000 : 15000;
           if (!force && authCheck.checkedAt && Date.now() - authCheck.checkedAt < cooldown) return;
           const fetchFn = typeof origFetch === 'function' ? origFetch : window.fetch;
           if (typeof fetchFn !== 'function') return;
+          const epoch = window.__museGroupSession?.epoch;
           authCheck.inflight = true;
           try {
             const r1 = await fetchFn.call(window, '/api/client-version', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } });
+            if (epoch !== window.__museGroupSession?.epoch) return;
             if (r1 && r1.status === 401) { markAuthInvalid('client_version_401'); return; }
             if (r1 && r1.ok) {
-              try { r1.clone().text().then(inspectText).catch(() => {}); } catch (_) {}
+              try { r1.clone().text().then(inspectCurrentText(epoch)).catch(() => {}); } catch (_) {}
               const r2 = await fetchFn.call(window, '/api/auth/check', { method: 'POST', credentials: 'include', cache: 'no-store', headers: { Accept: 'application/json' } });
               // Only HTTP 401 confirms an expired session; 403 can be transient WAF/proxy/CSRF and must not log out.
+              if (epoch !== window.__museGroupSession?.epoch) return;
               if (r2 && r2.status === 401) { markAuthInvalid('auth_check_401'); return; }
-              if (r2 && r2.ok) { try { r2.clone().text().then(inspectText).catch(() => {}); } catch (_) {} markAuthOk(); return; }
+              if (r2 && r2.ok && (!window.__museGroupSession || !r2.redirected)) {
+                try { r2.clone().text().then(inspectCurrentText(epoch)).catch(() => {}); } catch (_) {}
+                markAuthOk();
+                return true;
+              }
             }
             authCheck.checkedAt = Date.now();
           } catch (_) { authCheck.checkedAt = Date.now(); }
@@ -707,6 +760,7 @@ enum MuseScripts {
           if (!force && window.__museQuotaFetchedAt && Date.now() - window.__museQuotaFetchedAt < 90000) return;
           const tpGlobal = globalThis.TURBOPACK;
           if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== 'function') return;
+          const epoch = window.__museGroupSession?.epoch;
           window.__museQuotaInflight = true;
           try {
             if (!window.__museTp) {
@@ -737,6 +791,7 @@ enum MuseScripts {
               const fn = mod && (mod.f || mod.default || Object.values(mod).find((x) => typeof x === 'function'));
               if (typeof fn === 'function') {
                 const res = await fn({ includeAgreement: true });
+                if (epoch !== window.__museGroupSession?.epoch) return;
                 inspectNode(res, 0, true);
                 const mapped = mapMuseSub(res);
                 if (mapped) { markAuthOk(); window.__museQuotaFetchedAt = Date.now(); saveDetail(mapped); return; }
@@ -749,6 +804,7 @@ enum MuseScripts {
             const aid = window.__museSubActionId || '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';
             if (callServerFn && aid) {
               const res = await callServerFn(aid, [{ includeAgreement: true }]);
+              if (epoch !== window.__museGroupSession?.epoch) return;
               inspectNode(res, 0, true);
               const mapped = mapMuseSub(res);
               if (mapped) { markAuthOk(); window.__museQuotaFetchedAt = Date.now(); saveDetail(mapped); }
@@ -762,15 +818,17 @@ enum MuseScripts {
 
         window.__museRefreshIdentity = async () => {
           if (window.__museApiEmail || window.__museIdFetchDone || window.__museIdFetchInflight) return;
+          const epoch = window.__museGroupSession?.epoch;
           window.__museIdFetchInflight = true;
           try {
             const fetchFn = typeof origFetch === 'function' ? origFetch : window.fetch;
             if (typeof fetchFn === 'function') {
               try {
                 const chk = await fetchFn.call(window, '/api/auth/check', { method: 'POST', credentials: 'include', cache: 'no-store', headers: { Accept: 'application/json' } });
-                if (chk && chk.ok) { const txt = await chk.text(); inspectText(txt); }
+                if (chk && chk.ok) inspectCurrentText(epoch)(await chk.text());
               } catch (_) {}
             }
+            if (epoch !== window.__museGroupSession?.epoch) return;
             if (!window.__museApiEmail) {
               const tpGlobal = globalThis.TURBOPACK;
               if (tpGlobal && !Array.isArray(tpGlobal) && typeof tpGlobal.push === 'function') {
@@ -784,6 +842,7 @@ enum MuseScripts {
                     const preMod = await tp.A(window.__musePreloadModId).catch(() => null);
                     if (preMod && typeof preMod.preloadHatchSettingsData === 'function') {
                       const preRes = await Promise.resolve(preMod.preloadHatchSettingsData()).catch(() => null);
+                      if (epoch !== window.__museGroupSession?.epoch) return;
                       if (preRes) inspectNode(preRes, 0, false);
                     }
                   } catch (_) {}
@@ -795,6 +854,7 @@ enum MuseScripts {
                     for (const aid of window.__museProfileActions) {
                       try {
                         const actRes = await callServerFn(aid, []);
+                        if (epoch !== window.__museGroupSession?.epoch) return;
                         inspectNode(actRes, 0, false);
                         if (window.__museApiEmail) break;
                       } catch (_) {}
@@ -806,7 +866,7 @@ enum MuseScripts {
           } catch (_) {}
           finally {
             window.__museIdFetchInflight = false;
-            window.__museIdFetchDone = true;
+            if (epoch === window.__museGroupSession?.epoch) window.__museIdFetchDone = true;
           }
         };
 
@@ -880,6 +940,7 @@ enum MuseScripts {
           const prevFetch = window.fetch;
           window.fetch = function(...args) {
             const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+            const epoch = window.__museGroupSession?.epoch;
             const p = prevFetch.apply(this, args);
             p.then((res) => {
               try {
@@ -893,6 +954,7 @@ enum MuseScripts {
                   }
                 } catch (_) {}
                 const ct = (res.headers && res.headers.get('content-type')) || '';
+                if (epoch !== window.__museGroupSession?.epoch) return;
                 if (reqPath && reqPath !== '/api/logout' && reqPath !== '/api/auth/checkpoint/terminate' && !reqPath.startsWith('/api/falco') && reqPath !== '/api/metaconfig/exposure_sessionless' && !reqPath.startsWith('/api/marketing/')) {
                   // Only core auth endpoints returning 401 may increment auth failure count; never invalidate on arbitrary /api/* connector/widget 401/403s.
                   if (res.status === 401 && (reqPath === '/api/client-version' || reqPath === '/api/auth/check')) {
@@ -904,11 +966,11 @@ enum MuseScripts {
                 const isChatTraffic = !!(reqPath && (reqPath.startsWith('/api/chat') || reqPath.startsWith('/api/messages') || reqPath.startsWith('/api/conversations') || reqPath.startsWith('/api/threads') || reqPath.startsWith('/api/upload') || reqPath.startsWith('/api/files') || reqPath.startsWith('/api/media') || reqPath.startsWith('/api/attachments') || reqPath.startsWith('/api/spaces')));
                 const isAccountMetaPath = !!(reqPath && /auth|account|profile|user|viewer|me\b|settings|billing|subscription|quota|usage|credit|client-version/i.test(reqPath));
                 if (reqPath && !isChatTraffic && isAccountMetaPath && res.status !== 204 && !ct.includes('event-stream') && !ct.includes('ndjson') && !ct.includes('text/x-component') && (ct.includes('json') || ct.includes('text/plain'))) {
-                  res.clone().text().then(inspectText).catch(() => {});
+                  res.clone().text().then(inspectCurrentText(epoch)).catch(() => {});
                 }
                 const isNoisyPath = !!(sameOriginPath && (sameOriginPath.startsWith('/_next/static/') || sameOriginPath.startsWith('/api/falco') || sameOriginPath.startsWith('/api/marketing/') || sameOriginPath === '/api/logout'));
                 if (sameOriginPath && !isNoisyPath && res.ok && res.status !== 204 && !ct.includes('event-stream') && !ct.includes('ndjson') && (ct.includes('json') || ct.includes('text/x-component') || ct.includes('text/plain'))) {
-                  res.clone().text().then((body) => { inspectScheduledText(body, 'fetch'); }).catch(() => {});
+                  res.clone().text().then((body) => { if (epoch === window.__museGroupSession?.epoch) inspectScheduledText(body, 'fetch'); }).catch(() => {});
                 }
                 if (reqUrl.includes('/api/chat') || reqUrl.includes('/api/messages')) {
                   clearTimeout(window.__musePostChatTimer);
@@ -2267,7 +2329,7 @@ enum MuseScripts {
             return n;
           };
         }
-        const authInvalidNow = () => Boolean(window.__museAuthCheck && window.__museAuthCheck.status === 'invalid');
+        const authInvalidNow = () => Boolean(window.__museGroupSession?.blocked || window.__museAuthCheck && window.__museAuthCheck.status === 'invalid');
         if (strictGuard && sessionGen <= (window.__museInvalidatedThroughGen || 0) && (window.__museInvalidatedThroughGen !== undefined)) {
           return JSON.stringify({ ok: false, status: 'cancelled', error: '账号会话已失效，旧任务已作废' });
         }
@@ -2898,11 +2960,15 @@ enum MuseScripts {
     let expectedPathJson = jsonString(expectedPath)
     return """
     (() => {
+      let cancelledJobs = 0;
+      const noClick = (blocked, target = 'unavailable') => JSON.stringify({
+        clicked: false, cancelledJobs: Number.isSafeInteger(cancelledJobs) && cancelledJobs >= 0 ? cancelledJobs : 0,
+        blocked, target
+      });
       try {
         const adapter = \(aJson);
         // PoC: stopping also revokes any not-yet-submitted group job in this
         // view, so a delayed submit cannot fire after the stop (P05).
-        let cancelledJobs = 0;
         const cancelJobIds = \(jobIdsJson);
         const expectedPath = \(expectedPathJson);
         const sessionGen = \(sessionGen);
@@ -2938,13 +3004,7 @@ enum MuseScripts {
           || window.__museInvalidatedThroughGen === undefined
           || sessionGen > window.__museInvalidatedThroughGen;
         if (!routeOk || !sessionOk) {
-          return JSON.stringify({ clicked: false, cancelledJobs, blocked: !routeOk ? 'route_changed' : 'session_invalidated' });
-        }
-        if (!(\(clickStopButton ? "true" : "false"))) {
-          // Real-account P05: a page stop click cannot be proven scoped to
-          // this side-chat task (it interrupted the main chat instead).
-          // Fail closed: pending job already revoked above, never click.
-          return JSON.stringify({ clicked: false, cancelledJobs, blocked: 'remote_stop_unproven' });
+          return noClick(!routeOk ? 'route_changed' : 'session_invalidated');
         }
         const isVis = (el) => {
           if (!el || !el.isConnected) return false;
@@ -2956,6 +3016,57 @@ enum MuseScripts {
           } catch (_) {}
           return true;
         };
+        if (!(\(clickStopButton ? "true" : "false"))) {
+          // P05: even a control inside this reply cannot prove which remote
+          // generation it would stop. Only report the visible UI association.
+          const inspectTarget = () => {
+            const job = cancelJobIds.length === 1 && window.__museGroupJobs?.[cancelJobIds[0]];
+            const thread = threadIdOf(expectedPath);
+            if (!job || job.strictGuard !== true || job.submitted !== true || job.cancelled ||
+                sessionGen < 0 || job.sessionGen !== sessionGen ||
+                location.protocol !== 'https:' || !/(^|[.])muse[.]ai[.]?$/i.test(location.hostname) ||
+                !thread || threadIdOf(job.lockedThreadPath || job.expectedPath) !== thread ||
+                !Array.isArray(job.baselineMessageIds) || window.__museGroupSession?.blocked || window.__museAuthCheck?.status === 'invalid' ||
+                !job.pinnedUserId || job.confirmedTail?.role !== 'assistant' || !job.confirmedTail.id) {
+              return 'unavailable';
+            }
+
+            // Recheck the pinned turn against the current DOM. A later user
+            // row, a remount or a duplicate ID can invalidate the last poll.
+            const rowSelector = '[data-message-id], [data-message-role]';
+            const rows = Array.from(document.querySelectorAll(rowSelector));
+            const id = el => el.getAttribute('data-message-id');
+            const role = el => el.getAttribute('data-message-role');
+            const ids = rows.map(id).filter(Boolean);
+            if (new Set(ids).size !== ids.length) return 'ambiguous';
+            const pin = rows.findIndex(el => id(el) === job.pinnedUserId);
+            const base = job.baselineMessageIds;
+            if (base.length) {
+              const prior = rows.findIndex(el => id(el) === base[base.length - 1] || el === job.baselineTailEl);
+              if (prior < 0 || prior >= pin) return 'unavailable';
+            }
+            const tail = rows[rows.length - 1];
+            if (pin < 0 || role(rows[pin]) !== 'user' || rows[pin] !== job.pinnedUserEl ||
+                id(tail) !== job.confirmedTail.id || pin === rows.length - 1 ||
+                !rows.slice(pin + 1).every(el => role(el) === 'assistant' && id(el) &&
+                  !base.includes(id(el)))) return 'unavailable';
+
+            let candidate = null;
+            for (const b of document.querySelectorAll('button, [role="button"]')) {
+              if (b.disabled || b.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]') ||
+                  !isVis(b) || b.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) continue;
+              const label = (b.getAttribute('aria-label') || b.getAttribute('title') || b.innerText || '').trim();
+              if (!/^(stop|stop generating|stop response|停止|停止生成|停止產生|停止回覆|停止回應|取消生成|取消產生)$/i.test(label)) continue;
+              if (candidate) return 'ambiguous';
+              candidate = b;
+            }
+            if (!candidate) return 'none';
+            return candidate.closest(rowSelector) === tail &&
+              !candidate.closest('nav, aside, header, form, pre, code, [contenteditable="true"]')
+              ? 'current_turn' : 'unscoped';
+          };
+          return noClick('remote_stop_unproven', inspectTarget());
+        }
         for (const sel of (adapter.stopButtonSelectors || [])) {
           if (!sel) continue;
           try {
@@ -2974,7 +3085,7 @@ enum MuseScripts {
         }
         return JSON.stringify({ clicked: false, cancelledJobs });
       } catch (_) {
-        return JSON.stringify({ clicked: false, cancelledJobs });
+        return noClick('remote_stop_unproven');
       }
     })();
     """
@@ -3283,7 +3394,7 @@ enum MuseScripts {
           mismatchReason: diagState.mismatchReason,
           signals: signals || [],
           stableMs: Math.round(stableMs || 0),
-          authInvalid: Boolean(window.__museAuthCheck && window.__museAuthCheck.status === 'invalid' && (window.__museAuthCheck.failCount || 0) >= 2),
+          authInvalid: Boolean(window.__museGroupSession?.blocked || window.__museAuthCheck && window.__museAuthCheck.status === 'invalid' && (window.__museAuthCheck.failCount || 0) >= 2),
           tailRowId: diagState.tailRowId, tailRowRole: diagState.tailRowRole, pinnedRowId: diagState.pinnedRowId,
           candidateLength: (job.lastText || '').length,
           candidateHash: job.lastText ? hashText(job.lastText) : '',

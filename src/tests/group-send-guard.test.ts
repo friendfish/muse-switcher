@@ -379,23 +379,46 @@ describe("strict send history gate", () => {
 describe("confirmed tail cross-frame", () => {
   it("next question and reorder do not overwrite tail", () => {
     const poll = swift.slice(swift.indexOf("static func buildGroupPollJs"));
-    const pick = poll.slice(poll.indexOf("const messageRows = [];"), poll.indexOf("const strictNewTurn ="));
+    const pick = poll.slice(poll.indexOf("const messageRows = [];"), poll.indexOf("if (job.strictGuard) userTurnBox"));
     const tail = poll.slice(poll.indexOf("try { if (urlMatch !== false"), poll.indexOf("const cleanupJob"));
-    const run = new vm.Script(pick + "\nconst strictNewTurn = Boolean(newUserRow);\n" + tail + "\n[diagState.tailRowId, diagState.tailRowRole]");
-    const row = (id: any, role: string, text: string) => ({ id, role, text, querySelectorAll: () => [],
+    const run = new vm.Script(pick + "\n" + tail + "\n[diagState.tailRowId, diagState.tailRowRole]");
+    const row = (id: string, role: string, text: string) => ({ id, role, text, querySelectorAll: () => [],
       getAttribute: (k: string) => k === "data-message-id" ? id : role, querySelector() { return this; } });
+    type Row = ReturnType<typeof row>;
     const notice = row("notice", "assistant", "old"), u = row("u1", "user", "Swift");
     const a = row("a1", "assistant", "FIRST"), v = row("v", "user", "Swift"), other = row("other", "assistant", "OTHER");
-    const job: any = { strictGuard: true, baselineMessageIds: ["notice"], pinnedUserId: "u1" };
-    const frame = (rows: any[]) => run.runInNewContext({ job, window: {}, currentThreadId: "t",
-      urlMatch: true, candidateAllowed: true, promptNormWs: "Swift",
-      getNodeText: (e: any) => e.text, normWs: (t: string) => t, cleanChrome: (t: string) => t,
-      isBaselineNode: (e: any) => e === notice, diagState: {},
-      searchRoot: { querySelectorAll: (sel: string) => rows.filter((e: any) => e.id || sel.includes("data-message-role")) } });
-    assert.equal(frame([notice, u]).join("/"), "u1/user");
-    assert.equal(frame([notice, u, v, other]).join("/"), "u1/user");
-    assert.equal(frame([notice, u, a]).join("/"), "a1/assistant");
-    assert.equal(frame([notice, u]).join("/"), "a1/assistant");
+    const collision = row("u1", "user", "different");
+    const newJob = () => ({ strictGuard: true, baselineMessageIds: ["notice"] });
+    function report(rows: Row[], urlMatch: boolean | null, job = newJob()) {
+      const [id, role] = run.runInNewContext({ job, currentThreadId: "t", urlMatch,
+        candidateAllowed: true, promptNormWs: "Swift", diagState: {},
+        getNodeText: (e: Row) => e.text, normWs: (t: string) => t,
+        isBaselineNode: (e: Row) => e === notice, searchRoot: { querySelectorAll: () => rows } });
+      return id ? id + "/" + role : undefined;
+    }
+
+    // The first frame on the new thread can precede URL confirmation.
+    assert.equal(report([notice, u, a], null), "a1/assistant");
+    assert.equal(report([notice, u, a], false), undefined);
+
+    const job = newJob();
+    const frame = (rows: Row[]) => report(rows, true, job);
+    function checkInvalidFrames(expected: string) {
+      for (const rows of [[u, notice], [notice, u, collision, other]]) {
+        // Swift keeps the previous tail when the poll reports no row.
+        const reported = frame(rows);
+        if (reported !== undefined) assert.equal(reported, expected);
+        assert.equal(frame([notice, u]), expected);
+      }
+    }
+    assert.equal(frame([notice, u]), "u1/user");
+    assert.equal(frame([notice, u, v, other]), "u1/user");
+    checkInvalidFrames("u1/user");
+    assert.equal(frame([notice, u, a]), "a1/assistant");
+    assert.equal(frame([notice, u]), "a1/assistant");
+    assert.equal(frame([notice, u, a, v, other]), "a1/assistant");
+    assert.equal(frame([notice, u, v, other]), "a1/assistant");
+    checkInvalidFrames("a1/assistant");
   });
 });
 
