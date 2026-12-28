@@ -4,12 +4,20 @@ import WebKit
 /// invalidates outstanding observations. Messages carry only an opaque binding.
 @MainActor
 final class GroupSessionObserver: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+  enum VerificationOutcome: Equatable {
+    case skipped
+    case unbound
+    case failed
+    case verified
+  }
+
   private(set) weak var view: WKWebView?
   private(set) var document = UUID()
+  private(set) var nextCheck = ContinuousClock.now
+  private(set) var sawExpiry = false
   private var urlObservation: NSKeyValueObservation?
   private var observation = UUID()
   private var checking: UUID?
-  private var nextCheck = ContinuousClock.now
   private let onExpiry: (GroupSessionObserver) -> Void
 
   init(view: WKWebView, onExpiry: @escaping (GroupSessionObserver) -> Void) {
@@ -30,6 +38,7 @@ final class GroupSessionObserver: NSObject, WKScriptMessageHandler, WKNavigation
   // An intervening login route cancels even an already running recovery
   // check. The account still advances only once per continuous loss.
   private func reportExpiry() {
+    sawExpiry = true
     observation = UUID()
     onExpiry(self)
   }
@@ -57,6 +66,7 @@ final class GroupSessionObserver: NSObject, WKScriptMessageHandler, WKNavigation
     document = UUID()
     checking = nil
     nextCheck = .now
+    sawExpiry = false
     bind()
   }
 
@@ -79,12 +89,14 @@ final class GroupSessionObserver: NSObject, WKScriptMessageHandler, WKNavigation
     view?.configuration.userContentController.removeScriptMessageHandler(forName: "museGroupSession")
   }
 
-  /// Only the result of a newly started verification can prove recovery.
-  /// A busy verifier, a navigation, or an indeterminate result leaves work blocked.
-  /// An unbound pre-finish document returns early without burning the 15s rate limit.
-  func verifyRecovery() async -> Bool {
+  /// Detailed verification outcome so cold recovery schedulers can distinguish
+  /// pre-bind frames (`.unbound`, no cooldown armed) from real bound checks
+  /// (`.failed` / `.verified`, 15s cooldown armed on `nextCheck`).
+  func verifyRecoveryOutcome() async -> VerificationOutcome {
     guard let view, let url = view.url, url.scheme == "https", Self.trusted(url.host?.lowercased() ?? ""),
-          !Self.isLogin(url), checking == nil, ContinuousClock.now >= nextCheck else { return false }
+          !Self.isLogin(url), checking == nil, ContinuousClock.now >= nextCheck else {
+      return .skipped
+    }
     let ticket = document
     let started = observation
     checking = ticket
@@ -98,11 +110,22 @@ final class GroupSessionObserver: NSObject, WKScriptMessageHandler, WKNavigation
       const ok = await window.__museVerifySession(true);
       return (ok === true && page.binding === ticket && page.revision === before) ? 'ok' : 'failed';
       """, arguments: ["ticket": ticket.uuidString], in: nil, contentWorld: .page)) as? String
-    if outcome != "unbound" && document == ticket {
+    if outcome == "unbound" {
+      return .unbound
+    }
+    if document == ticket {
       nextCheck = .now.advanced(by: .seconds(15))
     }
     guard observation == started, document == ticket, let current = view.url, current.scheme == "https",
-          Self.trusted(current.host?.lowercased() ?? ""), !Self.isLogin(current) else { return false }
-    return outcome == "ok"
+          Self.trusted(current.host?.lowercased() ?? ""), !Self.isLogin(current) else {
+      return .failed
+    }
+    return outcome == "ok" ? .verified : .failed
+  }
+
+  /// Only the result of a newly started verification can prove recovery.
+  /// A busy verifier, a navigation, or an indeterminate result leaves work blocked.
+  func verifyRecovery() async -> Bool {
+    await verifyRecoveryOutcome() == .verified
   }
 }

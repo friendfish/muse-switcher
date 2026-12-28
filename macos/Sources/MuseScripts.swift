@@ -181,128 +181,258 @@ enum MuseScripts {
   })();
   """#
 
-  // Opt-in P05b remote-stop experiment script injected ONLY into dedicated .group WebViews
-  // when MUSE_SWITCHER_POC_STOP_MODE is "current_turn" or "abort_stream".
-  static func groupStopModeInitJs(mode: String) -> String {
-    let modeJson = jsonString(mode)
-    return #"""
-    (() => {
-      if (window !== window.top || location.protocol !== 'https:' ||
-          !/^(?:.+\.)?muse\.ai$/i.test(location.hostname)) return;
-      const stopMode = __STOP_MODE__;
-      window.__musePocStopMode = stopMode;
-      if (stopMode !== 'abort_stream') return;
+  // Passive stream tracker injected ONLY into dedicated .group WebViews when
+  // MUSE_SWITCHER_POC_STOP_MODE=abort_stream. Never sets an ambient action mode
+  // and never stamps requests by time window: a stream can be aborted only when
+  // an explicit per-call stop proves unique thread + current-turn ownership.
+  static let groupStreamTrackerInitJs: String = #"""
+  (() => {
+    if (window !== window.top || location.protocol !== 'https:' ||
+        !/^(?:.+\.)?muse\.ai$/i.test(location.hostname)) return;
+    if (window.__museGroupStreams) return;
 
-      const threadIdOf = (v) => {
-        const m = String(v || '').match(/^\/(?:thread|c|chat|s)\/([^/?#]+)/);
-        if (!m) return '';
-        return /^(?:new|new-chat|new_chat|create|draft|undefined|null)$/i.test(m[1]) ? '' : m[1];
-      };
-      let activeClaim = null;
-      const records = [];
-      const NON_GEN_PATH_RE = /^\/api\/(?:auth\/|client-version\b|falco\b|marketing\/|logout\b|metaconfig\/)/i;
-      const NOISE_URL_RE = /google-analytics|googletagmanager|\/cdn-cgi\/rum|\/otlp\/|\/pixel\//i;
+    const normWs = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+    const isPlaceholder = (id) => /^(?:new|new-chat|new_chat|create|draft|undefined|null)$/i.test(String(id || ''));
+    const threadIdOfPath = (v) => {
+      const s = String(v || '');
+      const m1 = s.match(/^\/(?:thread|c|chat|s)\/([^/?#]+)\/?$/i);
+      if (m1 && !isPlaceholder(m1[1])) return m1[1];
+      const m2 = s.match(/^\/api\/(?:conversations|threads|chats)\/([^/?#]+)/i);
+      if (m2 && !isPlaceholder(m2[1])) return m2[1];
+      return '';
+    };
+    const ALLOW_GEN_PATH_RE = /^(?:\/api\/(?:chat|messages|responses|completions)(?:\/|$)|\/api\/(?:conversations|threads|chats)\/[^/?#]+(?:\/(?:chat|messages|stream|completions|runs|turns))?\/?$|\/(?:thread|c|chat|s)\/[^/?#]+\/?$)/i;
+    const DENY_SUBPATH_RE = /\/(?:preferences?|settings?|rename|title|pin|archive|delete|feedback|rating|reaction|share|export|upload|files?|media|attachments?|auth|client-version|falco|marketing|logout|metaconfig)(?:\/|$)/i;
+    const THREAD_KEY_RE = /^(?:thread_?id|conversation_?id|chat_?id)$/i;
+    const USER_TURN_KEY_RE = /^(?:user_?message_?id|turn_?id|prompt_?id)$/i;
+    const ANY_MSG_KEY_RE = /^(?:id|message_?id|user_?message_?id|parent_?message_?id|turn_?id|prompt_?id|reply_?id|assistant_?message_?id)$/i;
+    const PROMPT_KEY_RE = /^(?:prompt|input|query)$/i;
 
-      window.__museGroupStreams = {
-        claim(jobId, sessionGen, expectedPath) {
-          if (!jobId || !Number.isInteger(sessionGen) || sessionGen < 0) return;
-          activeClaim = {
-            jobId: String(jobId),
-            sessionGen,
-            threadId: threadIdOf(expectedPath || location.pathname || ''),
-            epoch: window.__museGroupSession?.epoch,
-            claimedAt: Date.now()
-          };
-        },
-        abort(jobId, sessionGen, expectedPath) {
-          if (!jobId || !Number.isInteger(sessionGen) || sessionGen < 0) return 0;
-          if (window.__museGroupSession?.blocked) return 0;
-          if (window.__museInvalidatedThroughGen !== undefined && sessionGen <= window.__museInvalidatedThroughGen) return 0;
-          const expectedThread = threadIdOf(expectedPath || '');
-          const curEpoch = window.__museGroupSession?.epoch;
-          let aborted = 0;
-          for (const rec of records) {
-            if (rec.done || rec.jobId !== jobId || rec.sessionGen !== sessionGen || rec.epoch !== curEpoch) continue;
-            if (expectedThread && rec.threadId && rec.threadId !== expectedThread) continue;
-            rec.done = true;
-            try { rec.ctrl.abort(); aborted++; } catch (_) {}
+    const active = new Set();
+
+    const inspectBody = (rawBody) => {
+      if (typeof rawBody !== 'string' || !rawBody || rawBody.length > 262144) return null;
+      const trimmed = rawBody.trim();
+      if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null;
+      let parsed;
+      try { parsed = JSON.parse(trimmed); } catch (_) { return null; }
+      const threadIds = [];
+      const userTurnIds = [];
+      const allTurnIds = [];
+      const promptFields = [];
+      const scalars = [];
+      let budget = 400;
+      const walk = (node, depth) => {
+        if (budget <= 0 || depth > 8 || node == null) return;
+        budget--;
+        if (typeof node === 'string') {
+          const s = node.trim();
+          if (s) scalars.push(s);
+          return;
+        }
+        if (Array.isArray(node)) {
+          for (let i = 0; i < node.length && budget > 0; i++) walk(node[i], depth + 1);
+          return;
+        }
+        if (typeof node === 'object') {
+          for (const k of Object.keys(node)) {
+            if (budget <= 0) break;
+            const val = node[k];
+            if (typeof val === 'string') {
+              const sv = val.trim();
+              if (sv) {
+                if (THREAD_KEY_RE.test(k) && !isPlaceholder(sv)) threadIds.push(sv);
+                if (USER_TURN_KEY_RE.test(k)) userTurnIds.push(sv);
+                if (ANY_MSG_KEY_RE.test(k)) allTurnIds.push(sv);
+                if (depth <= 1 && PROMPT_KEY_RE.test(k)) promptFields.push(normWs(sv));
+              }
+            }
+            walk(val, depth + 1);
           }
-          if (activeClaim && activeClaim.jobId === jobId) activeClaim = null;
-          return aborted;
         }
       };
+      walk(parsed, 0);
+      return { isArray: Array.isArray(parsed), threadIds, userTurnIds, allTurnIds, promptFields, scalars };
+    };
 
-      if (typeof window.fetch === 'function') {
-        const prevFetch = window.fetch;
-        window.fetch = function(input, init) {
-          let method = 'GET', rawUrl = '';
-          try {
-            rawUrl = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
-            method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-          } catch (_) {}
-          const claim = activeClaim;
-          if (method !== 'POST' || !claim || window.__museGroupSession?.blocked ||
-              claim.epoch !== window.__museGroupSession?.epoch || Date.now() - claim.claimedAt > 45000 ||
-              (rawUrl && NOISE_URL_RE.test(rawUrl))) {
-            return prevFetch.apply(this, arguments);
-          }
-          let sameOrigin = false, pathname = '';
-          try {
-            const u = new URL(rawUrl || '', location.origin);
-            sameOrigin = u.origin === location.origin;
-            pathname = u.pathname || '';
-          } catch (_) {}
-          if (!sameOrigin || NON_GEN_PATH_RE.test(pathname)) {
-            return prevFetch.apply(this, arguments);
-          }
+    window.__museGroupStreams = {
+      abortProvenTurn(spec) {
+        if (!spec || typeof spec !== 'object') return { aborted: 0, reason: 'remote_stop_unproven' };
+        if (window.__museGroupSession?.blocked || window.__museAuthCheck?.status === 'invalid') {
+          return { aborted: 0, reason: 'session_invalidated' };
+        }
+        const sessionGen = spec.sessionGen;
+        if (!Number.isInteger(sessionGen) || sessionGen < 0) return { aborted: 0, reason: 'remote_stop_unproven' };
+        if (window.__museInvalidatedThroughGen !== undefined && sessionGen <= window.__museInvalidatedThroughGen) {
+          return { aborted: 0, reason: 'session_invalidated' };
+        }
+        const threadId = String(spec.threadId || '').trim();
+        const pinnedUserId = String(spec.pinnedUserId || '').trim();
+        const confirmedTailId = String(spec.confirmedTailId || '').trim();
+        const promptNorm = normWs(spec.promptText || '');
+        if (!threadId || isPlaceholder(threadId) || (!pinnedUserId && !confirmedTailId && !promptNorm)) {
+          return { aborted: 0, reason: 'remote_stop_unproven' };
+        }
+        if (active.size > 64) {
+          return { aborted: 0, reason: 'ambiguous_stream' };
+        }
+        const baseSet = new Set(Array.isArray(spec.baselineMessageIds) ? spec.baselineMessageIds : []);
+        const curEpoch = window.__museGroupSession?.epoch;
+        const matched = [];
 
-          const ctrl = new AbortController();
-          const upstream = (init && init.signal) || (typeof Request === 'function' && input instanceof Request ? input.signal : null);
-          if (upstream) {
-            if (upstream.aborted) ctrl.abort(upstream.reason);
-            else upstream.addEventListener('abort', () => ctrl.abort(upstream.reason), { once: true });
-          }
-          const rec = {
-            ctrl,
-            jobId: claim.jobId,
-            sessionGen: claim.sessionGen,
-            threadId: claim.threadId || threadIdOf(location.pathname || ''),
-            epoch: claim.epoch,
-            done: false
-          };
-          records.push(rec);
-          if (records.length > 12) records.splice(0, records.length - 12);
+        for (const rec of active) {
+          if (rec.done || rec.epoch !== curEpoch || rec.urlThreadConflict) continue;
+          if (rec.urlThreadId && rec.urlThreadId !== threadId) continue;
+          const info = inspectBody(rec.rawBody);
+          if (!info) continue;
+          if (info.threadIds.some((t) => t !== threadId)) continue;
+          const hasThreadProof =
+            rec.urlThreadId === threadId ||
+            info.threadIds.includes(threadId) ||
+            (info.isArray && info.scalars.includes(threadId));
+          if (!hasThreadProof) continue;
 
-          const nextInit = Object.assign({}, init || {}, { signal: ctrl.signal });
-          const p = prevFetch.call(this, input, nextInit);
-          p.then((res) => {
-            try {
-              rec.threadId = rec.threadId || threadIdOf(location.pathname || '');
-              if (!res || res.status >= 400 || res.status === 204 || !res.clone) {
-                rec.done = true;
-                return;
-              }
-              const cloned = res.clone();
-              const reader = cloned.body && typeof cloned.body.getReader === 'function' ? cloned.body.getReader() : null;
-              if (!reader) {
-                cloned.arrayBuffer().then(() => { rec.done = true; }, () => { rec.done = true; });
-                return;
-              }
-              const pump = () => reader.read().then(({ done }) => {
-                if (done) { rec.done = true; return; }
-                return pump();
-              }, () => { rec.done = true; });
-              pump();
-            } catch (_) {
-              rec.done = true;
-            }
-          }, () => { rec.done = true; });
-          return p;
-        };
+          if (info.userTurnIds.some((id) => baseSet.has(id) || (pinnedUserId && id !== pinnedUserId))) continue;
+          if (info.allTurnIds.length > 0 && baseSet.size > 0 && info.allTurnIds.every((id) => baseSet.has(id))) continue;
+          if (promptNorm && info.promptFields.some((pf) => pf && pf !== promptNorm && !pf.includes(promptNorm))) continue;
+
+          const normScalars = promptNorm ? info.scalars.map(normWs) : [];
+          const matchesPinned = Boolean(
+            pinnedUserId && !baseSet.has(pinnedUserId) &&
+            (info.allTurnIds.includes(pinnedUserId) || info.scalars.includes(pinnedUserId))
+          );
+          const matchesTail = Boolean(
+            confirmedTailId && !baseSet.has(confirmedTailId) &&
+            (info.allTurnIds.includes(confirmedTailId) || info.scalars.includes(confirmedTailId))
+          );
+          const matchesPrompt = Boolean(
+            promptNorm &&
+            normScalars.some((s) => s === promptNorm || (promptNorm.length >= 12 && s.includes(promptNorm)))
+          );
+          if (!matchesPinned && !matchesTail && !matchesPrompt) continue;
+          matched.push(rec);
+        }
+
+        if (matched.length === 0) return { aborted: 0, reason: 'remote_stop_unproven' };
+        if (matched.length > 1) return { aborted: 0, reason: 'ambiguous_stream' };
+        const only = matched[0];
+        only.done = true;
+        active.delete(only);
+        try {
+          only.ctrl.abort();
+          return { aborted: 1, reason: '' };
+        } catch (_) {
+          return { aborted: 0, reason: 'remote_stop_unproven' };
+        }
       }
-    })();
-    """#.replacingOccurrences(of: "__STOP_MODE__", with: modeJson)
-  }
+    };
+
+    if (typeof window.fetch === 'function') {
+      const prevFetch = window.fetch;
+      window.fetch = function(input, init) {
+        let method = 'GET', rawUrl = '';
+        try {
+          rawUrl = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
+          method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+        } catch (_) {}
+        if (method !== 'POST' || window.__museGroupSession?.blocked) {
+          return prevFetch.apply(this, arguments);
+        }
+        const hasInitBody = init && init.body !== undefined && init.body !== null;
+        if (hasInitBody && typeof init.body !== 'string') {
+          return prevFetch.apply(this, arguments);
+        }
+        let u = null;
+        try { u = new URL(rawUrl || '', location.origin); } catch (_) {}
+        if (!u || u.origin !== location.origin) {
+          return prevFetch.apply(this, arguments);
+        }
+        const pathname = u.pathname || '';
+        if (!ALLOW_GEN_PATH_RE.test(pathname) || DENY_SUBPATH_RE.test(pathname)) {
+          return prevFetch.apply(this, arguments);
+        }
+
+        const urlThreads = [];
+        const pathThread = threadIdOfPath(pathname);
+        if (pathThread) urlThreads.push(pathThread);
+        if (u.searchParams) {
+          for (const [k, v] of u.searchParams.entries()) {
+            const sv = String(v || '').trim();
+            if (sv && THREAD_KEY_RE.test(k) && !isPlaceholder(sv) && !urlThreads.includes(sv)) {
+              urlThreads.push(sv);
+            }
+          }
+        }
+        const syncBody = hasInitBody && typeof init.body === 'string' ? init.body : '';
+        if (hasInitBody && (!syncBody || syncBody.length > 262144)) {
+          return prevFetch.apply(this, arguments);
+        }
+
+        const ctrl = new AbortController();
+        const upstream = (init && init.signal) || (typeof Request === 'function' && input instanceof Request ? input.signal : null);
+        if (upstream) {
+          if (upstream.aborted) ctrl.abort(upstream.reason);
+          else upstream.addEventListener('abort', () => ctrl.abort(upstream.reason), { once: true });
+        }
+        const rec = {
+          ctrl,
+          urlThreadId: urlThreads.length === 1 ? urlThreads[0] : '',
+          urlThreadConflict: urlThreads.length > 1,
+          rawBody: syncBody,
+          epoch: window.__museGroupSession?.epoch,
+          done: false
+        };
+        if (!hasInitBody && typeof Request === 'function' && input instanceof Request && typeof input.clone === 'function') {
+          try {
+            input.clone().text().then((t) => {
+              if (typeof t === 'string' && t.length <= 262144) rec.rawBody = t;
+            }, () => {});
+          } catch (_) {}
+        }
+        active.add(rec);
+        const finish = () => {
+          rec.done = true;
+          active.delete(rec);
+        };
+
+        const nextInit = Object.assign({}, init || {}, { signal: ctrl.signal });
+        let p;
+        try {
+          p = prevFetch.call(this, input, nextInit);
+        } catch (err) {
+          finish();
+          throw err;
+        }
+        p.then((res) => {
+          try {
+            if (!res || res.status >= 400 || res.status === 204 || !res.clone) {
+              finish();
+              return;
+            }
+            const cloned = res.clone();
+            const reader = cloned.body && typeof cloned.body.getReader === 'function' ? cloned.body.getReader() : null;
+            if (!reader) {
+              if (typeof cloned.arrayBuffer === 'function') {
+                cloned.arrayBuffer().then(finish, finish);
+              } else {
+                finish();
+              }
+              return;
+            }
+            const pump = () => reader.read().then(({ done }) => {
+              if (done) { finish(); return; }
+              return pump();
+            }, finish);
+            pump();
+          } catch (_) {
+            finish();
+          }
+        }, finish);
+        return p;
+      };
+    }
+  })();
+  """#
 
   static let runtimeInitJs: String = #"""
   (() => {
@@ -3021,9 +3151,6 @@ enum MuseScripts {
         const markJobSubmitted = () => {
           submitClicked = true;
           jobRec.submitted = true;
-          if (strictGuard) {
-            window.__museGroupStreams?.claim?.(jobId, sessionGen, jobRec.lockedThreadPath || expectedPath || location.pathname || '');
-          }
         };
         const trySubmit = (attempt) => {
           try {
@@ -3081,10 +3208,19 @@ enum MuseScripts {
 """#.replacingOccurrences(of: "__PAYLOAD__", with: payloadJson)
   }
 
-  static func buildStopGroupWebViewJs(adapter: SiteAdapterConfig, cancelPendingGroupJobs: Bool = false, cancelJobIds: [String] = [], expectedPath: String = "", sessionGen: Int = -1, clickStopButton: Bool = true) -> String {
+  static func buildStopGroupWebViewJs(
+    adapter: SiteAdapterConfig,
+    cancelPendingGroupJobs: Bool = false,
+    cancelJobIds: [String] = [],
+    expectedPath: String = "",
+    sessionGen: Int = -1,
+    clickStopButton: Bool = true,
+    experimentalAction: String = "none"
+  ) -> String {
     let aJson = jsonString(adapter)
     let jobIdsJson = jsonString(cancelJobIds)
     let expectedPathJson = jsonString(expectedPath)
+    let actionJson = jsonString(experimentalAction)
     return """
     (() => {
       let cancelledJobs = 0;
@@ -3099,6 +3235,7 @@ enum MuseScripts {
         const cancelJobIds = \(jobIdsJson);
         const expectedPath = \(expectedPathJson);
         const sessionGen = \(sessionGen);
+        const requestedAction = \(actionJson);
         if (\(cancelPendingGroupJobs ? "true" : "false")) {
           if (Array.isArray(cancelJobIds) && cancelJobIds.length > 0) {
             // Targeted: revoke only the corresponding job(s), never a new
@@ -3144,10 +3281,23 @@ enum MuseScripts {
           return true;
         };
         if (!(\(clickStopButton ? "true" : "false"))) {
-          // P05: default fail-closed reports only the visible UI association.
-          // Opt-in window.__musePocStopMode (injected only in dedicated .group views)
-          // allows testing current_turn click or abort_stream cancellation on Mac.
-          const pocMode = typeof window.__musePocStopMode === 'string' ? window.__musePocStopMode : 'none';
+          // P05: action permission comes strictly per call from Swift (never
+          // from a page global), so delete/new-topic/retry/skip/reroute only
+          // revoke pending submits and never click or abort streams.
+          const norm = (v) => {
+            let out = '', sp = true;
+            const s = String(v || '');
+            for (let i = 0; i < s.length; i++) {
+              const c = s.charCodeAt(i);
+              if (c <= 32 || c === 160) {
+                if (!sp) { out += ' '; sp = true; }
+              } else {
+                out += s[i];
+                sp = false;
+              }
+            }
+            return out.trim();
+          };
           const job = cancelJobIds.length === 1 && window.__museGroupJobs?.[cancelJobIds[0]];
           const thread = threadIdOf(expectedPath);
           const jobValid = Boolean(
@@ -3155,56 +3305,130 @@ enum MuseScripts {
             sessionGen >= 0 && job.sessionGen === sessionGen &&
             location.protocol === 'https:' && /(^|[.])muse[.]ai[.]?$/i.test(location.hostname) &&
             thread && threadIdOf(job.lockedThreadPath || job.expectedPath) === thread &&
+            Array.isArray(job.baselineMessageIds) &&
             !window.__museGroupSession?.blocked && window.__museAuthCheck?.status !== 'invalid'
           );
-          let matchedControl = null;
-          const inspectTarget = () => {
-            if (!jobValid || !Array.isArray(job.baselineMessageIds) ||
-                !job.pinnedUserId || job.confirmedTail?.role !== 'assistant' || !job.confirmedTail.id) {
-              return 'unavailable';
-            }
 
-            // Recheck the pinned turn against the current DOM. A later user
-            // row, a remount or a duplicate ID can invalidate the last poll.
-            const rowSelector = '[data-message-id], [data-message-role]';
+          const rowSelector = '[data-message-id], [data-message-role]';
+          const inspectDomTurn = () => {
+            if (!jobValid) return { state: 'unavailable', tail: null };
             const rows = Array.from(document.querySelectorAll(rowSelector));
             const id = el => el.getAttribute('data-message-id');
             const role = el => el.getAttribute('data-message-role');
             const ids = rows.map(id).filter(Boolean);
-            if (new Set(ids).size !== ids.length) return 'ambiguous';
-            const pin = rows.findIndex(el => id(el) === job.pinnedUserId);
+            if (new Set(ids).size !== ids.length) return { state: 'ambiguous', tail: null };
             const base = job.baselineMessageIds;
+            if (!job.pinnedUserId) {
+              if (base.length) {
+                const prior = rows.findIndex(el => id(el) === base[base.length - 1] || el === job.baselineTailEl);
+                if (prior < 0) return { state: 'unavailable', tail: null };
+                const afterPriorUsers = rows.slice(prior + 1).filter(el => role(el) === 'user');
+                if (afterPriorUsers.length > 1) return { state: 'unavailable', tail: null };
+              } else if (rows.filter(el => role(el) === 'user').length > 1) {
+                return { state: 'unavailable', tail: null };
+              }
+              return { state: 'pre_pin', tail: null };
+            }
+            const pin = rows.findIndex(el => id(el) === job.pinnedUserId);
             if (base.length) {
               const prior = rows.findIndex(el => id(el) === base[base.length - 1] || el === job.baselineTailEl);
-              if (prior < 0 || prior >= pin) return 'unavailable';
+              if (prior < 0 || prior >= pin) return { state: 'unavailable', tail: null };
+            }
+            if (pin < 0 || role(rows[pin]) !== 'user' || rows[pin] !== job.pinnedUserEl) {
+              return { state: 'unavailable', tail: null };
+            }
+            const afterPin = rows.slice(pin + 1);
+            // Any subsequent user row ("下一问") or baseline row invalidates current-turn ownership.
+            if (!afterPin.every(el => role(el) === 'assistant' && id(el) && !base.includes(id(el)))) {
+              return { state: 'unavailable', tail: null };
+            }
+            if (afterPin.length === 0) {
+              return { state: 'awaiting_reply', tail: null };
+            }
+            if (job.confirmedTail?.role !== 'assistant' || !job.confirmedTail.id) {
+              return { state: 'awaiting_tail_confirm', tail: null };
             }
             const tail = rows[rows.length - 1];
-            if (pin < 0 || role(rows[pin]) !== 'user' || rows[pin] !== job.pinnedUserEl ||
-                id(tail) !== job.confirmedTail.id || pin === rows.length - 1 ||
-                !rows.slice(pin + 1).every(el => role(el) === 'assistant' && id(el) &&
-                  !base.includes(id(el)))) return 'unavailable';
+            if (id(tail) !== job.confirmedTail.id) {
+              return { state: 'unavailable', tail: null };
+            }
+            return { state: 'tail_ready', tail };
+          };
 
+          const explicitStopRe = /^(stop (generating|streaming|response|generation|reply)|cancel (generating|generation|response)|停止(生成|產生|回覆|回應|回答|输出|輸出)|取消(生成|產生|回覆|回應))$/i;
+          const genericStopRe = /^(stop|停止)$/i;
+          const explicitTestIdRe = /^(chat[-_]?stop|stop[-_]?(generating|generation|streaming|response|reply|turn)|muse[-_]?stop)([-_]?(button|btn))?$/i;
+          const nonGenMetaRe = /(aloud|tts|speech|speak|voice|audio|sound|listen|dictat|record|mic|share|sharing|upload|download|player|video|media|朗读|朗讀|语音|語音|播报|播報|播放|录音|錄音|分享)/i;
+
+          let matchedControl = null;
+          let matchedSpecific = false;
+          const domTurn = inspectDomTurn();
+          const inspectTarget = () => {
+            if (domTurn.state === 'ambiguous') return 'ambiguous';
+            if (domTurn.state !== 'tail_ready' || !domTurn.tail) return 'unavailable';
             let candidate = null;
+            let candidateSpecific = false;
             for (const b of document.querySelectorAll('button, [role="button"]')) {
-              if (b.disabled || b.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]') ||
+              if (b.disabled || b.closest?.('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]') ||
                   !isVis(b) || b.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) continue;
-              const label = (b.getAttribute('aria-label') || b.getAttribute('title') || b.innerText || '').trim();
-              if (!/^(stop|stop generating|stop response|停止|停止生成|停止產生|停止回覆|停止回應|取消生成|取消產生)$/i.test(label)) continue;
+              const rawLabels = [
+                b.getAttribute?.('aria-label'),
+                b.getAttribute?.('title'),
+                b.innerText,
+                b.textContent
+              ];
+              if (typeof b.querySelectorAll === 'function') {
+                for (const sub of b.querySelectorAll('[aria-label], [title], title')) {
+                  rawLabels.push(sub.getAttribute?.('aria-label'), sub.getAttribute?.('title'));
+                  if (String(sub.tagName || '').toLowerCase() === 'title') rawLabels.push(sub.textContent);
+                }
+              }
+              const labels = [];
+              for (const rl of rawLabels) {
+                const nl = norm(rl);
+                if (nl && !labels.includes(nl)) labels.push(nl);
+              }
+              const testId = norm(b.getAttribute?.('data-testid'));
+              const meta = norm([
+                testId,
+                b.getAttribute?.('id'),
+                b.getAttribute?.('name'),
+                typeof b.className === 'string' ? b.className : ''
+              ].join(' '));
+              const hasExplicitLabel = labels.some(l => explicitStopRe.test(l));
+              const hasGenericLabel = labels.some(l => genericStopRe.test(l));
+              const hasExplicitTestId = Boolean(testId && explicitTestIdRe.test(testId));
+              if (!hasExplicitLabel && !hasGenericLabel && !hasExplicitTestId) continue;
+
+              const allLabelsConsistent = labels.every(l => explicitStopRe.test(l) || genericStopRe.test(l));
+              const hasMetaConflict = nonGenMetaRe.test(meta);
+              if (!allLabelsConsistent || hasMetaConflict) {
+                // If an element combines an explicit generation-stop marker with a
+                // conflicting title/meta, fail closed as ambiguous; if it only had a
+                // generic "Stop" clarified by e.g. title="Stop reading aloud", skip it
+                // as a non-generation control.
+                if (hasExplicitLabel || hasExplicitTestId) return 'ambiguous';
+                continue;
+              }
               if (candidate) return 'ambiguous';
               candidate = b;
+              candidateSpecific = Boolean(hasExplicitLabel || hasExplicitTestId);
             }
             if (!candidate) return 'none';
-            if (candidate.closest(rowSelector) === tail &&
+            if (candidate.closest(rowSelector) === domTurn.tail &&
                 !candidate.closest('nav, aside, header, form, pre, code, [contenteditable="true"]')) {
               matchedControl = candidate;
+              matchedSpecific = candidateSpecific;
               return 'current_turn';
             }
             return 'unscoped';
           };
+
           const target = inspectTarget();
           const safeCancelled = Number.isSafeInteger(cancelledJobs) && cancelledJobs >= 0 ? cancelledJobs : 0;
-          if (pocMode === 'current_turn') {
-            if (target === 'current_turn' && matchedControl && !job.remoteStopClicked) {
+          if (requestedAction === 'current_turn') {
+            if (target === 'current_turn' && matchedControl && matchedSpecific &&
+                !job.remoteStopClicked && !job.remoteStopAborted) {
               job.remoteStopClicked = true;
               try {
                 const r = matchedControl.getBoundingClientRect();
@@ -3219,13 +3443,30 @@ enum MuseScripts {
             }
             return JSON.stringify({ clicked: false, cancelledJobs: safeCancelled, blocked: 'remote_stop_unproven', target, mode: 'current_turn', abortedStreams: 0 });
           }
-          if (pocMode === 'abort_stream') {
-            const rawAborted = jobValid ? Number(window.__museGroupStreams?.abort?.(cancelJobIds[0], sessionGen, expectedPath)) : 0;
-            const abortedStreams = Number.isSafeInteger(rawAborted) && rawAborted >= 0 ? rawAborted : 0;
+          if (requestedAction === 'abort_stream') {
+            const turnEligibleForStreamAbort =
+              jobValid && !job.remoteStopAborted && !job.remoteStopClicked &&
+              (domTurn.state === 'tail_ready' || domTurn.state === 'awaiting_tail_confirm' ||
+               domTurn.state === 'awaiting_reply' || domTurn.state === 'pre_pin');
+            const res = turnEligibleForStreamAbort
+              ? window.__museGroupStreams?.abortProvenTurn?.({
+                  threadId: thread,
+                  sessionGen,
+                  pinnedUserId: job.pinnedUserId || '',
+                  confirmedTailId: job.confirmedTail?.role === 'assistant' ? (job.confirmedTail.id || '') : '',
+                  promptText: job.promptText || '',
+                  baselineMessageIds: job.baselineMessageIds || []
+                })
+              : null;
+            const abortedStreams = res && res.aborted === 1 ? 1 : 0;
+            if (abortedStreams === 1) job.remoteStopAborted = true;
             return JSON.stringify({
-              clicked: false, cancelledJobs: safeCancelled,
-              blocked: abortedStreams > 0 ? '' : 'no_active_stream',
-              target, mode: 'abort_stream', abortedStreams
+              clicked: false,
+              cancelledJobs: safeCancelled,
+              blocked: abortedStreams === 1 ? '' : (res && res.reason ? res.reason : 'remote_stop_unproven'),
+              target,
+              mode: 'abort_stream',
+              abortedStreams
             });
           }
           return noClick('remote_stop_unproven', target);

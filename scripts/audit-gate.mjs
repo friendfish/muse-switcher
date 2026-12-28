@@ -329,19 +329,28 @@ assert(
 );
 
 const macGroupObserver = read("macos/Sources/GroupSessionObserver.swift");
+const macGroupSession = read("macos/Sources/GroupSession.swift");
 assert(
   macApp.includes("private func recoveryObserver(") &&
     macApp.includes("customWebView: target.customWebView") &&
     macGroupObserver.includes("return 'unbound';") &&
-    macGroupObserver.includes('if outcome != "unbound" && document == ticket'),
-  "macOS PoC recovery supports cold account probes and does not burn 15s cooldown on unbound frames"
+    macGroupObserver.includes('if outcome == "unbound"') &&
+    macGroupSession.includes("struct RecoveryQueue") &&
+    macApp.includes("private func enqueueColdRecovery(") &&
+    macApp.includes("private func runColdRecoveryTicket("),
+  "macOS PoC recovery coalesces cold account verifications with cooldown-aware bounded retries"
 );
 
 assert(
   macApp.includes('ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_STOP_MODE"]') &&
-    macApp.includes("if role == .group && POC_GROUP_STOP_MODE != .none") &&
-    macScriptsGuard.includes("static func groupStopModeInitJs("),
-  "macOS PoC opt-in P05b stop modes default off and inject only into dedicated .group views"
+    macApp.includes("if role == .group && POC_GROUP_STOP_MODE == .abortStream") &&
+    macApp.includes("experimentalAction: allowedAction.rawValue") &&
+    macApp.includes("GroupSession.beginStop(") &&
+    macApp.includes("GroupSession.preserveStoppedContent(") &&
+    macApp.includes("GroupSession.applyStopReceipt(") &&
+    macScriptsGuard.includes("static let groupStreamTrackerInitJs:") &&
+    !macScriptsGuard.includes("window.__musePocStopMode"),
+  "macOS PoC opt-in P05b stop modes use per-call authorization, proven stream ownership, and receipt-consistent state"
 );
 
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);

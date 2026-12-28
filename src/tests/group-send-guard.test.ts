@@ -25,7 +25,13 @@ function extractSendJs(): string {
 
 function extractStopJs(
   cancelPending: boolean,
-  opts: { cancelJobIds?: string[]; expectedPath?: string; sessionGen?: number; clickStopButton?: boolean } = {}
+  opts: {
+    cancelJobIds?: string[];
+    expectedPath?: string;
+    sessionGen?: number;
+    clickStopButton?: boolean;
+    experimentalAction?: string;
+  } = {}
 ): string {
   const start = swift.indexOf("static func buildStopGroupWebViewJs");
   assert.ok(start >= 0, "buildStopGroupWebViewJs present");
@@ -42,6 +48,7 @@ function extractStopJs(
     .replace("\\(jobIdsJson)", JSON.stringify(opts.cancelJobIds ?? []))
     .replace("\\(expectedPathJson)", JSON.stringify(opts.expectedPath ?? ""))
     .replace("\\(sessionGen)", String(opts.sessionGen ?? -1))
+    .replace("\\(actionJson)", JSON.stringify(opts.experimentalAction ?? "none"))
     .replace(
       '\\(clickStopButton ? "true" : "false")',
       opts.clickStopButton === false ? "false" : "true"

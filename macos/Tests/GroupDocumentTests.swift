@@ -38,17 +38,17 @@ import WebKit
     print("PASS old observation discarded")
     observer.renewBinding()
     let rebound = try await view.evaluateJavaScript("window.observed") as? String
-    precondition(rebound == observer.document.uuidString && second != observer.document && count == 0)
+    precondition(rebound == observer.document.uuidString && second != observer.document && count == 0 && !observer.sawExpiry)
     print("PASS native binding renewal, no unexpected events")
 
     let originDoc = try await localPage(baseURL: URL(string: "https://muse.ai/"))
     precondition(originDoc == observer.document)
-    let preRuntime = await observer.verifyRecovery()
-    precondition(!preRuntime)
+    let preRuntime = await observer.verifyRecoveryOutcome()
+    precondition(preRuntime == .unbound && !observer.sawExpiry)
     _ = try await view.evaluateJavaScript("window.__museVerifySession = async () => true; true")
-    let verified = await observer.verifyRecovery()
-    let throttled = await observer.verifyRecovery()
-    precondition(verified && !throttled && count == 0)
+    let verifiedOutcome = await observer.verifyRecoveryOutcome()
+    let throttledOutcome = await observer.verifyRecoveryOutcome()
+    precondition(verifiedOutcome == .verified && throttledOutcome == .skipped && count == 0)
     print("PASS unbound check preserves cooldown, bound check verifies and rate-limits")
     observer.detach()
   }

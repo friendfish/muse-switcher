@@ -34,17 +34,12 @@ private let MAX_WARM_VIEWS = 8
 private let POC_GROUP_WEBVIEW_ENABLED =
   ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_GROUP_WEBVIEW"] == "1"
 
-private enum PocGroupStopMode: String {
-  case none
-  case currentTurn = "current_turn"
-  case abortStream = "abort_stream"
-}
-
-// PoC P05b opt-in remote-stop experiment modes (effective only when POC_GROUP_WEBVIEW_ENABLED):
+// PoC P05b opt-in remote-stop experiment modes (effective only when POC_GROUP_WEBVIEW_ENABLED,
+// and authorized strictly per call on explicit stopGroupGeneration):
 // - unset / "none": fail-closed default, never clicks page stop button or aborts streams
-// - "current_turn": clicks only when a unique visible stop control is inside the pinned turn's tail assistant row
-// - "abort_stream": aborts in-flight chat POST fetch stream(s) tied to the target group job in the dedicated .group WebView
-private let POC_GROUP_STOP_MODE: PocGroupStopMode = {
+// - "current_turn": clicks only when a unique generation-specific stop control is inside the pinned turn's tail assistant row
+// - "abort_stream": aborts only a unique in-flight generation POST stream independently proven to match thread + current turn
+private let POC_GROUP_STOP_MODE: GroupSession.StopMode = {
   guard POC_GROUP_WEBVIEW_ENABLED else { return .none }
   switch ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_STOP_MODE"]?
     .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -132,8 +127,8 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
     ucc.addUserScript(WKUserScript(source: MuseScripts.backgroundSuspendInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
     if POC_GROUP_WEBVIEW_ENABLED {
       ucc.addUserScript(WKUserScript(source: MuseScripts.groupSessionInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-      if role == .group && POC_GROUP_STOP_MODE != .none {
-        ucc.addUserScript(WKUserScript(source: MuseScripts.groupStopModeInitJs(mode: POC_GROUP_STOP_MODE.rawValue), injectionTime: .atDocumentStart, forMainFrameOnly: true))
+      if role == .group && POC_GROUP_STOP_MODE == .abortStream {
+        ucc.addUserScript(WKUserScript(source: MuseScripts.groupStreamTrackerInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
       }
     }
     ucc.addUserScript(WKUserScript(source: MuseScripts.netHookInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -667,6 +662,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   // new work (P08). Captured per turn in runSingleMemberTurn.
   private var groupSessions: [String: GroupSession] = [:]
   private var coldObservers: [String: GroupSessionObserver] = [:]
+  private var coldRecoveryQueue = GroupSession.RecoveryQueue()
+  private var coldRecoveryWaitTask: Task<Void, Never>?
+  private var pendingColdLoginGen: [String: Int] = [:]
   // PoC: per-message group job identity so skip/reroute/stop revoke only the
   // corresponding job and verify view/session/route before clicking stop.
   private struct GroupJobInfo {
@@ -1727,6 +1725,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       entry.suspendTask = nil
       entry.webView.stopLoading()
       entry.webView.removeFromSuperview()
+      if POC_GROUP_WEBVIEW_ENABLED, !isQuitting,
+         groupSessions[accountId]?.awaitingRecovery == true,
+         pendingColdLoginGen[accountId] == generation(accountId) {
+        enqueueColdRecovery(accountId: accountId, generation: generation(accountId))
+      }
     }
   }
 
@@ -1773,18 +1776,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     invalidateAccountSession(id, change: .expiry)
   }
 
-  private func checkForRecovery(_ id: String, view: WKWebView) async {
+  @discardableResult
+  private func checkForRecoveryOutcome(_ id: String, view: WKWebView) async -> GroupSessionObserver.VerificationOutcome {
     guard let target = recoveryObserver(id, for: view),
-          let started = sessionSource(id, for: view) else { return }
-    let verified = await target.observer.verifyRecovery()
+          let started = sessionSource(id, for: view) else { return .skipped }
+    let outcome = await target.observer.verifyRecoveryOutcome()
+    guard outcome == .verified else { return outcome }
     let current = recoveryObserver(id, for: view) != nil ? sessionSource(id, for: view) : nil
     guard let idx = store.accounts.firstIndex(where: { $0.id == id }),
-          groupSessions[id]?.recover(started: started, current: current, verified: verified) == true else { return }
+          groupSessions[id]?.recover(started: started, current: current, verified: true) == true else {
+      return .failed
+    }
+    pendingColdLoginGen.removeValue(forKey: id)
+    discardColdRecovery(accountId: id, throughGeneration: started.generation)
     target.observer.renewBinding()
     store.accounts[idx].authState = "authenticated"
     persistAndEmit()
     // Read current UI errors and account details only from the new binding.
-    await probeAccountView(id, forceQuota: false, customWebView: target.customWebView)
+    await probeAccountView(id, forceQuota: target.customWebView != nil, customWebView: target.customWebView)
+    return .verified
+  }
+
+  private func checkForRecovery(_ id: String, view: WKWebView) async {
+    _ = await checkForRecoveryOutcome(id, view: view)
   }
 
   private func removeGroupEntry(_ accountId: String, through: Int? = nil) {
@@ -1810,9 +1824,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   /// their cancellation check trips before any further send/write/bind/stop.
   private func invalidateAccountSession(_ accountId: String, change: GroupSession.Change = .configuration) {
     let previous = generation(accountId)
-    guard groupSessions[accountId, default: GroupSession()].revoke(POC_GROUP_WEBVIEW_ENABLED ? change : .configuration) else { return }
+    guard groupSessions[accountId, default: GroupSession()].revoke(POC_GROUP_WEBVIEW_ENABLED ? change : .configuration) else {
+      if POC_GROUP_WEBVIEW_ENABLED && change == .expiry {
+        pendingColdLoginGen.removeValue(forKey: accountId)
+        discardColdRecovery(accountId: accountId, throughGeneration: previous)
+      }
+      return
+    }
     removeGroupEntry(accountId, through: previous)
     if let cold = coldObservers.removeValue(forKey: accountId) { cold.detach() }
+    discardColdRecovery(accountId: accountId, throughGeneration: previous)
     // Old in-flight messages must not stay "sending": a later skip/reroute
     // on them must not stop a new task on the same account/group. PoC only:
     // flag off keeps baseline behavior (turn continues in the main view).
@@ -1823,15 +1844,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     if change != .configuration {
       typedEmailHints.removeValue(forKey: accountId)
       metaEmailProbedAtMs.removeValue(forKey: accountId)
+      pendingColdLoginGen.removeValue(forKey: accountId)
     }
-    if change == .expiry, let idx = store.accounts.firstIndex(where: { $0.id == accountId }) {
-      store.accounts[idx].authState = "logged_out"
-      store.accounts[idx].quotaText = nil
-      store.accounts[idx].quotaPercent = nil
-      store.accounts[idx].quotaDetail = nil
-      store.accounts[idx].cookieExpiresAtMs = nil
-      store.accounts[idx].cookieSessionOnly = false
-      marked = true
+    if change == .expiry {
+      discardColdRecovery(accountId: accountId, throughGeneration: generation(accountId))
+      if let idx = store.accounts.firstIndex(where: { $0.id == accountId }) {
+        store.accounts[idx].authState = "logged_out"
+        store.accounts[idx].quotaText = nil
+        store.accounts[idx].quotaPercent = nil
+        store.accounts[idx].quotaDetail = nil
+        store.accounts[idx].cookieExpiresAtMs = nil
+        store.accounts[idx].cookieSessionOnly = false
+        marked = true
+      }
     }
     let retired = GroupSession.retireTurns(for: accountId, in: &store.groupChats, generations: &messageTurnGen)
     for id in retired { activeGroupJobByMsg.removeValue(forKey: id) }
@@ -1839,9 +1864,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   /// Builds a targeted stop script for one message's job under PoC, or nil
-  /// when the job cannot be identified (old/stale message): then only local
-  /// collection stops, no page click that could hit a new task.
-  private func targetedGroupStopJs(groupId: String, messageId: String, accountId: String, entry: WarmMuseView) -> String? {
+  /// when the job cannot be identified (old/stale message). Experimental remote
+  /// actions are opt-in per call (default `.none` revokes pending submits only).
+  private func targetedGroupStopJs(
+    groupId: String,
+    messageId: String,
+    accountId: String,
+    entry: WarmMuseView,
+    experimentalAction: GroupSession.StopMode = .none
+  ) -> String? {
     let host = entry.webView.url?.host ?? "muse.ai"
     let adapter = resolveAdapterForHost(store.siteAdapterOverrides, host: host)
     if !POC_GROUP_WEBVIEW_ENABLED {
@@ -1855,10 +1886,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           m.status == "queued" || m.status == "sending" || m.status == "streaming" else {
       return nil
     }
+    let allowedAction: GroupSession.StopMode =
+      (experimentalAction != .none && m.status != "queued" && sessionSource(accountId, for: entry.webView) != nil)
+      ? experimentalAction
+      : .none
     return MuseScripts.buildStopGroupWebViewJs(
       adapter: adapter, cancelPendingGroupJobs: true,
       cancelJobIds: [info.jobId], expectedPath: info.expectedPath, sessionGen: info.sessionGen,
-      clickStopButton: false
+      clickStopButton: false, experimentalAction: allowedAction.rawValue
     )
   }
 
@@ -1953,7 +1988,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
     }
     let entry = WarmMuseView(accountId: accountId, account: acc, frame: currentStageFrame(), controller: self)
-    coldObservers.removeValue(forKey: accountId)
+    coldObservers.removeValue(forKey: accountId)?.detach()
+    discardColdRecovery(accountId: accountId)
     warmPool[accountId] = entry
     entry.webView.isHidden = false
     if foreground {
@@ -2346,10 +2382,161 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     }
   }
 
+  private func enqueueColdRecovery(accountId: String, generation: Int) {
+    guard POC_GROUP_WEBVIEW_ENABLED else { return }
+    pendingColdLoginGen[accountId] = generation
+    if coldRecoveryQueue.enqueue(accountId: accountId, generation: generation) {
+      coldRecoveryWaitTask?.cancel()
+      coldRecoveryWaitTask = nil
+      drainColdRecoveryQueue()
+    }
+  }
+
+  private func discardColdRecovery(accountId: String, throughGeneration: Int? = nil) {
+    coldRecoveryQueue.discard(accountId: accountId, throughGeneration: throughGeneration)
+    if coldRecoveryQueue.isEmpty {
+      coldRecoveryWaitTask?.cancel()
+      coldRecoveryWaitTask = nil
+    }
+  }
+
+  private func drainColdRecoveryQueue() {
+    guard POC_GROUP_WEBVIEW_ENABLED, coldRecoveryQueue.beginDrain() else { return }
+    Task { @MainActor [weak self] in
+      while let self, !self.isQuitting {
+        let step = self.coldRecoveryQueue.nextStep(now: .now) { ticket in
+          self.warmPool[ticket.accountId] == nil &&
+          self.generation(ticket.accountId) == ticket.generation &&
+          self.groupSessions[ticket.accountId]?.awaitingRecovery == true &&
+          self.store.accounts.contains(where: { $0.id == ticket.accountId })
+        }
+        switch step {
+        case .empty:
+          return
+        case .run(let ticket):
+          await self.runColdRecoveryTicket(ticket)
+          try? await Task.sleep(nanoseconds: 400_000_000)
+        case .waitUntil(let deadline):
+          let waiter = Task {
+            try? await ContinuousClock().sleep(until: deadline)
+          }
+          self.coldRecoveryWaitTask = waiter
+          await waiter.value
+          self.coldRecoveryWaitTask = nil
+        }
+      }
+    }
+  }
+
+  /// Verifies newly imported login data for a cold account (even if its prior
+  /// record was `logged_out`). Stops immediately on confirmed expiry, warm-view
+  /// takeover, or generation change; schedules a bounded retry after the
+  /// observer's 15s cooldown on transient failures instead of spinning against the lock.
+  private func runColdRecoveryTicket(_ ticket: GroupSession.RecoveryQueue.Ticket) async {
+    let accountId = ticket.accountId
+    guard POC_GROUP_WEBVIEW_ENABLED, !isQuitting,
+          warmPool[accountId] == nil,
+          generation(accountId) == ticket.generation,
+          groupSessions[accountId]?.awaitingRecovery == true,
+          let acc = store.accounts.first(where: { $0.id == accountId }) else { return }
+
+    syncingAccountIds.insert(accountId)
+    emitSnapshot()
+    defer {
+      syncingAccountIds.remove(accountId)
+      emitSnapshot()
+    }
+
+    let uuid = deterministicDataStoreUUID(for: accountId)
+    let ds = WKWebsiteDataStore(forIdentifier: uuid)
+    if let proxyUrl = acc.proxyUrl, let proxyCfg = makeProxyConfiguration(from: proxyUrl) {
+      ds.proxyConfigurations = [proxyCfg]
+    } else {
+      ds.proxyConfigurations = []
+    }
+    let cfg = WKWebViewConfiguration()
+    cfg.websiteDataStore = ds
+    let ucc = WKUserContentController()
+    if let tz = acc.timezone, !tz.isEmpty {
+      ucc.addUserScript(WKUserScript(source: MuseScripts.timezoneOverrideJs(tz), injectionTime: .atDocumentStart, forMainFrameOnly: false))
+    }
+    ucc.addUserScript(WKUserScript(source: MuseScripts.groupSessionInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    ucc.addUserScript(WKUserScript(source: MuseScripts.runtimeInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    cfg.userContentController = ucc
+
+    let tempWv = WKWebView(frame: NSRect(x: -2400, y: -2400, width: 1024, height: 768), configuration: cfg)
+    let observer = GroupSessionObserver(view: tempWv) { [weak self] source in
+      self?.sessionExpired(accountId, from: source)
+    }
+    coldObservers[accountId] = observer
+    tempWv.navigationDelegate = observer
+    tempWv.isHidden = true
+    tempWv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+    containerView.addSubview(tempWv)
+    defer {
+      if coldObservers[accountId]?.view === tempWv { coldObservers.removeValue(forKey: accountId)?.detach() }
+      tempWv.stopLoading()
+      tempWv.removeFromSuperview()
+    }
+
+    tempWv.load(URLRequest(url: URL(string: "https://muse.ai/")!))
+
+    var retryDeadline: ContinuousClock.Instant? = nil
+    for poll in 0..<10 {
+      try? await Task.sleep(nanoseconds: poll == 0 ? 1_600_000_000 : 1_000_000_000)
+      if isQuitting || warmPool[accountId] != nil || generation(accountId) != ticket.generation { return }
+      if coldObservers[accountId]?.view !== tempWv { return }
+      if observer.sawExpiry {
+        pendingColdLoginGen.removeValue(forKey: accountId)
+        if let idx = store.accounts.firstIndex(where: { $0.id == accountId }),
+           store.accounts[idx].authState != "logged_out" {
+          store.accounts[idx].authState = "logged_out"
+          persistAndEmit()
+        }
+        return
+      }
+      let outcome = await checkForRecoveryOutcome(accountId, view: tempWv)
+      if isQuitting || warmPool[accountId] != nil || generation(accountId) != ticket.generation { return }
+      if groupSessions[accountId]?.awaitingRecovery != true || outcome == .verified {
+        return
+      }
+      if observer.sawExpiry {
+        pendingColdLoginGen.removeValue(forKey: accountId)
+        if let idx = store.accounts.firstIndex(where: { $0.id == accountId }),
+           store.accounts[idx].authState != "logged_out" {
+          store.accounts[idx].authState = "logged_out"
+          persistAndEmit()
+        }
+        return
+      }
+      if outcome == .unbound {
+        continue
+      }
+      // A bound check ran and failed without confirmed logout: observer.nextCheck
+      // now holds the 15s cooldown deadline. Release tempWv immediately and
+      // schedule a bounded retry when the cooldown expires.
+      retryDeadline = max(observer.nextCheck, ContinuousClock.now.advanced(by: .seconds(15)))
+      break
+    }
+
+    let deadline = retryDeadline ?? ContinuousClock.now.advanced(by: .seconds(15))
+    let scheduled = coldRecoveryQueue.scheduleRetry(
+      for: ticket,
+      retryAt: deadline,
+      currentGeneration: generation(accountId),
+      stillAwaitingRecovery: groupSessions[accountId]?.awaitingRecovery == true,
+      hasWarmView: warmPool[accountId] != nil
+    )
+    if !scheduled && generation(accountId) == ticket.generation {
+      pendingColdLoginGen.removeValue(forKey: accountId)
+    }
+  }
+
   /// Syncs a cold (not in warmPool) Muse account via a short-lived off-screen hidden WKWebView
   /// sharing that account's isolated WKWebsiteDataStore + proxy, so ALL accounts show live quota/email/avatar!
   private func syncColdAccountInBackground(_ accountId: String) async {
     guard warmPool[accountId] == nil,
+          groupSessions[accountId]?.awaitingRecovery != true,
           let acc = store.accounts.first(where: { $0.id == accountId }),
           acc.authState != "logged_out" else { return }
 
@@ -2407,8 +2594,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let shouldForce = (attempt == 1 || attempt == 4)
       await probeAccountView(accountId, forceQuota: shouldForce, customWebView: tempWv)
       guard let cur = store.accounts.first(where: { $0.id == accountId }) else { break }
-      if cur.authState == "logged_out" { break }
-      if groupSessions[accountId]?.awaitingRecovery != true && cur.quotaDetail != nil && cur.avatarUrl != nil { break }
+      if cur.authState == "logged_out" || groupSessions[accountId]?.awaitingRecovery == true { break }
+      if cur.quotaDetail != nil && cur.avatarUrl != nil { break }
     }
   }
 
@@ -2418,7 +2605,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     defer { coldSyncInflight = false }
 
     let targets = store.accounts
-      .filter { $0.authState != "logged_out" && warmPool[$0.id] == nil && ($0.quotaDetail == nil || $0.avatarUrl == nil || $0.email == nil || groupSessions[$0.id]?.awaitingRecovery == true) }
+      .filter { $0.authState != "logged_out" && warmPool[$0.id] == nil && groupSessions[$0.id]?.awaitingRecovery != true && ($0.quotaDetail == nil || $0.avatarUrl == nil || $0.email == nil) }
       .map(\.id)
     for id in targets {
       if isQuitting { break }
@@ -2438,10 +2625,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       emitSnapshot()
       try? await Task.sleep(nanoseconds: 600_000_000)
     }
+    if includeCold && POC_GROUP_WEBVIEW_ENABLED {
+      for acc in store.accounts where warmPool[acc.id] == nil && groupSessions[acc.id]?.awaitingRecovery == true && (acc.authState != "logged_out" || pendingColdLoginGen[acc.id] == generation(acc.id)) {
+        enqueueColdRecovery(accountId: acc.id, generation: generation(acc.id))
+      }
+    }
     if includeCold && !coldSyncInflight {
       coldSyncInflight = true
       defer { coldSyncInflight = false }
-      let coldAccounts = store.accounts.filter { $0.authState != "logged_out" && warmPool[$0.id] == nil }
+      let coldAccounts = store.accounts.filter {
+        $0.authState != "logged_out" && warmPool[$0.id] == nil && groupSessions[$0.id]?.awaitingRecovery != true
+      }
       for acc in coldAccounts {
         if isQuitting { break }
         if !hasSameProxyWarmConflict(for: acc) && warmPool.count < MAX_WARM_VIEWS {
@@ -3025,6 +3219,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         pinned: pinned, tags: tags
       )
       store.accounts.append(rec)
+      if POC_GROUP_WEBVIEW_ENABLED && !cookies.isEmpty {
+        _ = groupSessions[id, default: GroupSession()].revoke(.replacement)
+        pendingColdLoginGen[id] = generation(id)
+      }
       activeAccountId = id
       store.lastActiveAccountId = id
       activeSection = "accounts"
@@ -3106,6 +3304,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         invalidateAccountSession(id, change: importedCookies == nil ? .configuration : .replacement)
       }
       if let importedCookies {
+        if POC_GROUP_WEBVIEW_ENABLED {
+          pendingColdLoginGen[id] = generation(id)
+        }
         metaEmailProbedAtMs.removeValue(forKey: id)
         _ = try await ensureAccountView(id, foreground: activeAccountId == id, initialCookies: importedCookies, clearBeforeImport: true)
         if store.accounts.first(where: { $0.id == id })?.email == nil {
@@ -3129,6 +3330,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         entry.webView.removeFromSuperview()
       }
       invalidateAccountSession(id)
+      pendingColdLoginGen.removeValue(forKey: id)
+      discardColdRecovery(accountId: id)
       groupSessions.removeValue(forKey: id)
       typedEmailHints.removeValue(forKey: id)
       metaEmailProbedAtMs.removeValue(forKey: id)
@@ -3168,6 +3371,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let uuid = deterministicDataStoreUUID(for: id)
       let ds = warmPool[id]?.dataStore ?? WKWebsiteDataStore(forIdentifier: uuid)
       invalidateAccountSession(id, change: .replacement)
+      pendingColdLoginGen.removeValue(forKey: id)
+      discardColdRecovery(accountId: id)
       let clearing = generation(id)
       if POC_GROUP_WEBVIEW_ENABLED { removeWarmEntry(id) }
       await ds.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
@@ -4007,9 +4212,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
       cancelGroupTasksOnly(groupId: gid)
       if POC_GROUP_WEBVIEW_ENABLED && hadActiveGroupTurn {
-        notice = "群聊已删除并停止本地采集；未点击页面停止按钮，远端旁聊可能仍在生成"
+        notice = "群聊已删除并停止本地采集；未触发远端停止，远端旁聊可能仍在生成"
       }
-      for m in store.groupChats[idx].messages { messageTurnGen.removeValue(forKey: m.id) }
+      for m in store.groupChats[idx].messages {
+        messageTurnGen.removeValue(forKey: m.id)
+        activeGroupJobByMsg.removeValue(forKey: m.id)
+      }
       store.groupChats.remove(at: idx)
       if activeGroupId == gid { activeGroupId = store.groupChats.first?.id }
       return try toJsonObj(persistAndEmit())
@@ -4053,13 +4261,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         $0.role == "assistant" && $0.sender?.kind == "muse" && ($0.status == "sending" || $0.status == "streaming")
       }
       cancelGroupTasksOnly(groupId: gid)
-      for m in store.groupChats[idx].messages { messageTurnGen.removeValue(forKey: m.id) }
+      for m in store.groupChats[idx].messages {
+        messageTurnGen.removeValue(forKey: m.id)
+        activeGroupJobByMsg.removeValue(forKey: m.id)
+      }
       store.groupChats[idx].messages = []
       store.groupChats[idx].threadBindings = []
       if !keep { store.groupChats[idx].sharedContext = "" }
       groupContextSynced = groupContextSynced.filter { !$0.key.hasPrefix("\(gid)|") }
       notice = POC_GROUP_WEBVIEW_ENABLED && hadActiveGroupTurn
-        ? "已开启新话题并停止本地采集；未点击页面停止按钮，远端旁聊可能仍在生成"
+        ? "已开启新话题并停止本地采集；未触发远端停止，远端旁聊可能仍在生成"
         : (keep ? "已开启新话题（保留共享上下文）" : "已开启新话题")
       return try toJsonObj(persistAndEmit())
 
@@ -4655,7 +4866,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             authState: item.cookies.isEmpty ? "unknown" : "authenticated",
             cookieExpiresAtMs: exp.expiresAtMs, cookieSessionOnly: exp.sessionOnly, lastSyncedAtMs: nil
           ))
-          if !item.cookies.isEmpty { _ = await writeCookies(item.cookies, toAccountId: id) }
+          if !item.cookies.isEmpty {
+            if POC_GROUP_WEBVIEW_ENABLED {
+              _ = groupSessions[id, default: GroupSession()].revoke(.replacement)
+            }
+            let n = await writeCookies(item.cookies, toAccountId: id)
+            if POC_GROUP_WEBVIEW_ENABLED && n > 0 {
+              pendingColdLoginGen[id] = generation(id)
+              if warmPool[id] == nil {
+                enqueueColdRecovery(accountId: id, generation: generation(id))
+              }
+            }
+          }
         }
         if activeAccountId == nil { activeAccountId = store.accounts.first?.id }
         notice = "已从旧版 Chrome 扩展迁移 \(accounts.count) 个 Muse 账号"
@@ -4705,8 +4927,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     var out: [EligibleMember] = []
     for m in group.members {
       if m.kind == "muse" {
-        if let acc = store.accounts.first(where: { $0.id == m.id }), acc.authState != "logged_out",
-           groupSessions[acc.id]?.awaitingRecovery != true, accountErrors[acc.id] == nil {
+        if let acc = store.accounts.first(where: { $0.id == m.id }),
+           (groupSessions[acc.id] ?? GroupSession()).isAccountEligible(
+             authState: acc.authState,
+             hasPageError: accountErrors[acc.id] != nil
+           ) {
           out.append(EligibleMember(key: m, alias: acc.alias))
         }
       } else if let ext = store.externalAgents.first(where: { $0.id == m.id }) {
@@ -4774,118 +4999,145 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   // A UI association is diagnostic only by default. Never log page content, identifiers,
-  // or raw JavaScript errors, and never turn an unscoped match into permission to click.
-  private enum StopTarget: String, Decodable {
-    case unavailable, none, unscoped, ambiguous, currentTurn = "current_turn"
+  // or raw JavaScript errors, and never authorize experimental stop actions outside explicit stopGroupGeneration.
+  private struct PendingStopEval {
+    let accountId: String
+    let entry: WarmMuseView
+    let messageId: String
+    let stopJs: String
+    let requestedMode: GroupSession.StopMode
+    let observeReceipt: Bool
+    let expectedRunGen: Int
+    let expectedMsgGen: Int
+    let expectedSource: GroupSession.Source?
   }
 
-  private struct StopObservation: Decodable {
-    let clicked: Bool
-    let cancelledJobs: Int
-    let target: StopTarget
-    let mode: String?
-    let abortedStreams: Int?
-  }
-
-  private func cancelGroupTasksOnly(groupId: String, observeStop: Bool = false) {
+  private func prepareGroupCancellation(groupId: String, allowExperimentalStop: Bool = false) -> [PendingStopEval] {
     groupRunGen[groupId, default: 0] += 1
+    let run = groupRunGen[groupId] ?? 0
     if let tasks = activeGroupTasks.removeValue(forKey: groupId) {
       for (_, t) in tasks { t.cancel() }
     }
+    var pending: [PendingStopEval] = []
     if let g = store.groupChats.first(where: { $0.id == groupId }) {
       let activeMsgs = g.messages.filter {
         $0.role == "assistant" && ($0.status == "sending" || $0.status == "streaming") && $0.sender?.kind == "muse"
       }
       let diagEnabled = ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_STOP_DIAGNOSTICS"] == "1"
+      let requestedMode: GroupSession.StopMode = allowExperimentalStop ? POC_GROUP_STOP_MODE : .none
       for accId in Set(activeMsgs.compactMap { $0.sender?.id }) {
         guard let entry = groupTurnView(forAccountId: accId) else { continue }
         if POC_GROUP_WEBVIEW_ENABLED {
           // One targeted stop per active message/job on this account.
-          // PoC fail-closed default (real-account P05): revoke unsubmitted jobs and
-          // stop local collection only; opt-in POC_GROUP_STOP_MODE tests scoped P05b cancellation.
+          // Non-stop entry points always pass `.none` (revoke pending jobs only);
+          // only explicit `stopGroupGeneration` authorizes `POC_GROUP_STOP_MODE`.
           for m in activeMsgs where m.sender?.id == accId {
-            if let stopJs = targetedGroupStopJs(groupId: groupId, messageId: m.id, accountId: accId, entry: entry) {
-              guard observeStop, (diagEnabled || POC_GROUP_STOP_MODE != .none),
-                    let source = sessionSource(accId, for: entry.webView),
-                    let info = activeGroupJobByMsg[m.id] else {
-                entry.webView.evaluateJavaScript(stopJs, completionHandler: nil)
-                continue
-              }
-              let run = groupRunGen[groupId]
-              let messageId = m.id
-              entry.webView.evaluateJavaScript(stopJs) { [weak self, weak entry] value, _ in
-                guard let self, let entry, self.groupPool[accId] === entry,
-                      self.sessionSource(accId, for: entry.webView) == source,
-                      self.groupRunGen[groupId] == run, (self.messageTurnGen[messageId] ?? 0) == info.msgGen,
-                      let gIdx = self.store.groupChats.firstIndex(where: { $0.id == groupId }),
-                      let mIdx = self.store.groupChats[gIdx].messages.firstIndex(where: { $0.id == messageId }),
-                      self.store.groupChats[gIdx].messages[mIdx].status == "stopped",
-                      let raw = value as? String, raw.utf8.count <= 320,
-                      let receipt = try? JSONDecoder().decode(StopObservation.self, from: Data(raw.utf8)),
-                      (0...1).contains(receipt.cancelledJobs) else { return }
-                let aborted = receipt.abortedStreams ?? 0
-                guard (0...12).contains(aborted) else { return }
-                switch POC_GROUP_STOP_MODE {
-                case .none:
-                  guard !receipt.clicked && aborted == 0 else { return }
-                  if diagEnabled {
-                    NSLog("Group stop UI target=%@ pendingCancelled=%ld", receipt.target.rawValue, receipt.cancelledJobs)
-                  }
-                case .currentTurn:
-                  guard (!receipt.clicked || receipt.target == .currentTurn) && aborted == 0 else { return }
-                  if diagEnabled {
-                    NSLog("Group stop UI mode=current_turn target=%@ clicked=%d pendingCancelled=%ld",
-                          receipt.target.rawValue, receipt.clicked ? 1 : 0, receipt.cancelledJobs)
-                  }
-                  self.store.groupChats[gIdx].messages[mIdx].error = receipt.clicked
-                    ? "已停止本地采集；实验模式 current_turn 已点击本轮唯一停止控件（target=current_turn，请刷新复核 P05b）"
-                    : "已停止本地采集；实验模式 current_turn 未点击（target=\(receipt.target.rawValue)），远端旁聊可能仍在生成"
-                  _ = self.persistAndEmit()
-                case .abortStream:
-                  guard !receipt.clicked else { return }
-                  if diagEnabled {
-                    NSLog("Group stop UI mode=abort_stream target=%@ abortedStreams=%ld pendingCancelled=%ld",
-                          receipt.target.rawValue, aborted, receipt.cancelledJobs)
-                  }
-                  self.store.groupChats[gIdx].messages[mIdx].error = aborted > 0
-                    ? "已停止本地采集；实验模式 abort_stream 已中止 \(aborted) 条本页流式请求（target=\(receipt.target.rawValue)，请刷新复核 P05b）"
-                    : "已停止本地采集；实验模式 abort_stream 未发现活动流（target=\(receipt.target.rawValue)），远端旁聊可能仍在生成"
-                  _ = self.persistAndEmit()
-                }
-              }
+            let source = sessionSource(accId, for: entry.webView)
+            let effectiveMode: GroupSession.StopMode = source != nil ? requestedMode : .none
+            if let stopJs = targetedGroupStopJs(
+              groupId: groupId,
+              messageId: m.id,
+              accountId: accId,
+              entry: entry,
+              experimentalAction: effectiveMode
+            ) {
+              let info = activeGroupJobByMsg.removeValue(forKey: m.id)
+              let shouldObserve = allowExperimentalStop
+                && (diagEnabled || effectiveMode != .none)
+                && source != nil
+                && info != nil
+              pending.append(PendingStopEval(
+                accountId: accId,
+                entry: entry,
+                messageId: m.id,
+                stopJs: stopJs,
+                requestedMode: effectiveMode,
+                observeReceipt: shouldObserve,
+                expectedRunGen: run,
+                expectedMsgGen: info?.msgGen ?? (messageTurnGen[m.id] ?? 0),
+                expectedSource: source
+              ))
             }
           }
         } else {
           let host = entry.webView.url?.host ?? "muse.ai"
           let adapter = resolveAdapterForHost(store.siteAdapterOverrides, host: host)
           let stopJs = MuseScripts.buildStopGroupWebViewJs(adapter: adapter)
-          entry.webView.evaluateJavaScript(stopJs, completionHandler: nil)
+          pending.append(PendingStopEval(
+            accountId: accId,
+            entry: entry,
+            messageId: "",
+            stopJs: stopJs,
+            requestedMode: .none,
+            observeReceipt: false,
+            expectedRunGen: run,
+            expectedMsgGen: 0,
+            expectedSource: nil
+          ))
+        }
+      }
+    }
+    return pending
+  }
+
+  private func dispatchPendingStopEvals(_ evals: [PendingStopEval], groupId: String) {
+    let diagEnabled = ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_STOP_DIAGNOSTICS"] == "1"
+    for item in evals {
+      guard item.observeReceipt, let expectedSource = item.expectedSource else {
+        item.entry.webView.evaluateJavaScript(item.stopJs, completionHandler: nil)
+        continue
+      }
+      let accId = item.accountId
+      let messageId = item.messageId
+      let requestedMode = item.requestedMode
+      let expectedRunGen = item.expectedRunGen
+      let expectedMsgGen = item.expectedMsgGen
+      item.entry.webView.evaluateJavaScript(item.stopJs) { [weak self, weak entry = item.entry] value, _ in
+        guard let self, let entry, self.groupPool[accId] === entry,
+              let raw = value as? String, raw.utf8.count <= 320,
+              let receipt = try? JSONDecoder().decode(GroupSession.StopReceipt.self, from: Data(raw.utf8)),
+              let updatedNotice = GroupSession.applyStopReceipt(
+                receipt,
+                requestedMode: requestedMode,
+                groupId: groupId,
+                messageId: messageId,
+                expectedRunGen: expectedRunGen,
+                currentRunGen: self.groupRunGen[groupId],
+                expectedMsgGen: expectedMsgGen,
+                generations: self.messageTurnGen,
+                expectedSource: expectedSource,
+                currentSource: self.sessionSource(accId, for: entry.webView),
+                in: &self.store.groupChats
+              ) else { return }
+        if diagEnabled {
+          NSLog(
+            "Group stop UI mode=%@ target=%@ clicked=%d abortedStreams=%ld pendingCancelled=%ld",
+            requestedMode.rawValue,
+            receipt.target.rawValue,
+            receipt.clicked ? 1 : 0,
+            receipt.abortedStreams ?? 0,
+            receipt.cancelledJobs
+          )
+        }
+        if !updatedNotice.isEmpty {
+          self.notice = updatedNotice
+          _ = self.persistAndEmit()
         }
       }
     }
   }
 
+  private func cancelGroupTasksOnly(groupId: String) {
+    let evals = prepareGroupCancellation(groupId: groupId, allowExperimentalStop: false)
+    dispatchPendingStopEvals(evals, groupId: groupId)
+  }
+
   private func stopGroupGeneration(groupId: String) -> ManagerSnapshot {
-    let hadActiveMuseTurn = store.groupChats.first(where: { $0.id == groupId })?.messages.contains {
-      $0.role == "assistant" && $0.sender?.kind == "muse" && ($0.status == "sending" || $0.status == "streaming")
-    } ?? false
-    cancelGroupTasksOnly(groupId: groupId, observeStop: true)
-    if let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }) {
-      for i in store.groupChats[gIdx].messages.indices {
-        let st = store.groupChats[gIdx].messages[i].status
-        if store.groupChats[gIdx].messages[i].role == "assistant" && (st == "queued" || st == "sending" || st == "streaming") {
-          store.groupChats[gIdx].messages[i].status = "stopped"
-          store.groupChats[gIdx].messages[i].error = POC_GROUP_WEBVIEW_ENABLED
-            && store.groupChats[gIdx].messages[i].sender?.kind == "muse"
-            && st != "queued"
-            ? "已停止本地采集；未点击页面停止按钮，远端旁聊可能仍在生成（P05b 未满足）" : nil
-        }
-      }
-    }
-    notice = POC_GROUP_WEBVIEW_ENABLED && hadActiveMuseTurn
-      ? "已停止本地采集，未点击页面停止按钮，远端旁聊可能仍在生成"
-      : "已停止本轮群聊生成"
-    return persistAndEmit()
+    let evals = prepareGroupCancellation(groupId: groupId, allowExperimentalStop: true)
+    notice = GroupSession.beginStop(groupId: groupId, pocEnabled: POC_GROUP_WEBVIEW_ENABLED, in: &store.groupChats)
+    let snap = persistAndEmit()
+    dispatchPendingStopEvals(evals, groupId: groupId)
+    return snap
   }
 
   private func saveGroupShareImage(dataUrl: String, suggestedName: String) throws -> [String: Any] {
@@ -5145,6 +5397,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let promptText = effectiveGroupPrompt(content: userContent, quote: origUser?.quote, hasAttachments: !attachments.isEmpty)
     let alias = store.groupChats[gIdx].messages[mIdx].senderName
     let autoCh = store.groupChats[gIdx].messages[mIdx].autoRoutedChannel
+    let prevStatus = store.groupChats[gIdx].messages[mIdx].status
+    let wasActiveMuseTurn = sender.kind == "muse" && (prevStatus == "sending" || prevStatus == "streaming")
     if POC_GROUP_WEBVIEW_ENABLED, sender.kind == "muse", let entry = groupTurnView(forAccountId: sender.id),
        let stopJs = targetedGroupStopJs(groupId: groupId, messageId: messageId, accountId: sender.id, entry: entry) {
       entry.webView.evaluateJavaScript(stopJs, completionHandler: nil)
@@ -5155,8 +5409,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     store.groupChats[gIdx].messages[mIdx].status = "queued"
     store.groupChats[gIdx].messages[mIdx].content = ""
     store.groupChats[gIdx].messages[mIdx].error = nil
-    if POC_GROUP_WEBVIEW_ENABLED && sender.kind == "muse" {
-      notice = "已停止本地采集并重试；未点击页面停止按钮，旧旁聊远端可能仍在生成"
+    if POC_GROUP_WEBVIEW_ENABLED && wasActiveMuseTurn {
+      notice = "已停止本地采集并重试；未触发远端停止，旧旁聊远端可能仍在生成"
     }
     let snap = persistAndEmit()
     let runGen = groupRunGen[groupId] ?? 0
@@ -5182,7 +5436,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     activeGroupJobByMsg.removeValue(forKey: messageId)
     store.groupChats[gIdx].messages[mIdx].status = "stopped"
     store.groupChats[gIdx].messages[mIdx].error = POC_GROUP_WEBVIEW_ENABLED && wasActiveMuseTurn
-      ? "已跳过该成员并停止本地采集；未点击页面停止按钮，远端旁聊可能仍在生成" : "已跳过该成员"
+      ? "已跳过该成员并停止本地采集；未触发远端停止，远端旁聊可能仍在生成" : "已跳过该成员"
     return persistAndEmit()
   }
 
@@ -5199,6 +5453,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let attachments = origUser?.attachments ?? []
     guard !userContent.isEmpty || !attachments.isEmpty else { throw AppError("缺少原始提问") }
     let promptText = effectiveGroupPrompt(content: userContent, quote: origUser?.quote, hasAttachments: !attachments.isEmpty)
+    let prevStatus = store.groupChats[gIdx].messages[mIdx].status
+    let wasActivePrevMuseTurn = store.groupChats[gIdx].messages[mIdx].sender?.kind == "muse"
+      && (prevStatus == "sending" || prevStatus == "streaming")
     let prevStopTarget: (WarmMuseView, String)? = {
       guard let prevSender = store.groupChats[gIdx].messages[mIdx].sender,
             prevSender.kind == "muse",
@@ -5215,8 +5472,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     store.groupChats[gIdx].messages[mIdx].status = "queued"
     store.groupChats[gIdx].messages[mIdx].content = ""
     store.groupChats[gIdx].messages[mIdx].error = nil
-    if POC_GROUP_WEBVIEW_ENABLED && prevStopTarget != nil {
-      notice = "已改派并停止本地采集；未点击旧账号页面停止按钮，旧旁聊远端可能仍在生成"
+    if POC_GROUP_WEBVIEW_ENABLED && wasActivePrevMuseTurn && prevStopTarget != nil {
+      notice = "已改派并停止本地采集；未触发远端停止，旧旁聊远端可能仍在生成"
     }
     let snap = persistAndEmit()
     if let (prevEntry, stopJs) = prevStopTarget {
@@ -5926,13 +6183,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       var navigateRecoveryDone = false
       var sendRetries = 0
       var sendingStallReconcileDone = false
+      func flushStoppedSampleIfNeeded() {
+        if GroupSession.preserveStoppedContent(
+          groupId: groupId,
+          messageId: msgId,
+          content: lastRealText,
+          expectedMsgGen: expectedMsgGen,
+          generations: messageTurnGen,
+          in: &store.groupChats
+        ) {
+          _ = persistAndEmit()
+        }
+      }
 
       for _ in 0..<700 {
         try? await Task.sleep(nanoseconds: 450_000_000)
         if isCancelled() {
-          if !lastRealText.isEmpty && (messageTurnGen[msgId] ?? 0) == expectedMsgGen {
-            updateMsg(groupId: groupId, msgId: msgId, status: "stopped", content: lastRealText, error: POC_GROUP_WEBVIEW_ENABLED ? .some("已停止本地采集；未点击页面停止按钮，远端旁聊可能仍在生成（P05b 未满足）") : .some(nil), persist: true, expectedMsgGen: expectedMsgGen)
-          }
+          flushStoppedSampleIfNeeded()
           return nil
         }
         let pollJs = MuseScripts.buildGroupPollJs(
@@ -5943,7 +6210,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           expectedNewThread: expectedNewThread
         )
         guard let pObj = await evalJsonObj(pollJs) else { continue }
-        if isCancelled() { return nil }
+        if isCancelled() {
+          flushStoppedSampleIfNeeded()
+          return nil
+        }
         let state = (pObj["state"] as? String) ?? "streaming"
         let isTransient = (pObj["transient"] as? Bool) ?? false
         let txt = ((pObj["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6039,7 +6309,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           if mismatchSinceMs == nil { mismatchSinceMs = nowTs }
           let mismatchMs = Int(max(0, nowTs - (mismatchSinceMs ?? nowTs)))
           if GroupThreadHelper.mismatchPreservedDone(mismatchMs: mismatchMs, candidateLen: lastRealText.count) {
-            if isCancelled() { return nil }
+            if isCancelled() { flushStoppedSampleIfNeeded(); return nil }
             usageTracker.recordMuseTurn(accountId: member.key.id, alias: member.alias, inputText: prompts.combinedWebPrompt, outputText: lastRealText)
             updateMsg(groupId: groupId, msgId: msgId, status: "done", content: lastRealText, error: .some(nil), persist: true, expectedMsgGen: expectedMsgGen)
             return lastRealText
@@ -6062,13 +6332,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             entry.ready = false
             entry.webView.load(URLRequest(url: targetUrl))
             for _ in 0..<35 where !entry.ready {
-              if isCancelled() { return nil }
+              if isCancelled() { flushStoppedSampleIfNeeded(); return nil }
               try? await Task.sleep(nanoseconds: 350_000_000)
             }
             let recJs = MuseScripts.buildGroupSendJs(adapter: adapter, jobId: jobId, promptText: prompts.combinedWebPrompt, attachments: attachments, recoverOnly: true, recoverLastText: lastRealText, strictGuard: pocMuseMember, expectedPath: boundThreadUrl.flatMap { URL(string: $0)?.path } ?? expectedSendPath, sessionGen: sessionGenAtStart, baselineMessageIdsOverride: sentBaselineMessageIds)
             let navRecRes = (await evalJsonObj(recJs)) ?? [:]
             if pocMuseMember && ["recover_anchor_not_found", "cancelled", "logged_out", "wrong_host", "no_composer"].contains((navRecRes["status"] as? String) ?? "") {
-              if isCancelled() { return nil }
+              if isCancelled() { flushStoppedSampleIfNeeded(); return nil }
               updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("重载后未确认本轮消息锚点（PoC），回执不明，已停止自动补发，请检查专属旁聊"), persist: true, expectedMsgGen: expectedMsgGen)
               return nil
             }
@@ -6101,7 +6371,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
               entry.webView.reload()
             }
             for _ in 0..<35 where !entry.ready {
-              if isCancelled() { return nil }
+              if isCancelled() { flushStoppedSampleIfNeeded(); return nil }
               try? await Task.sleep(nanoseconds: 350_000_000)
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -6111,7 +6381,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
               if POC_GROUP_WEBVIEW_ENABLED {
                 // First submit may have happened; read-only verification
                 // found no anchor, so stop instead of submitting again.
-                if isCancelled() { return nil }
+                if isCancelled() { flushStoppedSampleIfNeeded(); return nil }
                 updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("重载后未确认本轮消息锚点（PoC），已停止自动补发，请检查专属旁聊"), persist: true, expectedMsgGen: expectedMsgGen)
                 return nil
               }
@@ -6144,7 +6414,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
               // A submit may already have happened (possibly before a
               // reload restored the draft into the composer): read-only
               // verification only, report receipt-unknown instead of resending.
-              if isCancelled() { return nil }
+              if isCancelled() { flushStoppedSampleIfNeeded(); return nil }
               updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("本轮可能已提交但回执不明（PoC），已停止自动补发，请检查专属旁聊"), persist: true, expectedMsgGen: expectedMsgGen)
               return nil
             }
@@ -6169,7 +6439,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             updateMsg(groupId: groupId, msgId: msgId, status: "streaming", content: txt, expectedMsgGen: expectedMsgGen)
           }
         } else if state == "done" {
-          if isCancelled() { return nil }
+          if isCancelled() { flushStoppedSampleIfNeeded(); return nil }
           let finalReply = !txt.isEmpty ? txt : lastRealText
           usageTracker.recordMuseTurn(accountId: member.key.id, alias: member.alias, inputText: prompts.combinedWebPrompt, outputText: finalReply)
           updateMsg(groupId: groupId, msgId: msgId, status: "done", content: finalReply, error: .some(nil), persist: true, expectedMsgGen: expectedMsgGen)
@@ -6181,7 +6451,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         }
       }
 
-      if isCancelled() { return nil }
+      if isCancelled() { flushStoppedSampleIfNeeded(); return nil }
       if !lastRealText.isEmpty {
         updateMsg(groupId: groupId, msgId: msgId, status: "done", content: lastRealText, error: .some(nil), persist: true, expectedMsgGen: expectedMsgGen)
         return lastRealText
@@ -6214,13 +6484,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private func mergeBackupPayload(_ payload: BackupPayload) async -> SyncImportSummary {
     var s = SyncImportSummary(addedAccounts: 0, updatedAccounts: 0, importedCookieAccounts: 0, mergedGroups: 0, mergedExternalAgents: 0, mergedSkills: 0, mergedPlugins: 0)
     for acc in payload.accounts {
-      let replacingCookies = payload.accountCookies[acc.id]?.isEmpty == false
+      let hasPayloadCookies = payload.accountCookies[acc.id]?.isEmpty == false
       var restoreView = false
       if let idx = store.accounts.firstIndex(where: { $0.id == acc.id }) {
         let configChanged = (acc.proxyUrl != nil && acc.proxyUrl != store.accounts[idx].proxyUrl)
           || (acc.timezone != nil && acc.timezone != store.accounts[idx].timezone)
-        if configChanged || replacingCookies {
-          invalidateAccountSession(acc.id, change: replacingCookies ? .replacement : .configuration)
+        if configChanged || hasPayloadCookies {
+          invalidateAccountSession(acc.id, change: hasPayloadCookies ? .replacement : .configuration)
           if POC_GROUP_WEBVIEW_ENABLED {
             restoreView = warmPool[acc.id] != nil
             removeWarmEntry(acc.id)
@@ -6233,13 +6503,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       } else {
         store.accounts.append(acc)
         s.addedAccounts += 1
+        if POC_GROUP_WEBVIEW_ENABLED && hasPayloadCookies {
+          _ = groupSessions[acc.id, default: GroupSession()].revoke(.replacement)
+        }
       }
+      var wroteLoginData = false
       if let cookies = payload.accountCookies[acc.id], !cookies.isEmpty {
         let n = await writeCookies(cookies, toAccountId: acc.id)
-        if n > 0 { s.importedCookieAccounts += 1 }
+        if n > 0 {
+          s.importedCookieAccounts += 1
+          wroteLoginData = true
+          let exp = summarizeCookieExpiry(cookies)
+          if let idx = store.accounts.firstIndex(where: { $0.id == acc.id }) {
+            store.accounts[idx].cookieExpiresAtMs = exp.expiresAtMs
+            store.accounts[idx].cookieSessionOnly = exp.sessionOnly
+          }
+        }
+      }
+      if POC_GROUP_WEBVIEW_ENABLED && wroteLoginData {
+        accountErrors.removeValue(forKey: acc.id)
+        pendingColdLoginGen[acc.id] = generation(acc.id)
       }
       if restoreView {
         _ = try? await ensureAccountView(acc.id, foreground: activeAccountId == acc.id || splitSecondaryAccountId == acc.id)
+      } else if POC_GROUP_WEBVIEW_ENABLED && wroteLoginData && warmPool[acc.id] == nil {
+        enqueueColdRecovery(accountId: acc.id, generation: generation(acc.id))
       }
     }
     for e in payload.externalAgents where !store.externalAgents.contains(where: { $0.id == e.id }) {
@@ -6263,12 +6551,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     store.plugins = ensureBuiltinPlugins(store.plugins)
     if activeAccountId == nil { activeAccountId = store.accounts.first?.id }
     await syncPluginsToAllViews()
-    if POC_GROUP_WEBVIEW_ENABLED,
-       store.accounts.contains(where: { $0.authState != "logged_out" && warmPool[$0.id] == nil && groupSessions[$0.id]?.awaitingRecovery == true }) {
-      Task { @MainActor [weak self] in
-        await self?.syncMissingColdAccounts()
-      }
-    }
     return s
   }
 
