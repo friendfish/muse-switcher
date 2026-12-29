@@ -55,6 +55,21 @@ struct GroupSession {
     pendingLoginVerification = false
   }
 
+  /// Preserves the already-revoked monotonic generation as an in-process tombstone
+  /// when an account is deleted, while clearing login/recovery flags so a later
+  /// same-ID restore advances monotonically (e.g. 1 -> 2 -> 3) instead of colliding.
+  mutating func clearRecoveryForDeletion() {
+    awaitingRecovery = false
+    pendingLoginVerification = false
+  }
+
+  /// Returns true when a cold account (no warm view) needs off-screen recovery
+  /// verification on refresh: skips ordinary logged-out accounts that have no
+  /// newly written login data awaiting verification.
+  func needsColdRecoveryCheck(authState: String) -> Bool {
+    awaitingRecovery && (authState != "logged_out" || pendingLoginVerification)
+  }
+
   /// Retire only outstanding turns of this account, including jobs which
   /// have not acquired a dedicated view. Return ids for removing live handles.
   static func retireTurns(for account: String, in chats: inout [GroupChatRecord],
@@ -100,6 +115,240 @@ struct GroupSession {
     let session = sessions[accountId] ?? GroupSession()
     guard session.generation == expectedGen else { return false }
     return session.isAccountEligible(authState: authState, hasPageError: hasPageError)
+  }
+
+  /// Verifies that a member in an automatic follow-up stage/round/hop is still a
+  /// current member of the group AND still matches the generation snapshot captured
+  /// when the user initiated the dispatch (surviving delete + same-ID restore).
+  static func isContinuationMemberValid(
+    memberKey: MemberKey,
+    groupMembers: [MemberKey],
+    pocEnabled: Bool,
+    accounts: [MuseAccountRecord],
+    accountErrors: [String: String],
+    sessions: [String: GroupSession],
+    dispatchMuseGenerations: [String: Int],
+    externalAgentIds: Set<String>,
+    currentExternalGenerations: [String: Int] = [:],
+    dispatchExternalGenerations: [String: Int] = [:]
+  ) -> Bool {
+    guard groupMembers.contains(memberKey) else { return false }
+    if memberKey.kind == "muse" {
+      guard let acc = accounts.first(where: { $0.id == memberKey.id }) else { return false }
+      if pocEnabled {
+        return isMuseDispatchValid(
+          accountId: memberKey.id,
+          dispatchGenerations: dispatchMuseGenerations,
+          sessions: sessions,
+          authState: acc.authState,
+          hasPageError: accountErrors[memberKey.id] != nil
+        )
+      }
+      return acc.authState != "logged_out"
+    }
+    guard externalAgentIds.contains(memberKey.id) else { return false }
+    if let expectedExtGen = dispatchExternalGenerations[memberKey.id] {
+      return (currentExternalGenerations[memberKey.id] ?? 0) == expectedExtGen
+    }
+    return true
+  }
+
+  // MARK: - Pending Side-Chat Turn Boundary Ledger (P04 / P05b)
+
+  struct PendingTurnLedger {
+    struct Binding: Hashable, Equatable {
+      let accountId: String
+      let generation: Int
+      let groupId: String
+      let topicEpoch: Int
+    }
+
+    struct ConfirmedBoundary: Equatable {
+      let requiredUserId: String
+      let tailRowId: String
+      let tailRowRole: String
+
+      var requiredBaselineIds: [String] {
+        if tailRowId.isEmpty || tailRowId == requiredUserId {
+          return requiredUserId.isEmpty ? [] : [requiredUserId]
+        }
+        return requiredUserId.isEmpty ? [tailRowId] : [requiredUserId, tailRowId]
+      }
+    }
+
+    struct PendingRecord: Equatable {
+      let jobId: String
+      let messageId: String
+      let msgGen: Int
+      let promptText: String
+      var expectedPath: String
+      var baselineMessageIds: [String]
+      var startedEmptyThread: Bool
+      var sendSource: Source?
+    }
+
+    enum PageObservation: Equatable {
+      case revokedBeforeSubmit
+      case confirmedUserTurn(userId: String, tailRowId: String, tailRowRole: String, threadId: String?)
+      case unsettled
+    }
+
+    enum PreSendDecision: Equatable {
+      case allow(priorRowId: String, priorRowRole: String, requiredBaselineIds: [String], adoptedThreadId: String?)
+      case needsReconciliation(PendingRecord)
+      case blockedUnsettled(PendingRecord)
+    }
+
+    private var pendingByBinding: [Binding: PendingRecord] = [:]
+    private var confirmedByBinding: [Binding: ConfirmedBoundary] = [:]
+
+    func pending(for binding: Binding) -> PendingRecord? {
+      pendingByBinding[binding]
+    }
+
+    func confirmedBoundary(for binding: Binding) -> ConfirmedBoundary? {
+      confirmedByBinding[binding]
+    }
+
+    func checkBeforeSend(for binding: Binding) -> PreSendDecision {
+      if let rec = pendingByBinding[binding] {
+        return .needsReconciliation(rec)
+      }
+      let boundary = confirmedByBinding[binding]
+      return .allow(
+        priorRowId: boundary?.tailRowId ?? "",
+        priorRowRole: boundary?.tailRowRole ?? "",
+        requiredBaselineIds: boundary?.requiredBaselineIds ?? [],
+        adoptedThreadId: nil
+      )
+    }
+
+    /// Evaluates read-only page evidence for an unsettled prior submission.
+    /// Revocation before submit is accepted ONLY when `currentSource == rec.sendSource`
+    /// (same view, same document, same generation — never after a reload).
+    mutating func applyReconciliation(
+      for binding: Binding,
+      jobId: String,
+      observation: PageObservation,
+      currentSource: Source?
+    ) -> PreSendDecision {
+      guard let rec = pendingByBinding[binding], rec.jobId == jobId else {
+        return checkBeforeSend(for: binding)
+      }
+      switch observation {
+      case .revokedBeforeSubmit:
+        guard let sendSource = rec.sendSource, currentSource == sendSource else {
+          return .blockedUnsettled(rec)
+        }
+        pendingByBinding.removeValue(forKey: binding)
+        return checkBeforeSend(for: binding)
+
+      case .confirmedUserTurn(let userId, let tailRowId, let tailRowRole, let threadId):
+        let cleanUser = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUser.isEmpty, !rec.baselineMessageIds.contains(cleanUser) else {
+          return .blockedUnsettled(rec)
+        }
+        let cleanTail = tailRowId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tailIsNew = !cleanTail.isEmpty && !rec.baselineMessageIds.contains(cleanTail)
+        let effTailId = tailIsNew ? cleanTail : cleanUser
+        let effTailRole = (tailIsNew && !tailRowRole.isEmpty) ? tailRowRole : "user"
+        let boundary = ConfirmedBoundary(
+          requiredUserId: cleanUser,
+          tailRowId: effTailId,
+          tailRowRole: effTailRole
+        )
+        confirmedByBinding[binding] = boundary
+        pendingByBinding.removeValue(forKey: binding)
+        let cleanThread = (threadId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return .allow(
+          priorRowId: boundary.tailRowId,
+          priorRowRole: boundary.tailRowRole,
+          requiredBaselineIds: boundary.requiredBaselineIds,
+          adoptedThreadId: cleanThread.isEmpty ? nil : cleanThread
+        )
+
+      case .unsettled:
+        return .blockedUnsettled(rec)
+      }
+    }
+
+    mutating func registerSend(for binding: Binding, record: PendingRecord) {
+      pendingByBinding[binding] = record
+    }
+
+    mutating func updateSendAttempt(
+      for binding: Binding,
+      jobId: String,
+      sendSource: Source?,
+      baselineMessageIds: [String]? = nil,
+      expectedPath: String? = nil,
+      startedEmptyThread: Bool? = nil
+    ) {
+      guard var rec = pendingByBinding[binding], rec.jobId == jobId else { return }
+      rec.sendSource = sendSource
+      if let baselineMessageIds { rec.baselineMessageIds = baselineMessageIds }
+      if let expectedPath { rec.expectedPath = expectedPath }
+      if let startedEmptyThread { rec.startedEmptyThread = startedEmptyThread }
+      pendingByBinding[binding] = rec
+    }
+
+    /// Clears a pending record ONLY when `buildGroupSendJs` returned a deterministic
+    /// pre-injection/pre-submit rejection (never on `nil` / `delivery_unknown`).
+    mutating func clearExplicitlyUnsubmitted(for binding: Binding, jobId: String) {
+      guard let rec = pendingByBinding[binding], rec.jobId == jobId else { return }
+      pendingByBinding.removeValue(forKey: binding)
+    }
+
+    /// Records live poll confirmation of `jobId`'s user row (and latest tail row),
+    /// settling the pending submission and locking the boundary for subsequent turns.
+    @discardableResult
+    mutating func notePollConfirmed(
+      for binding: Binding,
+      jobId: String,
+      pinnedUserId: String,
+      tailRowId: String,
+      tailRowRole: String
+    ) -> Bool {
+      let cleanUser = pinnedUserId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !cleanUser.isEmpty else { return false }
+      if let rec = pendingByBinding[binding] {
+        guard rec.jobId == jobId, !rec.baselineMessageIds.contains(cleanUser) else { return false }
+        pendingByBinding.removeValue(forKey: binding)
+      }
+      let cleanTail = tailRowId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let effTailId = cleanTail.isEmpty ? cleanUser : cleanTail
+      let effTailRole = cleanTail.isEmpty || tailRowRole.isEmpty ? "user" : tailRowRole
+      if let prev = confirmedByBinding[binding], prev.requiredUserId == cleanUser {
+        if prev.tailRowRole != "assistant" || effTailRole == "assistant" || effTailId == cleanUser {
+          confirmedByBinding[binding] = ConfirmedBoundary(
+            requiredUserId: cleanUser,
+            tailRowId: effTailId,
+            tailRowRole: effTailRole
+          )
+        }
+      } else {
+        confirmedByBinding[binding] = ConfirmedBoundary(
+          requiredUserId: cleanUser,
+          tailRowId: effTailId,
+          tailRowRole: effTailRole
+        )
+      }
+      return true
+    }
+
+    mutating func discardAccount(_ accountId: String, throughGeneration: Int? = nil) {
+      pendingByBinding = pendingByBinding.filter { key, _ in
+        key.accountId != accountId || (throughGeneration != nil && key.generation > throughGeneration!)
+      }
+      confirmedByBinding = confirmedByBinding.filter { key, _ in
+        key.accountId != accountId || (throughGeneration != nil && key.generation > throughGeneration!)
+      }
+    }
+
+    mutating func discardGroup(_ groupId: String) {
+      pendingByBinding = pendingByBinding.filter { $0.key.groupId != groupId }
+      confirmedByBinding = confirmedByBinding.filter { $0.key.groupId != groupId }
+    }
   }
 
   // MARK: - Explicit Stop Action & Receipt State Machine

@@ -613,6 +613,226 @@ enum GroupSessionTests {
       queue.finishInFlight(runGen2)
     }
 
+    test("P04/P05b pending turn ledger blocks unsettled retries across stop and reload, accepts same-document pre-submit revocation, and promotes confirmed user rows into required baseline") {
+      var ledger = GroupSession.PendingTurnLedger()
+      let session = GroupSession()
+      let binding = GroupSession.PendingTurnLedger.Binding(
+        accountId: "accA",
+        generation: session.generation,
+        groupId: "g1",
+        topicEpoch: 0
+      )
+      let doc1 = UUID()
+      let doc2 = UUID()
+      let src1 = session.source(view: view, document: doc1)
+      let src2 = session.source(view: view, document: doc2)
+
+      // Initial state allows sending with empty prior boundary
+      try check(ledger.checkBeforeSend(for: binding) == .allow(
+        priorRowId: "",
+        priorRowRole: "",
+        requiredBaselineIds: [],
+        adoptedThreadId: nil
+      ))
+
+      // 1. Revoked before submit on the SAME document source -> allowed immediately
+      ledger.registerSend(for: binding, record: GroupSession.PendingTurnLedger.PendingRecord(
+        jobId: "job_revoked",
+        messageId: "m1",
+        msgGen: 0,
+        promptText: "同一句话",
+        expectedPath: "/thread/side_1",
+        baselineMessageIds: ["hq", "ha"],
+        startedEmptyThread: false,
+        sendSource: src1
+      ))
+      guard case .needsReconciliation(let rec1) = ledger.checkBeforeSend(for: binding) else {
+        throw Failure(line: #line)
+      }
+      try check(rec1.jobId == "job_revoked")
+      // After a reload (src2 != src1), revokedBeforeSubmit MUST be rejected and remain blocked!
+      try check(ledger.applyReconciliation(
+        for: binding,
+        jobId: "job_revoked",
+        observation: .revokedBeforeSubmit,
+        currentSource: src2
+      ) == .blockedUnsettled(rec1))
+      // On the exact same document source (src1), revokedBeforeSubmit settles cleanly:
+      try check(ledger.applyReconciliation(
+        for: binding,
+        jobId: "job_revoked",
+        observation: .revokedBeforeSubmit,
+        currentSource: src1
+      ) == .allow(priorRowId: "", priorRowRole: "", requiredBaselineIds: [], adoptedThreadId: nil))
+
+      // 2. Submitted turn whose user row has not appeared yet (迟到 / 一直缺失) -> stays blocked until oldq is confirmed
+      ledger.registerSend(for: binding, record: GroupSession.PendingTurnLedger.PendingRecord(
+        jobId: "job_late",
+        messageId: "m1",
+        msgGen: 1,
+        promptText: "同一句话",
+        expectedPath: "/thread/side_1",
+        baselineMessageIds: ["hq", "ha"],
+        startedEmptyThread: false,
+        sendSource: src1
+      ))
+      guard case .blockedUnsettled = ledger.applyReconciliation(
+        for: binding,
+        jobId: "job_late",
+        observation: .unsettled,
+        currentSource: src1
+      ) else {
+        throw Failure(line: #line)
+      }
+      // Baseline IDs ("hq" / "ha") cannot masquerade as the new turn's user row:
+      guard case .blockedUnsettled = ledger.applyReconciliation(
+        for: binding,
+        jobId: "job_late",
+        observation: .confirmedUserTurn(userId: "hq", tailRowId: "ha", tailRowRole: "assistant", threadId: "side_1"),
+        currentSource: src1
+      ) else {
+        throw Failure(line: #line)
+      }
+      // Once oldq/olda arrives and is confirmed in read-only mode, both enter requiredBaselineIds for the next manual retry:
+      try check(ledger.applyReconciliation(
+        for: binding,
+        jobId: "job_late",
+        observation: .confirmedUserTurn(userId: "oldq", tailRowId: "olda", tailRowRole: "assistant", threadId: "side_1"),
+        currentSource: src2
+      ) == .allow(
+        priorRowId: "olda",
+        priorRowRole: "assistant",
+        requiredBaselineIds: ["oldq", "olda"],
+        adoptedThreadId: "side_1"
+      ))
+      try check(ledger.pending(for: binding) == nil)
+    }
+
+    test("P08 delete and same-ID backup restore advances generation monotonically (1 -> 2 -> 3) and blocks old continuations while preserving peers and new sends") {
+      let keyM = MemberKey(kind: "muse", id: "accM")
+      let keyP = MemberKey(kind: "muse", id: "accPeer")
+      let keyExt = MemberKey(kind: "api", id: "ext1")
+
+      var sessions: [String: GroupSession] = [
+        "accM": GroupSession(),
+        "accPeer": GroupSession()
+      ]
+      // Seed accM at generation 1 (verified after initial login/import):
+      try check(sessions["accM"]!.revoke(.replacement))
+      let initSrc = sessions["accM"]!.source(view: view, document: document)
+      try check(sessions["accM"]!.recover(started: initSrc, current: initSrc, verified: true))
+      try check(sessions["accM"]!.generation == 1 && !sessions["accM"]!.awaitingRecovery)
+
+      let accMRecord = MuseAccountRecord(
+        id: "accM", alias: "M", email: nil, displayName: nil, note: "",
+        createdAtMs: 1700000000000, autoAlias: false, proxyUrl: nil, timezone: nil,
+        avatarUrl: nil, quotaText: nil, quotaPercent: nil, quotaDetail: nil,
+        authState: "authenticated", cookieExpiresAtMs: nil, cookieSessionOnly: false, lastSyncedAtMs: nil
+      )
+      let accPeerRecord = MuseAccountRecord(
+        id: "accPeer", alias: "Peer", email: nil, displayName: nil, note: "",
+        createdAtMs: 1700000000000, autoAlias: false, proxyUrl: nil, timezone: nil,
+        avatarUrl: nil, quotaText: nil, quotaPercent: nil, quotaDetail: nil,
+        authState: "authenticated", cookieExpiresAtMs: nil, cookieSessionOnly: false, lastSyncedAtMs: nil
+      )
+      var accounts = [accMRecord, accPeerRecord]
+      var groupMembers = [keyM, keyP, keyExt]
+      var extIds: Set<String> = ["ext1"]
+      var extGens: [String: Int] = ["ext1": 0]
+
+      // Capture dispatch snapshot at Round 1 start (accM=1, accPeer=0, ext1=0):
+      let dispatchMuseGens = ["accM": sessions["accM"]!.generation, "accPeer": sessions["accPeer"]!.generation]
+      let dispatchExtGens = ["ext1": extGens["ext1"]!]
+
+      // Round 1: accM completes first; before peer finishes Round 1, user deletes accM (1 -> 2 tombstone):
+      try check(sessions["accM"]!.revoke(.configuration))
+      sessions["accM"]!.clearRecoveryForDeletion()
+      accounts.removeAll { $0.id == "accM" }
+      groupMembers.removeAll { $0 == keyM }
+      try check(sessions["accM"]!.generation == 2 && !sessions["accM"]!.awaitingRecovery && !sessions["accM"]!.pendingLoginVerification)
+
+      // Same-ID accM is restored from backup (2 -> 3) and verified before Round 1 finishes:
+      accounts.append(accMRecord)
+      try check(sessions["accM"]!.revoke(.replacement))
+      try check(sessions["accM"]!.generation == 3 && sessions["accM"]!.awaitingRecovery)
+      let restoredSrc = sessions["accM"]!.source(view: view, document: UUID())
+      try check(sessions["accM"]!.recover(started: restoredSrc, current: restoredSrc, verified: true))
+      try check(sessions["accM"]!.generation == 3 && !sessions["accM"]!.awaitingRecovery)
+
+      // 1 -> 2 -> 3: Old dispatch enters Round 2 while accM is out of group -> 0 tasks, 0 pass pre-send check!
+      try check(!GroupSession.isContinuationMemberValid(
+        memberKey: keyM, groupMembers: groupMembers, pocEnabled: true,
+        accounts: accounts, accountErrors: [:], sessions: sessions,
+        dispatchMuseGenerations: dispatchMuseGens, externalAgentIds: extIds,
+        currentExternalGenerations: extGens, dispatchExternalGenerations: dispatchExtGens
+      ))
+      try check(!GroupSession.isMuseDispatchValid(
+        accountId: "accM", dispatchGenerations: dispatchMuseGens, sessions: sessions,
+        authState: "authenticated", hasPageError: false
+      ))
+
+      // Even if user re-adds accM to groupMembers before Round 1 finishes, old dispatch Round 2 STILL rejects accM (3 != 1)!
+      groupMembers.append(keyM)
+      try check(!GroupSession.isContinuationMemberValid(
+        memberKey: keyM, groupMembers: groupMembers, pocEnabled: true,
+        accounts: accounts, accountErrors: [:], sessions: sessions,
+        dispatchMuseGenerations: dispatchMuseGens, externalAgentIds: extIds,
+        currentExternalGenerations: extGens, dispatchExternalGenerations: dispatchExtGens
+      ))
+
+      // Unexpired peer continues Round 2 normally:
+      try check(GroupSession.isContinuationMemberValid(
+        memberKey: keyP, groupMembers: groupMembers, pocEnabled: true,
+        accounts: accounts, accountErrors: [:], sessions: sessions,
+        dispatchMuseGenerations: dispatchMuseGens, externalAgentIds: extIds,
+        currentExternalGenerations: extGens, dispatchExternalGenerations: dispatchExtGens
+      ))
+
+      // External agent delete + same-ID restore (0 -> 1 -> 2) also blocks old continuation:
+      extGens["ext1", default: 0] += 1 // delete
+      extIds.remove("ext1")
+      extIds.insert("ext1")
+      extGens["ext1", default: 0] += 1 // restore
+      try check(!GroupSession.isContinuationMemberValid(
+        memberKey: keyExt, groupMembers: groupMembers, pocEnabled: true,
+        accounts: accounts, accountErrors: [:], sessions: sessions,
+        dispatchMuseGenerations: dispatchMuseGens, externalAgentIds: extIds,
+        currentExternalGenerations: extGens, dispatchExternalGenerations: dispatchExtGens
+      ))
+
+      // After re-joining the group, a brand-new user send captures gen 3 and passes once!
+      let freshMuseGens = ["accM": sessions["accM"]!.generation, "accPeer": sessions["accPeer"]!.generation]
+      let freshExtGens = ["ext1": extGens["ext1"]!]
+      try check(GroupSession.isContinuationMemberValid(
+        memberKey: keyM, groupMembers: groupMembers, pocEnabled: true,
+        accounts: accounts, accountErrors: [:], sessions: sessions,
+        dispatchMuseGenerations: freshMuseGens, externalAgentIds: extIds,
+        currentExternalGenerations: extGens, dispatchExternalGenerations: freshExtGens
+      ))
+      try check(GroupSession.isMuseDispatchValid(
+        accountId: "accM", dispatchGenerations: freshMuseGens, sessions: sessions,
+        authState: "authenticated", hasPageError: false
+      ))
+    }
+
+    test("cold refresh filter skips ordinary logged_out accounts without pending login data while verifying newly imported cold accounts") {
+      var ordinaryExpired = GroupSession()
+      try check(ordinaryExpired.revoke(.expiry))
+      try check(ordinaryExpired.awaitingRecovery && !ordinaryExpired.pendingLoginVerification)
+      try check(!ordinaryExpired.needsColdRecoveryCheck(authState: "logged_out"))
+
+      var importedOnLoggedOut = GroupSession()
+      try check(importedOnLoggedOut.revoke(.expiry))
+      try check(importedOnLoggedOut.revoke(.replacement))
+      importedOnLoggedOut.noteLoginDataWritten()
+      try check(importedOnLoggedOut.needsColdRecoveryCheck(authState: "logged_out"))
+      try check(importedOnLoggedOut.needsColdRecoveryCheck(authState: "authenticated"))
+
+      // If cold check confirms the imported cookies are also expired, clearPendingLoginVerification prevents repeat cold probes
+      importedOnLoggedOut.clearPendingLoginVerification()
+      try check(!importedOnLoggedOut.needsColdRecoveryCheck(authState: "logged_out"))
+    }
+
     print("GroupSession: \(total - failed)/\(total) passed")
     if failed > 0 { exit(1) }
   }

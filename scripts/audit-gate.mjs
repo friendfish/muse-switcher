@@ -346,7 +346,7 @@ const streamTrackerBody = macScriptsGuard.slice(
   macScriptsGuard.indexOf("static let runtimeInitJs:")
 );
 const stopJsBody = macScriptsGuard.slice(
-  macScriptsGuard.indexOf("static func buildStopGroupWebViewJs("),
+  macScriptsGuard.indexOf("const inspectDomTurn = () =>"),
   macScriptsGuard.indexOf("for (const sel of (adapter.stopButtonSelectors")
 );
 assert(
@@ -371,13 +371,22 @@ assert(
 assert(
   macApp.includes("let waiter = Task<Void, Never>") &&
     macGroupSession.includes("static func isMuseDispatchValid(") &&
+    macGroupSession.includes("static func isContinuationMemberValid(") &&
+    macGroupSession.includes("struct PendingTurnLedger") &&
+    macGroupSession.includes("mutating func clearRecoveryForDeletion()") &&
+    macGroupSession.includes("func needsColdRecoveryCheck(authState: String)") &&
     macGroupSession.includes("private(set) var pendingLoginVerification = false") &&
     macGroupSession.includes("private var inFlight: [String: Ticket] = [:]") &&
+    macScriptsGuard.includes("static func buildReconcilePendingGroupJobJs(") &&
+    macApp.includes("private var pendingTurnLedger = GroupSession.PendingTurnLedger()") &&
+    macApp.includes("groupSessions[id]?.clearRecoveryForDeletion()") &&
+    !macApp.includes("groupSessions.removeValue(forKey: id)") &&
+    macApp.includes("private func isMemberValidForGroupContinuation(") &&
     macApp.includes("private func captureDispatchAccountGenerations()") &&
     macApp.includes("dispatchAccountGens: dispatchAccountGens") &&
     macApp.includes("groupSessions[id]?.noteLoginDataWritten()") &&
     !macApp.includes("pendingColdLoginGen"),
-  "macOS PoC multi-round dispatch generation isolation, pending cold login migration, and in-flight queue coalescing wired"
+  "macOS PoC pending-turn boundary ledger, monotonic deletion tombstones, multi-round continuation isolation, and cold recovery filtering wired"
 );
 
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);
