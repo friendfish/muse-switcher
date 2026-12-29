@@ -389,8 +389,34 @@ assert(
   "macOS PoC pending-turn boundary ledger, monotonic deletion tombstones, multi-round continuation isolation, and cold recovery filtering wired"
 );
 
+const macModels = read("macos/Sources/Models.swift");
+const reconcileHeader = macScriptsGuard.slice(
+  macScriptsGuard.indexOf("static func buildReconcilePendingGroupJobJs("),
+  macScriptsGuard.indexOf("const clearUnsubmittedDraft =")
+);
+assert(
+  macModels.includes("struct GroupThreadLedgerSnapshot") &&
+    macModels.includes("var groupThreadLedger: GroupThreadLedgerSnapshot") &&
+    macModels.includes("static func saveAtomic(_ store: MuseStoreFile, to url: URL) -> Bool") &&
+    !macModels.slice(macModels.indexOf("struct PersistedConfirmedBoundary"), macModels.indexOf("struct MuseStoreFile")).includes("promptText") &&
+    !reconcileHeader.includes("promptText") &&
+    macGroupSession.includes("static func retireMemberTurns(") &&
+    macGroupSession.includes("mutating func revokeRuntimeExecution(forAccount accountId: String)") &&
+    macGroupSession.includes("mutating func claimFormalThreadFromPlaceholder(") &&
+    macGroupSession.includes("mutating func revokeExplicitlyUnsubmitted(") &&
+    macScriptsGuard.includes("recoverTurn") &&
+    macScriptsGuard.includes("recover_id_mismatch") &&
+    macScriptsGuard.includes("placeholder_ownership_unproven") &&
+    macApp.includes("pendingTurnLedger.revokeRuntimeExecution(forAccount: accountId)") &&
+    macApp.includes("private func isDispatchQualified(") &&
+    macApp.includes("GroupSession.retireMemberTurns(") &&
+    macApp.includes("func tryRecoverJobAfterReload()"),
+  "macOS PoC separates thread ownership, prose-free persisted boundaries, runtime execution leases, reload ID verification, and 4-checkpoint member retirement"
+);
+
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);
 if (errors.length > 0) {
   for (const e of errors) console.error("  " + e);
   process.exit(1);
 }
+

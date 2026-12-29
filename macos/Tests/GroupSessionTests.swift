@@ -616,9 +616,8 @@ enum GroupSessionTests {
     test("P04/P05b pending turn ledger blocks unsettled retries across stop and reload, accepts same-document pre-submit revocation, and promotes confirmed user rows into required baseline") {
       var ledger = GroupSession.PendingTurnLedger()
       let session = GroupSession()
-      let binding = GroupSession.PendingTurnLedger.Binding(
+      let slot = GroupSession.PendingTurnLedger.SlotKey(
         accountId: "accA",
-        generation: session.generation,
         groupId: "g1",
         topicEpoch: 0
       )
@@ -627,85 +626,104 @@ enum GroupSessionTests {
       let src1 = session.source(view: view, document: doc1)
       let src2 = session.source(view: view, document: doc2)
 
+      try check(ledger.verifyOrBindFormalThread(slot: slot, threadId: "side_1"))
+
       // Initial state allows sending with empty prior boundary
-      try check(ledger.checkBeforeSend(for: binding) == .allow(
+      try check(ledger.checkBeforeSend(slot: slot, boundFormalThreadId: "side_1") == .allow(
+        formalThreadId: "side_1",
         priorRowId: "",
         priorRowRole: "",
-        requiredBaselineIds: [],
-        adoptedThreadId: nil
+        requiredBaselineIds: []
       ))
 
       // 1. Revoked before submit on the SAME document source -> allowed immediately
-      ledger.registerSend(for: binding, record: GroupSession.PendingTurnLedger.PendingRecord(
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot,
+        formalThreadId: "side_1",
         jobId: "job_revoked",
-        messageId: "m1",
-        msgGen: 0,
-        promptText: "同一句话",
-        expectedPath: "/thread/side_1",
-        baselineMessageIds: ["hq", "ha"],
-        startedEmptyThread: false,
-        sendSource: src1
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        baselineIds: ["hq", "ha"],
+        knownEmptyThread: false,
+        sendSource: src1,
+        persist: { _ in true }
       ))
-      guard case .needsReconciliation(let rec1) = ledger.checkBeforeSend(for: binding) else {
+      guard case .needsFormalReconciliation(let tid1, let rec1, _) = ledger.checkBeforeSend(slot: slot, boundFormalThreadId: "side_1") else {
         throw Failure(line: #line)
       }
-      try check(rec1.jobId == "job_revoked")
+      try check(tid1 == "side_1" && rec1.jobId == "job_revoked")
       // After a reload (src2 != src1), revokedBeforeSubmit MUST be rejected and remain blocked!
-      try check(ledger.applyReconciliation(
-        for: binding,
+      try check(ledger.applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: "side_1",
         jobId: "job_revoked",
         observation: .revokedBeforeSubmit,
-        currentSource: src2
-      ) == .blockedUnsettled(rec1))
+        currentSource: src2,
+        currentAccountGen: session.generation
+      ) == .blockedUnsettled)
       // On the exact same document source (src1), revokedBeforeSubmit settles cleanly:
-      try check(ledger.applyReconciliation(
-        for: binding,
+      try check(ledger.applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: "side_1",
         jobId: "job_revoked",
         observation: .revokedBeforeSubmit,
-        currentSource: src1
-      ) == .allow(priorRowId: "", priorRowRole: "", requiredBaselineIds: [], adoptedThreadId: nil))
+        currentSource: src1,
+        currentAccountGen: session.generation
+      ) == .allow(formalThreadId: "side_1", priorRowId: "", priorRowRole: "", requiredBaselineIds: []))
 
       // 2. Submitted turn whose user row has not appeared yet (迟到 / 一直缺失) -> stays blocked until oldq is confirmed
-      ledger.registerSend(for: binding, record: GroupSession.PendingTurnLedger.PendingRecord(
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot,
+        formalThreadId: "side_1",
         jobId: "job_late",
-        messageId: "m1",
-        msgGen: 1,
-        promptText: "同一句话",
-        expectedPath: "/thread/side_1",
-        baselineMessageIds: ["hq", "ha"],
-        startedEmptyThread: false,
-        sendSource: src1
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        baselineIds: ["hq", "ha"],
+        knownEmptyThread: false,
+        sendSource: src1,
+        persist: { _ in true }
       ))
-      guard case .blockedUnsettled = ledger.applyReconciliation(
-        for: binding,
+      try check(ledger.applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: "side_1",
         jobId: "job_late",
         observation: .unsettled,
-        currentSource: src1
-      ) else {
-        throw Failure(line: #line)
-      }
+        currentSource: src1,
+        currentAccountGen: session.generation
+      ) == .blockedUnsettled)
       // Baseline IDs ("hq" / "ha") cannot masquerade as the new turn's user row:
-      guard case .blockedUnsettled = ledger.applyReconciliation(
-        for: binding,
+      try check(ledger.applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: "side_1",
         jobId: "job_late",
-        observation: .confirmedUserTurn(userId: "hq", tailRowId: "ha", tailRowRole: "assistant", threadId: "side_1"),
-        currentSource: src1
-      ) else {
-        throw Failure(line: #line)
-      }
-      // Once oldq/olda arrives and is confirmed in read-only mode, both enter requiredBaselineIds for the next manual retry:
-      try check(ledger.applyReconciliation(
-        for: binding,
+        observation: .confirmedUserTurn(userId: "hq", firstAssistantId: "ha", tailRowId: "ha", tailRowRole: "assistant", threadId: "side_1"),
+        currentSource: src1,
+        currentAccountGen: session.generation
+      ) == .blockedUnsettled)
+      // Wrong thread ID cannot settle side_1:
+      try check(ledger.applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: "side_1",
         jobId: "job_late",
-        observation: .confirmedUserTurn(userId: "oldq", tailRowId: "olda", tailRowRole: "assistant", threadId: "side_1"),
-        currentSource: src2
+        observation: .confirmedUserTurn(userId: "oldq", firstAssistantId: "olda", tailRowId: "olda", tailRowRole: "assistant", threadId: "other_side"),
+        currentSource: src2,
+        currentAccountGen: session.generation
+      ) == .blockedUnsettled)
+      // Once oldq/olda arrives on side_1 and is confirmed in read-only mode, both enter requiredBaselineIds for the next manual retry:
+      try check(ledger.applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: "side_1",
+        jobId: "job_late",
+        observation: .confirmedUserTurn(userId: "oldq", firstAssistantId: "olda", tailRowId: "olda", tailRowRole: "assistant", threadId: "side_1"),
+        currentSource: src2,
+        currentAccountGen: session.generation
       ) == .allow(
+        formalThreadId: "side_1",
         priorRowId: "olda",
         priorRowRole: "assistant",
-        requiredBaselineIds: ["oldq", "olda"],
-        adoptedThreadId: "side_1"
+        requiredBaselineIds: ["oldq", "olda"]
       ))
-      try check(ledger.pending(for: binding) == nil)
+      try check(ledger.threadState(accountId: "accA", threadId: "side_1")?.pendingAttempt == nil)
     }
 
     test("P08 delete and same-ID backup restore advances generation monotonically (1 -> 2 -> 3) and blocks old continuations while preserving peers and new sends") {
@@ -801,7 +819,7 @@ enum GroupSessionTests {
       ))
 
       // After re-joining the group, a brand-new user send captures gen 3 and passes once!
-      let freshMuseGens = ["accM": sessions["accM"]!.generation, "accPeer": sessions["accPeer"]!.generation]
+      let freshMuseGens = ["accM": sessions["accM"]!.generation, "accPeer": sessions["accM"]!.generation >= 0 ? sessions["accPeer"]!.generation : 0]
       let freshExtGens = ["ext1": extGens["ext1"]!]
       try check(GroupSession.isContinuationMemberValid(
         memberKey: keyM, groupMembers: groupMembers, pocEnabled: true,
@@ -831,6 +849,404 @@ enum GroupSessionTests {
       // If cold check confirms the imported cookies are also expired, clearPendingLoginVerification prevents repeat cold probes
       importedOnLoggedOut.clearPendingLoginVerification()
       try check(!importedOnLoggedOut.needsColdRecoveryCheck(authState: "logged_out"))
+    }
+
+    test("P03/P04 Row 1: placeholder /c/new creation association stays isolated from other groups, main chat, and retired topics until unbroken creation lease proves formal ID") {
+      var ledger = GroupSession.PendingTurnLedger()
+      let session = GroupSession()
+      let slotA = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "groupA", topicEpoch: 0)
+      let slotB = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "groupB", topicEpoch: 0)
+      let srcA = session.source(view: view, document: UUID())
+
+      // Path aliases resolve to the exact same formal ID while placeholders resolve to nil
+      try check(GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: "https://muse.ai/c/new") == nil)
+      try check(GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: "/thread/draft") == nil)
+      try check(GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: "https://muse.ai/c/side_99") == "side_99")
+      try check(GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: "/thread/side_99") == "side_99")
+      try check(GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: "/chat/side_99") == "side_99")
+      try check(GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: "/s/side_99") == "side_99")
+
+      // Group A submits on /c/new while beforeThreadId was "old_before"
+      ledger.noteDedicatedViewAcquired(accountId: "acc1", groupId: "groupA", topicEpoch: 0)
+      try check(ledger.beginPlaceholderSendAttempt(
+        slot: slotA,
+        jobId: "job_a1",
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        beforeThreadId: "old_before",
+        sendSource: srcA,
+        persist: { _ in true }
+      ))
+      // Even when user row appears on /c/new before formal thread ID, placeholder association MUST remain pending:
+      try check(ledger.notePlaceholderPollObserved(
+        slot: slotA,
+        jobId: "job_a1",
+        currentSource: srcA,
+        currentAccountGen: session.generation,
+        pinnedUserId: "u_a1",
+        tailRowId: "u_a1",
+        tailRowRole: "user"
+      ))
+      try check(ledger.placeholder(for: slotA)?.observedUserId == "u_a1")
+      try check(ledger.activeFormalThreadId(for: slotA) == nil)
+
+      // Cannot claim mainChatThreadIds or beforeThreadId even while lease is intact:
+      try check(!ledger.claimFormalThreadFromPlaceholder(
+        slot: slotA,
+        jobId: "job_a1",
+        formalThreadId: "main_chat_1",
+        currentSource: srcA,
+        currentAccountGen: session.generation,
+        mainChatThreadIds: ["main_chat_1"],
+        pinnedUserId: "u_a1",
+        tailRowId: "u_a1",
+        tailRowRole: "user"
+      ))
+      try check(!ledger.claimFormalThreadFromPlaceholder(
+        slot: slotA,
+        jobId: "job_a1",
+        formalThreadId: "old_before",
+        currentSource: srcA,
+        currentAccountGen: session.generation,
+        pinnedUserId: "u_a1",
+        tailRowId: "u_a1",
+        tailRowRole: "user"
+      ))
+
+      // Dedicated view switches to Group B's formal side chat "side_b": breaks Group A's runtime creation lease!
+      ledger.noteDedicatedViewAcquired(accountId: "acc1", groupId: "groupB", topicEpoch: 0)
+      try check(ledger.verifyOrBindFormalThread(slot: slotB, threadId: "side_b"))
+
+      // Group A retries: checkBeforeSend demands placeholder reconciliation and refuses to adopt Group B's thread or clear the unsettled creation!
+      guard case .needsPlaceholderReconciliation(let phA) = ledger.checkBeforeSend(slot: slotA, boundFormalThreadId: nil) else {
+        throw Failure(line: #line)
+      }
+      try check(phA.jobId == "job_a1" && phA.observedUserId == "u_a1")
+      try check(ledger.applyPlaceholderReconciliation(
+        slot: slotA,
+        jobId: "job_a1",
+        observation: .revokedBeforeSubmit,
+        currentSource: srcA,
+        currentAccountGen: session.generation
+      ) == .blockedUnsettled)
+      try check(!ledger.claimFormalThreadFromPlaceholder(
+        slot: slotA,
+        jobId: "job_a1",
+        formalThreadId: "side_b",
+        currentSource: srcA,
+        currentAccountGen: session.generation,
+        pinnedUserId: "u_a1",
+        tailRowId: "u_a1",
+        tailRowRole: "user"
+      ))
+      try check(!ledger.verifyOrBindFormalThread(slot: slotA, threadId: "side_b"))
+      try check(ledger.activeFormalThreadId(for: slotA) == nil)
+
+      // Positive: Group A advances to a new topic (epoch 1) and completes a normal first send under unbroken lease -> claims "side_a_epoch1"
+      try check(ledger.advanceTopicEpoch(forGroup: "groupA"))
+      let slotA1 = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "groupA", topicEpoch: ledger.topicEpoch(forGroup: "groupA"))
+      let srcA1 = session.source(view: view, document: UUID())
+      ledger.noteDedicatedViewAcquired(accountId: "acc1", groupId: "groupA", topicEpoch: slotA1.topicEpoch)
+      try check(ledger.beginPlaceholderSendAttempt(
+        slot: slotA1,
+        jobId: "job_a_ok",
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        beforeThreadId: "side_b",
+        sendSource: srcA1,
+        persist: { _ in true }
+      ))
+      try check(ledger.claimFormalThreadFromPlaceholder(
+        slot: slotA1,
+        jobId: "job_a_ok",
+        formalThreadId: "side_a_epoch1",
+        currentSource: srcA1,
+        currentAccountGen: session.generation,
+        mainChatThreadIds: ["main_chat_1"],
+        pinnedUserId: "u_ok",
+        firstAssistantId: "a_ok",
+        tailRowId: "a_ok",
+        tailRowRole: "assistant"
+      ))
+      try check(ledger.activeFormalThreadId(for: slotA1) == "side_a_epoch1")
+      // Group B cannot steal Group A's newly claimed thread:
+      try check(!ledger.verifyOrBindFormalThread(slot: slotB, threadId: "side_a_epoch1"))
+    }
+
+    test("P04/P05b Row 2: notePollConfirmed strictly locks user/assistant IDs and rejects assistant -> user tail regression on partial reload") {
+      var ledger = GroupSession.PendingTurnLedger()
+      let session = GroupSession()
+      let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "g1", topicEpoch: 0)
+      let src = session.source(view: view, document: UUID())
+
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot,
+        formalThreadId: "side_1",
+        jobId: "job_1",
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        baselineIds: [],
+        knownEmptyThread: true,
+        sendSource: src,
+        persist: { _ in true }
+      ))
+      try check(ledger.notePollConfirmed(
+        slot: slot,
+        formalThreadId: "side_1",
+        jobId: "job_1",
+        pinnedUserId: "u1",
+        firstAssistantId: "a1",
+        tailRowId: "a1",
+        tailRowRole: "assistant"
+      ))
+      try check(ledger.confirmedTurn(forSlot: slot, formalThreadId: "side_1", jobId: "job_1")?.requiredBaselineIds == ["u1", "a1"])
+
+      // Partial reload showing only u1 MUST NOT regress confirmed assistant tail back to user!
+      try check(!ledger.notePollConfirmed(
+        slot: slot,
+        formalThreadId: "side_1",
+        jobId: "job_1",
+        pinnedUserId: "u1",
+        tailRowId: "u1",
+        tailRowRole: "user"
+      ))
+      // Swapped user row u2 or swapped first assistant row a2 for the same job MUST be rejected!
+      try check(!ledger.notePollConfirmed(
+        slot: slot,
+        formalThreadId: "side_1",
+        jobId: "job_1",
+        pinnedUserId: "u2",
+        firstAssistantId: "a2",
+        tailRowId: "a2",
+        tailRowRole: "assistant"
+      ))
+      try check(!ledger.notePollConfirmed(
+        slot: slot,
+        formalThreadId: "side_1",
+        jobId: "job_1",
+        pinnedUserId: "u1",
+        firstAssistantId: "a2",
+        tailRowId: "a2",
+        tailRowRole: "assistant"
+      ))
+      // Confirmed boundary remains strictly ["u1", "a1"]:
+      try check(ledger.checkBeforeSend(slot: slot, boundFormalThreadId: "side_1") == .allow(
+        formalThreadId: "side_1",
+        priorRowId: "a1",
+        priorRowRole: "assistant",
+        requiredBaselineIds: ["u1", "a1"]
+      ))
+    }
+
+    test("P04/P05b Rows 3 & 4: prose-free disk persistence survives config bump & process restart, atomic save failure aborts pre-send, and explicit unsubmitted revocation preserves prior boundary") {
+      let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("muse-ledger-test-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: tmpDir) }
+      let storeFileUrl = tmpDir.appendingPathComponent("store.json")
+
+      var session = GroupSession()
+      let src1 = session.source(view: view, document: UUID())
+      let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "g1", topicEpoch: 0)
+      var ledger = GroupSession.PendingTurnLedger()
+      var store = StorePersistence.createDefaultStore()
+
+      let persistOk: (GroupThreadLedgerSnapshot) -> Bool = { snap in
+        store.groupThreadLedger = snap
+        return StorePersistence.saveAtomic(store, to: storeFileUrl)
+      }
+
+      // 1. Atomic save failure BEFORE send stops immediately and rolls back ledger state:
+      try check(!ledger.beginFormalSendAttempt(
+        slot: slot,
+        formalThreadId: "side_persist",
+        jobId: "job_fail_save",
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        baselineIds: [],
+        knownEmptyThread: true,
+        sendSource: src1,
+        persist: { _ in false }
+      ))
+      try check(ledger.threadState(accountId: "acc1", threadId: "side_persist") == nil)
+
+      // 2. Establish Turn 1 confirmed boundary (u1, a1) on disk:
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot,
+        formalThreadId: "side_persist",
+        jobId: "job_t1",
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        baselineIds: [],
+        knownEmptyThread: true,
+        sendSource: src1,
+        persist: persistOk
+      ))
+      try check(ledger.notePollConfirmed(
+        slot: slot,
+        formalThreadId: "side_persist",
+        jobId: "job_t1",
+        pinnedUserId: "u1",
+        firstAssistantId: "a1",
+        tailRowId: "a1",
+        tailRowRole: "assistant",
+        persist: persistOk
+      ))
+
+      // 3. Row 4: Turn 2 attempt 0 hits no_composer / retry_soon and stops during 500ms wait ->
+      // revoking (job_t2, attemptSeq: 0) clears pending marker immediately while preserving (u1, a1)!
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot,
+        formalThreadId: "side_persist",
+        jobId: "job_t2_wait",
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        baselineIds: ["u1", "a1"],
+        knownEmptyThread: false,
+        sendSource: src1,
+        persist: persistOk
+      ))
+      // Wrong attemptSeq cannot revoke:
+      try check(!ledger.revokeExplicitlyUnsubmitted(slot: slot, formalThreadId: "side_persist", jobId: "job_t2_wait", attemptSeq: 1, persist: persistOk))
+      // Exact (jobId, attemptSeq) revokes cleanly and preserves prior confirmed boundary ["u1", "a1"]:
+      try check(ledger.revokeExplicitlyUnsubmitted(slot: slot, formalThreadId: "side_persist", jobId: "job_t2_wait", attemptSeq: 0, persist: persistOk))
+      try check(ledger.checkBeforeSend(slot: slot, boundFormalThreadId: "side_persist") == .allow(
+        formalThreadId: "side_persist",
+        priorRowId: "a1",
+        priorRowRole: "assistant",
+        requiredBaselineIds: ["u1", "a1"]
+      ))
+
+      // 4. Row 3: Turn 2 submits before u2 appears, then config generation bumps AND process restarts from disk:
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot,
+        formalThreadId: "side_persist",
+        jobId: "job_unsettled",
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        baselineIds: ["u1", "a1"],
+        knownEmptyThread: false,
+        sendSource: src1,
+        persist: persistOk
+      ))
+      let rawJson = try String(contentsOf: storeFileUrl, encoding: .utf8)
+      try check(!rawJson.contains("promptText"))
+
+      // Config generation bump revokes runtime execution lease without discarding unsettled facts:
+      try check(session.revoke(.configuration))
+      ledger.revokeRuntimeExecution(forAccount: "acc1")
+      try check(!ledger.isExclusiveLeaseIntact(
+        jobId: "job_unsettled",
+        attemptSeq: 0,
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        expectedSessionGen: 0
+      ))
+      guard case .needsFormalReconciliation(_, let pendingAfterCfg, let boundaryAfterCfg) = ledger.checkBeforeSend(slot: slot, boundFormalThreadId: "side_persist") else {
+        throw Failure(line: #line)
+      }
+      try check(pendingAfterCfg.jobId == "job_unsettled" && boundaryAfterCfg?.requiredBaselineIds == ["u1", "a1"])
+
+      // Simulated process restart loads store from disk with unsettled pendingAttempt & prior boundary intact, and zero runtime leases:
+      let reloadedStore = StorePersistence.load(from: storeFileUrl)
+      var restartedLedger = GroupSession.PendingTurnLedger(restoring: reloadedStore.groupThreadLedger, existingGroups: reloadedStore.groupChats)
+      guard case .needsFormalReconciliation(let rTid, let rPending, let rBoundary) = restartedLedger.checkBeforeSend(slot: slot, boundFormalThreadId: "side_persist") else {
+        throw Failure(line: #line)
+      }
+      try check(rTid == "side_persist" && rPending.jobId == "job_unsettled" && rPending.baselineIds == ["u1", "a1"])
+      try check(rBoundary?.requiredBaselineIds == ["u1", "a1"])
+      // Pre-submit revocation is forbidden after restart; unsettled stays blocked until u2/a2 appears:
+      try check(restartedLedger.applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: "side_persist",
+        jobId: "job_unsettled",
+        observation: .revokedBeforeSubmit,
+        currentSource: src1,
+        currentAccountGen: session.generation
+      ) == .blockedUnsettled)
+      try check(restartedLedger.applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: "side_persist",
+        jobId: "job_unsettled",
+        observation: .unsettled,
+        currentSource: src1,
+        currentAccountGen: session.generation
+      ) == .blockedUnsettled)
+    }
+
+    test("Section 2: retireMemberTurns scopes member removal to one group and external agent deletion across all groups, retiring queued/sending/streaming rows and bumping messageTurnGen") {
+      let museA = MemberKey(kind: "muse", id: "accA")
+      let peerM = MemberKey(kind: "muse", id: "accPeer")
+      let ext1Api = MemberKey(kind: "api", id: "ext1")
+      let ext1Cli = MemberKey(kind: "cli", id: "ext1")
+      let extBackup = MemberKey(kind: "api", id: "ext2")
+
+      func msg(_ id: String, _ sender: MemberKey, _ status: String) -> GroupChatMessage {
+        GroupChatMessage(
+          id: id, role: "assistant", sender: sender, senderName: sender.id,
+          content: status == "streaming" ? "partial" : "", createdAtMs: 1,
+          status: status, targets: [], error: nil, stageLabel: nil, hopDepth: 0, autoRoutedChannel: "api"
+        )
+      }
+
+      var chats = [
+        GroupChatRecord(
+          id: "g1", name: "Group 1", members: [museA, peerM, ext1Api, extBackup], createdAtMs: 1,
+          messages: [
+            msg("g1_museA_queued", museA, "queued"),
+            msg("g1_peer_streaming", peerM, "streaming"),
+            msg("g1_ext1_streaming", ext1Api, "streaming"),
+            msg("g1_museA_done", museA, "done")
+          ],
+          sharedContext: "",
+          sharedSkills: [],
+          memberRoles: [],
+          workflowMode: "parallel",
+          maxRelayHops: 2,
+          threadBindings: []
+        ),
+        GroupChatRecord(
+          id: "g2", name: "Group 2", members: [museA, ext1Cli], createdAtMs: 1,
+          messages: [
+            msg("g2_museA_sending", museA, "sending"),
+            msg("g2_ext1_queued", ext1Cli, "queued")
+          ],
+          sharedContext: "",
+          sharedSkills: [],
+          memberRoles: [],
+          workflowMode: "parallel",
+          maxRelayHops: 2,
+          threadBindings: []
+        )
+      ]
+      var msgGens: [String: Int] = [:]
+
+      // 1. Removing museA from g1 ONLY retires g1's queued/sending/streaming rows for museA (leaving g1 done row, g1 peer, and g2 museA untouched):
+      let retiredRemoval = GroupSession.retireMemberTurns(
+        for: [museA],
+        inGroupId: "g1",
+        reason: "成员已移出当前群聊，已终止本轮调度",
+        in: &chats,
+        generations: &msgGens
+      )
+      try check(retiredRemoval.map(\.messageId) == ["g1_museA_queued"])
+      try check(chats[0].messages[0].status == "error" && msgGens["g1_museA_queued"] == 1)
+      try check(chats[0].messages[1].status == "streaming" && (msgGens["g1_peer_streaming"] ?? 0) == 0)
+      try check(chats[0].messages[3].status == "done" && (msgGens["g1_museA_done"] ?? 0) == 0)
+      try check(chats[1].messages[0].status == "sending" && (msgGens["g2_museA_sending"] ?? 0) == 0)
+
+      // 2. Deleting external agent ext1 retires streaming & queued rows across ALL affected groups and bumps messageTurnGen (blocking late progress & failover):
+      let retiredExtDelete = GroupSession.retireMemberTurns(
+        for: [ext1Api, ext1Cli],
+        inGroupId: nil,
+        reason: "外部成员已删除，已停止本轮输出",
+        in: &chats,
+        generations: &msgGens
+      )
+      try check(Set(retiredExtDelete.map(\.messageId)) == ["g1_ext1_streaming", "g2_ext1_queued"])
+      try check(chats[0].messages[2].status == "error" && msgGens["g1_ext1_streaming"] == 1)
+      try check(chats[1].messages[1].status == "error" && msgGens["g2_ext1_queued"] == 1)
+      // Peer member in g1 continues unaffected:
+      try check(chats[0].messages[1].status == "streaming" && (msgGens["g1_peer_streaming"] ?? 0) == 0)
     }
 
     print("GroupSession: \(total - failed)/\(total) passed")

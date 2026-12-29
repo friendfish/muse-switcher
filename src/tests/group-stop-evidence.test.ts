@@ -997,6 +997,11 @@ describe("group stop UI evidence & P05b target selection", () => {
 // End-to-End Send -> Read-Only Reconcile -> Poll -> Stop (8/8 Matrix, No Pre-filled User Row)
 // ============================================================================
 
+const probeTemplate = swift
+  .split("static func buildGroupThreadProbeJs(")[1]
+  .split('return #"""')[1]
+  .split('"""#')[0];
+
 const sendTemplate = swift
   .split("static func buildGroupSendJs(")[1]
   .split('return #"""')[1]
@@ -1018,11 +1023,15 @@ const DEFAULT_ADAPTER = {
   stopButtonSelectors: ["button"],
   assistantMessageSelectors: ['[data-message-role="assistant"]'],
   messageListSelectors: ["main"],
-  threadUrlPatterns: ["/thread/", "/c/"],
+  threadUrlPatterns: ["/thread/", "/c/", "/chat/", "/s/"],
   chatApiPatterns: ["/api/chat"],
   preferEnterSubmit: false,
   asyncAgent: false,
 };
+
+function renderProbeJs(): string {
+  return probeTemplate.replace("__PAYLOAD__", JSON.stringify({ adapter: DEFAULT_ADAPTER }));
+}
 
 function renderSendJs(args: {
   jobId: string;
@@ -1033,21 +1042,36 @@ function renderSendJs(args: {
   priorRowRole?: string;
   requiredBaselineIds?: string[];
   confirmedNewThreadPath?: string;
+  recoverOnly?: boolean;
+  recoverLastText?: string;
+  baselineMessageIdsOverride?: string[] | null;
+  recoverTurn?: {
+    userId?: string;
+    firstAssistantId?: string;
+    tailId?: string;
+    tailRole?: string;
+  };
 }): string {
   const payload = {
     adapter: DEFAULT_ADAPTER,
     jobId: args.jobId,
     promptText: args.promptText,
     attachments: [],
-    recoverOnly: false,
-    recoverLastText: "",
+    recoverOnly: args.recoverOnly ?? false,
+    recoverLastText: args.recoverLastText ?? "",
     strictGuard: true,
     expectedPath: args.expectedPath,
     sessionGen: args.sessionGen,
-    baselineMessageIdsOverride: null,
+    baselineMessageIdsOverride: args.baselineMessageIdsOverride ?? null,
     confirmedNewThreadPath: args.confirmedNewThreadPath ?? "",
     priorRow: { id: args.priorRowId ?? "", role: args.priorRowRole ?? "" },
     requiredBaselineIds: args.requiredBaselineIds ?? [],
+    recoverTurn: {
+      userId: args.recoverTurn?.userId ?? "",
+      firstAssistantId: args.recoverTurn?.firstAssistantId ?? "",
+      tailId: args.recoverTurn?.tailId ?? "",
+      tailRole: args.recoverTurn?.tailRole ?? "",
+    },
   };
   return sendTemplate.replace("__PAYLOAD__", JSON.stringify(payload));
 }
@@ -1056,21 +1080,31 @@ function renderReconcileJs(args: {
   jobId: string;
   expectedPath: string;
   sessionGen: number;
-  promptText: string;
   baselineMessageIds: string[];
-  startedEmptyThread: boolean;
+  knownEmptyThread: boolean;
   sameDocumentSource: boolean;
+  exclusiveLeaseIntact?: boolean;
 }): string {
-  return reconcileTemplate.replace("__PAYLOAD__", JSON.stringify(args));
+  return reconcileTemplate.replace(
+    "__PAYLOAD__",
+    JSON.stringify({
+      ...args,
+      exclusiveLeaseIntact: args.exclusiveLeaseIntact ?? true,
+    })
+  );
 }
 
-function renderPollJs(args: { jobId: string; boundThreadUrl: string }): string {
+function renderPollJs(args: {
+  jobId: string;
+  boundThreadUrl: string | null;
+  expectedNewThread?: boolean;
+}): string {
   const payload = {
     adapter: DEFAULT_ADAPTER,
     jobId: args.jobId,
     memberAlias: "Muse A",
     boundThreadUrl: args.boundThreadUrl,
-    expectedNewThread: false,
+    expectedNewThread: args.expectedNewThread ?? false,
   };
   return pollTemplate.replace("__PAYLOAD__", JSON.stringify(payload));
 }
@@ -1131,7 +1165,70 @@ function matchesSelectorList(el: any, selectorList: string): boolean {
   return selectorList.split(",").some((part) => matchSimpleSelector(el, part));
 }
 
-function createEndToEndFlowHarness() {
+function extractFormalTid(pathOrUrl: string | null | undefined): string | null {
+  if (!pathOrUrl) return null;
+  let pathname = pathOrUrl;
+  if (pathname.includes("://")) {
+    try {
+      pathname = new URL(pathname).pathname;
+    } catch {
+      return null;
+    }
+  }
+  const m = pathname.match(/^\/(?:thread|c|chat|s)\/([^/?#]+)/i);
+  if (!m) return null;
+  const raw = decodeURIComponent(m[1]).trim();
+  if (!raw || /^(?:new|new-chat|new_chat|create|draft|undefined|null)$/i.test(raw)) return null;
+  return raw;
+}
+
+type PersistedBoundaryJson = {
+  jobId: string;
+  userId: string;
+  firstAssistantId: string | null;
+  tailId: string;
+  tailRole: string;
+};
+
+type PersistedFormalThreadJson = {
+  threadId: string;
+  ownerGroupId: string;
+  ownerTopicEpoch: number;
+  retired: boolean;
+  confirmedBoundary: PersistedBoundaryJson | null;
+  pendingAttempt: {
+    jobId: string;
+    attemptSeq: number;
+    sessionGen: number;
+    baselineIds: string[];
+    knownEmptyThread: boolean;
+  } | null;
+};
+
+type PersistedPlaceholderJson = {
+  groupId: string;
+  topicEpoch: number;
+  jobId: string;
+  attemptSeq: number;
+  sessionGen: number;
+  beforeThreadId: string | null;
+  observedUserId: string | null;
+  observedFirstAssistantId: string | null;
+  observedTailId: string | null;
+  observedTailRole: string | null;
+};
+
+type LedgerDiskSnapshot = {
+  threads: PersistedFormalThreadJson[];
+  placeholders: PersistedPlaceholderJson[];
+};
+
+function createEndToEndFlowHarness(opts?: {
+  initialPathname?: string;
+  initialHistory?: Array<{ id: string; role: "user" | "assistant"; text: string }>;
+  defaultGroupId?: string;
+  defaultBoundUrl?: string | null;
+}) {
   class MiniEl {
     tagName: string;
     nodeType = 1;
@@ -1170,6 +1267,14 @@ function createEndToEndFlowHarness() {
         child.parentElement = null;
         child.isConnected = false;
       }
+    }
+
+    clearChildren(): void {
+      for (const c of this.children) {
+        c.parentElement = null;
+        c.isConnected = false;
+      }
+      this.children = [];
     }
 
     get innerText(): string {
@@ -1332,10 +1437,27 @@ function createEndToEndFlowHarness() {
   );
 
   const submittedPrompts: string[] = [];
+  let composerInjections = 0;
+  const origSetDesc = {
+    set(v: string) {
+      if (v) composerInjections++;
+      composer.value = v;
+    },
+  };
   sendBtn.onNativeClick = () => {
     submittedPrompts.push(composer.value ?? "");
     composer.value = "";
   };
+
+  function setComposerVisible(visible: boolean) {
+    composer.rect = visible
+      ? { left: 20, top: 660, right: 760, bottom: 720, width: 740, height: 60 }
+      : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+  }
+
+  function clearFeed() {
+    feed.clearChildren();
+  }
 
   function mountUserRow(id: string, text: string): MiniEl {
     const r = feed.appendChild(new MiniEl("ARTICLE", { "data-message-id": id, "data-message-role": "user" }));
@@ -1344,7 +1466,11 @@ function createEndToEndFlowHarness() {
     return r;
   }
 
-  function mountAssistantRow(id: string, text: string, withStopButton = false): { rowEl: MiniEl; stopClicks: () => number; removeStopButton: () => void } {
+  function mountAssistantRow(
+    id: string,
+    text: string,
+    withStopButton = false
+  ): { rowEl: MiniEl; stopClicks: () => number; removeStopButton: () => void; updateText: (t: string) => void } {
     const r = feed.appendChild(new MiniEl("ARTICLE", { "data-message-id": id, "data-message-role": "assistant" }));
     const prose = r.appendChild(new MiniEl("DIV", { class: "prose" }));
     prose.textValue = text;
@@ -1364,14 +1490,23 @@ function createEndToEndFlowHarness() {
       removeStopButton: () => {
         if (stopBtn) r.removeChild(stopBtn);
       },
+      updateText: (t: string) => {
+        prose.textValue = t;
+      },
     };
   }
 
-  // Initial history [hq, ha]
-  mountUserRow("hq", "历史问题");
-  mountAssistantRow("ha", "历史回答");
+  const initHistory = opts?.initialHistory ?? [
+    { id: "hq", role: "user" as const, text: "历史问题" },
+    { id: "ha", role: "assistant" as const, text: "历史回答" },
+  ];
+  for (const rowSpec of initHistory) {
+    if (rowSpec.role === "user") mountUserRow(rowSpec.id, rowSpec.text);
+    else mountAssistantRow(rowSpec.id, rowSpec.text);
+  }
 
   const document = {
+    title: "Muse",
     body,
     documentElement: { clientHeight: 800 },
     querySelector: (sel: string) => body.querySelector(sel),
@@ -1397,17 +1532,31 @@ function createEndToEndFlowHarness() {
     execCommand: () => false,
   };
 
+  const startPathname = opts?.initialPathname ?? "/thread/side_private";
   const location = {
     protocol: "https:",
     hostname: "muse.ai",
-    pathname: "/thread/side_private",
+    pathname: startPathname,
+    search: "",
+    hash: "",
     origin: "https://muse.ai",
-    href: "https://muse.ai/thread/side_private",
+    href: `https://muse.ai${startPathname}`,
   };
+
+  function setRoutePath(pathname: string, isNavigation = true) {
+    location.pathname = pathname;
+    location.href = `https://muse.ai${pathname}`;
+    if (isNavigation) {
+      for (const lease of runtimeLeases.values()) {
+        lease.exclusiveViewUnbroken = false;
+      }
+    }
+  }
 
   const pendingTimers: Array<() => void> = [];
   const streamCalls: Array<{ url: string; body: string; signal?: AbortSignal }> = [];
   let docRevision = 1;
+  let currentAccountGen = 1;
 
   const baseFetch = (input: string, init?: RequestInit) => {
     streamCalls.push({
@@ -1435,6 +1584,11 @@ function createEndToEndFlowHarness() {
         if (init) Object.assign(this, init);
       }
     }
+    const textareaProto = {};
+    Object.defineProperty(textareaProto, "value", {
+      set: origSetDesc.set,
+      configurable: true,
+    });
     return {
       window,
       document,
@@ -1442,7 +1596,7 @@ function createEndToEndFlowHarness() {
       URL,
       AbortController,
       getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
-      HTMLTextAreaElement: { prototype: {} },
+      HTMLTextAreaElement: { prototype: textareaProto },
       HTMLInputElement: { prototype: {} },
       Event: FakeEvent,
       InputEvent: FakeEvent,
@@ -1459,13 +1613,20 @@ function createEndToEndFlowHarness() {
 
   vm.runInNewContext(streamTrackerInitScript, makeVmGlobals());
 
-  function startStream(userMessageId?: string, prompt = "同一句话") {
+  function startStream(
+    userMessageId?: string,
+    prompt = "同一句话",
+    threadId = extractFormalTid(location.pathname) ?? "side_private",
+    historyRows: Array<{ id: string; role: string; content: string }> = [
+      { id: "hq", role: "user", content: "历史问题" },
+      { id: "ha", role: "assistant", content: "历史回答" },
+    ]
+  ) {
     const payload: Record<string, any> = {
-      thread_id: "side_private",
+      thread_id: threadId,
       prompt,
       messages: [
-        { id: "hq", role: "user", content: "历史问题" },
-        { id: "ha", role: "assistant", content: "历史回答" },
+        ...historyRows,
         userMessageId ? { id: userMessageId, role: "user", content: prompt } : { role: "user", content: prompt },
       ],
     };
@@ -1482,8 +1643,15 @@ function createEndToEndFlowHarness() {
     }
   }
 
-  function simulatePageReload() {
+  function simulatePageReload(nextPathname?: string) {
     docRevision++;
+    if (nextPathname) {
+      location.pathname = nextPathname;
+      location.href = `https://muse.ai${nextPathname}`;
+    }
+    for (const lease of runtimeLeases.values()) {
+      lease.exclusiveViewUnbroken = false;
+    }
     delete window.__museGroupJobs;
     delete window.__museCancelGroupJobs;
     delete window.__museGroupStreams;
@@ -1492,130 +1660,687 @@ function createEndToEndFlowHarness() {
     vm.runInNewContext(streamTrackerInitScript, makeVmGlobals());
   }
 
-  // Exact mirror of Swift GroupSession.PendingTurnLedger + AppController pre-send / poll / stop wiring
-  let pendingRecord: {
+  // Exact mirror of Swift GroupSession.PendingTurnLedger + AppController pre-send / poll / recoverOnly / stop wiring
+  const defaultGroupId = opts?.defaultGroupId ?? "g1";
+  const groupBoundUrls = new Map<string, string | null>();
+  const initialBound = opts?.defaultBoundUrl !== undefined ? opts.defaultBoundUrl : "https://muse.ai/thread/side_private";
+  groupBoundUrls.set(defaultGroupId, initialBound);
+
+  const threadsById = new Map<string, PersistedFormalThreadJson>();
+  const placeholdersByGroup = new Map<string, PersistedPlaceholderJson>();
+  const runtimeLeases = new Map<
+    string,
+    {
+      groupId: string;
+      topicEpoch: number;
+      jobId: string;
+      attemptSeq: number;
+      sendDocRevision: number;
+      sessionGen: number;
+      exclusiveViewUnbroken: boolean;
+    }
+  >();
+
+  if (initialBound) {
+    const tid = extractFormalTid(initialBound);
+    if (tid) {
+      threadsById.set(tid, {
+        threadId: tid,
+        ownerGroupId: defaultGroupId,
+        ownerTopicEpoch: 0,
+        retired: false,
+        confirmedBoundary: null,
+        pendingAttempt: null,
+      });
+    }
+  }
+
+  let diskSaveShouldFail = false;
+  let lastSavedDiskJson = JSON.stringify({ threads: Array.from(threadsById.values()), placeholders: [] });
+
+  function snapshotLedger(): LedgerDiskSnapshot {
+    return JSON.parse(
+      JSON.stringify({
+        threads: Array.from(threadsById.values()),
+        placeholders: Array.from(placeholdersByGroup.values()),
+      })
+    );
+  }
+
+  function persistLedger(): boolean {
+    if (diskSaveShouldFail) return false;
+    lastSavedDiskJson = JSON.stringify(snapshotLedger());
+    return true;
+  }
+
+  function boundaryRequiredIds(b: PersistedBoundaryJson | null): string[] {
+    if (!b) return [];
+    const out: string[] = [];
+    for (const id of [b.userId, b.firstAssistantId ?? "", b.tailId]) {
+      const c = id.trim();
+      if (c && !out.includes(c)) out.push(c);
+    }
+    return out;
+  }
+
+  function mergeIds(a: string[], b: string[]): string[] {
+    const out: string[] = [];
+    for (const x of [...a, ...b]) {
+      const c = String(x || "").trim();
+      if (c && !out.includes(c)) out.push(c);
+    }
+    return out;
+  }
+
+  type ActiveTaskState = {
     jobId: string;
+    groupId: string;
     promptText: string;
     expectedPath: string;
-    baselineMessageIds: string[];
-    startedEmptyThread: boolean;
-    sendDocRevision: number;
-  } | null = null;
-  let confirmedBoundary: { requiredUserId: string; tailRowId: string; tailRowRole: string } | null = null;
-  let activeJobId: string | null = null;
+    boundThreadUrl: string | null;
+    boundFormalTid: string | null;
+    sentBaselineIds: string[];
+    sessionGen: number;
+    awaitingReloadRecovery: boolean;
+    lastRealText: string;
+  };
+
+  let activeTask: ActiveTaskState | null = null;
   let nextJobSeq = 1;
   const displayedAnswers: string[] = [];
   const persistedAnswers: string[] = [];
 
-  async function attemptSend(promptText: string): Promise<{ sent: boolean; jobId?: string; blockedReason?: string }> {
-    const expectedPath = "/thread/side_private";
-    if (pendingRecord) {
-      const sameDoc = pendingRecord.sendDocRevision === docRevision;
-      const recRaw = vm.runInNewContext(
-        renderReconcileJs({
-          jobId: pendingRecord.jobId,
-          expectedPath,
-          sessionGen: 1,
-          promptText: pendingRecord.promptText,
-          baselineMessageIds: pendingRecord.baselineMessageIds,
-          startedEmptyThread: pendingRecord.startedEmptyThread,
-          sameDocumentSource: sameDoc,
-        }),
-        makeVmGlobals()
+  function switchDedicatedViewToGroup(groupId: string, targetPathname: string, bindGroupToTarget = false) {
+    for (const lease of runtimeLeases.values()) {
+      if (lease.groupId !== groupId) lease.exclusiveViewUnbroken = false;
+    }
+    setRoutePath(targetPathname, true);
+    if (bindGroupToTarget) {
+      const tid = extractFormalTid(targetPathname);
+      if (tid) {
+        groupBoundUrls.set(groupId, `https://muse.ai${targetPathname}`);
+        if (!threadsById.has(tid)) {
+          threadsById.set(tid, {
+            threadId: tid,
+            ownerGroupId: groupId,
+            ownerTopicEpoch: 0,
+            retired: false,
+            confirmedBoundary: null,
+            pendingAttempt: null,
+          });
+          persistLedger();
+        }
+      }
+    }
+  }
+
+  function simulateConfigGenerationBump() {
+    currentAccountGen++;
+    window.__museInvalidatedThroughGen = currentAccountGen - 1;
+    runtimeLeases.clear();
+    activeTask = null; // old task retired & loses execution permission
+    simulatePageReload();
+    window.__museInvalidatedThroughGen = currentAccountGen - 1;
+  }
+
+  function simulateProcessRestartFromDisk() {
+    const parsed: LedgerDiskSnapshot = JSON.parse(lastSavedDiskJson);
+    threadsById.clear();
+    for (const t of parsed.threads) threadsById.set(t.threadId, t);
+    placeholdersByGroup.clear();
+    for (const p of parsed.placeholders) placeholdersByGroup.set(p.groupId, p);
+    runtimeLeases.clear();
+    activeTask = null; // dead-process turns retired on startup; zero runtime execution permission
+    simulatePageReload();
+  }
+
+  function probeCurrentPage(): { messageIds: string[]; pathname: string; hasComposer: boolean } {
+    const raw = vm.runInNewContext(renderProbeJs(), makeVmGlobals());
+    const obj = JSON.parse(raw);
+    return {
+      messageIds: Array.isArray(obj.messageIds) ? obj.messageIds : [],
+      pathname: String(obj.pathname || location.pathname),
+      hasComposer: Boolean(obj.hasComposer),
+    };
+  }
+
+  async function attemptSend(
+    promptText: string,
+    sendOpts?: {
+      groupId?: string;
+      confirmedNewThreadPath?: string;
+      stopDuringRetryWait?: boolean;
+    }
+  ): Promise<{ sent: boolean; jobId?: string; blockedReason?: string }> {
+    const groupId = sendOpts?.groupId ?? defaultGroupId;
+    for (const lease of runtimeLeases.values()) {
+      if (lease.groupId !== groupId) lease.exclusiveViewUnbroken = false;
+    }
+
+    let boundUrl = groupBoundUrls.get(groupId) ?? null;
+    let boundTid = extractFormalTid(boundUrl);
+
+    // Pre-navigation placeholder reconciliation check (Row 1):
+    const existingPh = placeholdersByGroup.get(groupId);
+    if (existingPh) {
+      const lk = `${existingPh.jobId}#${existingPh.attemptSeq}`;
+      const lease = runtimeLeases.get(lk);
+      const leaseIntact = Boolean(
+        lease &&
+          lease.sendDocRevision === docRevision &&
+          lease.sessionGen === currentAccountGen &&
+          existingPh.sessionGen === currentAccountGen &&
+          lease.exclusiveViewUnbroken &&
+          existingPh.observedUserId === null
       );
-      const recObj = JSON.parse(recRaw);
-      if (recObj.status === "revoked_before_submit" && sameDoc) {
-        pendingRecord = null;
-      } else if (
-        recObj.status === "confirmed_in_dom" &&
-        recObj.confirmedUserId &&
-        !pendingRecord.baselineMessageIds.includes(recObj.confirmedUserId)
-      ) {
-        const tailValid = recObj.tailRowId && !pendingRecord.baselineMessageIds.includes(recObj.tailRowId);
-        confirmedBoundary = {
-          requiredUserId: recObj.confirmedUserId,
-          tailRowId: tailValid ? recObj.tailRowId : recObj.confirmedUserId,
-          tailRowRole: tailValid && recObj.tailRowRole ? recObj.tailRowRole : "user",
-        };
-        pendingRecord = null;
+      if (leaseIntact) {
+        const recObj = JSON.parse(
+          vm.runInNewContext(
+            renderReconcileJs({
+              jobId: existingPh.jobId,
+              expectedPath: "",
+              sessionGen: currentAccountGen,
+              baselineMessageIds: [],
+              knownEmptyThread: true,
+              sameDocumentSource: true,
+              exclusiveLeaseIntact: true,
+            }),
+            makeVmGlobals()
+          )
+        );
+        if (recObj.status === "revoked_before_submit") {
+          placeholdersByGroup.delete(groupId);
+          runtimeLeases.delete(lk);
+          if (!persistLedger()) {
+            placeholdersByGroup.set(groupId, existingPh);
+            return { sent: false, blockedReason: "ledger_save_failed" };
+          }
+        } else {
+          return { sent: false, blockedReason: "placeholder_ownership_unsettled" };
+        }
       } else {
-        return { sent: false, blockedReason: "pending_turn_unsettled" };
+        return { sent: false, blockedReason: "placeholder_ownership_unsettled" };
+      }
+    }
+
+    // Ownership verification on bound formal thread:
+    if (boundTid) {
+      const existingThread = threadsById.get(boundTid);
+      if (existingThread && (existingThread.retired || existingThread.ownerGroupId !== groupId)) {
+        return { sent: false, blockedReason: "ownership_conflict" };
+      }
+      if (!existingThread) {
+        const snapBefore = snapshotLedger();
+        threadsById.set(boundTid, {
+          threadId: boundTid,
+          ownerGroupId: groupId,
+          ownerTopicEpoch: 0,
+          retired: false,
+          confirmedBoundary: null,
+          pendingAttempt: null,
+        });
+        if (!persistLedger()) {
+          threadsById.clear();
+          for (const t of snapBefore.threads) threadsById.set(t.threadId, t);
+          return { sent: false, blockedReason: "ledger_save_failed" };
+        }
+      }
+    } else {
+      // Unbound group: must be on a placeholder route (never adopt a non-empty or other-group formal route!)
+      const curTid = extractFormalTid(location.pathname);
+      if (curTid) {
+        const probe = probeCurrentPage();
+        const alreadyOwned = threadsById.has(curTid);
+        if (alreadyOwned || probe.messageIds.length > 0) {
+          return { sent: false, blockedReason: "cannot_adopt_existing_formal_thread" };
+        }
+        boundUrl = `https://muse.ai${location.pathname}`;
+        boundTid = curTid;
+        groupBoundUrls.set(groupId, boundUrl);
+        threadsById.set(curTid, {
+          threadId: curTid,
+          ownerGroupId: groupId,
+          ownerTopicEpoch: 0,
+          retired: false,
+          confirmedBoundary: null,
+          pendingAttempt: null,
+        });
+        persistLedger();
+      }
+    }
+
+    const expectedPath = boundUrl ? new URL(boundUrl).pathname : location.pathname;
+
+    // Formal pending-turn reconciliation before send:
+    if (boundTid) {
+      const threadState = threadsById.get(boundTid)!;
+      if (threadState.pendingAttempt) {
+        const pending = threadState.pendingAttempt;
+        const lk = `${pending.jobId}#${pending.attemptSeq}`;
+        const lease = runtimeLeases.get(lk);
+        const leaseIntact = Boolean(
+          lease &&
+            lease.sendDocRevision === docRevision &&
+            lease.sessionGen === currentAccountGen &&
+            pending.sessionGen === currentAccountGen &&
+            lease.exclusiveViewUnbroken
+        );
+        const recRaw = vm.runInNewContext(
+          renderReconcileJs({
+            jobId: pending.jobId,
+            expectedPath,
+            sessionGen: currentAccountGen,
+            baselineMessageIds: pending.baselineIds,
+            knownEmptyThread: pending.knownEmptyThread,
+            sameDocumentSource: leaseIntact,
+            exclusiveLeaseIntact: leaseIntact,
+          }),
+          makeVmGlobals()
+        );
+        const recObj = JSON.parse(recRaw);
+        const forbidden = new Set(mergeIds(pending.baselineIds, boundaryRequiredIds(threadState.confirmedBoundary)));
+        if (recObj.status === "revoked_before_submit" && leaseIntact) {
+          threadState.pendingAttempt = null;
+          runtimeLeases.delete(lk);
+          if (!persistLedger()) {
+            threadState.pendingAttempt = pending;
+            return { sent: false, blockedReason: "ledger_save_failed" };
+          }
+        } else if (
+          recObj.status === "confirmed_in_dom" &&
+          recObj.currentThreadId === boundTid &&
+          recObj.confirmedUserId &&
+          !forbidden.has(recObj.confirmedUserId)
+        ) {
+          const tailIsAsst =
+            recObj.tailRowRole === "assistant" &&
+            recObj.tailRowId &&
+            recObj.tailRowId !== recObj.confirmedUserId &&
+            !forbidden.has(recObj.tailRowId);
+          threadState.confirmedBoundary = {
+            jobId: pending.jobId,
+            userId: recObj.confirmedUserId,
+            firstAssistantId: tailIsAsst ? recObj.firstAssistantId || recObj.tailRowId : null,
+            tailId: tailIsAsst ? recObj.tailRowId : recObj.confirmedUserId,
+            tailRole: tailIsAsst ? "assistant" : "user",
+          };
+          threadState.pendingAttempt = null;
+          runtimeLeases.delete(lk);
+          if (!persistLedger()) {
+            threadState.pendingAttempt = pending;
+            return { sent: false, blockedReason: "ledger_save_failed" };
+          }
+        } else {
+          return { sent: false, blockedReason: "pending_turn_unsettled" };
+        }
       }
     }
 
     const jobId = `job_${nextJobSeq++}`;
-    const requiredBaselineIds = confirmedBoundary
-      ? Array.from(new Set([confirmedBoundary.requiredUserId, confirmedBoundary.tailRowId].filter(Boolean)))
-      : [];
-    const priorRowId = confirmedBoundary?.tailRowId ?? "";
-    const priorRowRole = confirmedBoundary?.tailRowRole ?? "";
+    const threadState = boundTid ? threadsById.get(boundTid)! : null;
+    const requiredBaselineIds = boundaryRequiredIds(threadState?.confirmedBoundary ?? null);
+    const priorRowId = threadState?.confirmedBoundary?.tailId ?? "";
+    const priorRowRole = threadState?.confirmedBoundary?.tailRole ?? "";
+    const probedIds = boundTid ? probeCurrentPage().messageIds : [];
+    const confirmedNewThreadPath = sendOpts?.confirmedNewThreadPath ?? "";
 
-    activeJobId = jobId;
-    pendingRecord = {
+    // Attempt 0 (with atomic save before send + immediate explicit-unsubmitted revocation before wait/cancel):
+    const attemptSeq = 0;
+    const lk = `${jobId}#${attemptSeq}`;
+    if (boundTid && threadState) {
+      const prevPending = threadState.pendingAttempt;
+      const mergedBase = mergeIds(requiredBaselineIds, probedIds);
+      threadState.pendingAttempt = {
+        jobId,
+        attemptSeq,
+        sessionGen: currentAccountGen,
+        baselineIds: mergedBase,
+        knownEmptyThread: Boolean(confirmedNewThreadPath) && mergedBase.length === 0 && !threadState.confirmedBoundary,
+      };
+      if (!persistLedger()) {
+        threadState.pendingAttempt = prevPending;
+        return { sent: false, blockedReason: "ledger_save_failed" };
+      }
+    } else {
+      const prevPh = placeholdersByGroup.get(groupId);
+      placeholdersByGroup.set(groupId, {
+        groupId,
+        topicEpoch: 0,
+        jobId,
+        attemptSeq,
+        sessionGen: currentAccountGen,
+        beforeThreadId: null,
+        observedUserId: null,
+        observedFirstAssistantId: null,
+        observedTailId: null,
+        observedTailRole: null,
+      });
+      if (!persistLedger()) {
+        if (prevPh) placeholdersByGroup.set(groupId, prevPh);
+        else placeholdersByGroup.delete(groupId);
+        return { sent: false, blockedReason: "ledger_save_failed" };
+      }
+    }
+
+    runtimeLeases.set(lk, {
+      groupId,
+      topicEpoch: 0,
       jobId,
-      promptText,
-      expectedPath,
-      baselineMessageIds: requiredBaselineIds,
-      startedEmptyThread: false,
+      attemptSeq,
       sendDocRevision: docRevision,
-    };
+      sessionGen: currentAccountGen,
+      exclusiveViewUnbroken: true,
+    });
 
     const sendRaw = vm.runInNewContext(
       renderSendJs({
         jobId,
         promptText,
         expectedPath,
-        sessionGen: 1,
+        sessionGen: currentAccountGen,
         priorRowId,
         priorRowRole,
         requiredBaselineIds,
+        confirmedNewThreadPath,
       }),
       makeVmGlobals()
     );
     const sendObj = JSON.parse(sendRaw);
     await new Promise((r) => setImmediate(r)); // queue trySubmit timer without firing it yet
     if (!sendObj.ok) {
-      pendingRecord = null;
-      activeJobId = null;
+      if (sendObj.status !== "delivery_unknown") {
+        // Immediately revoke (jobId, attemptSeq) BEFORE handling cancellation / 500ms sleep / return!
+        runtimeLeases.delete(lk);
+        if (boundTid && threadState?.pendingAttempt?.jobId === jobId && threadState.pendingAttempt.attemptSeq === attemptSeq) {
+          threadState.pendingAttempt = null;
+          persistLedger();
+        } else if (!boundTid) {
+          const ph = placeholdersByGroup.get(groupId);
+          if (ph && ph.jobId === jobId && ph.attemptSeq === attemptSeq && ph.observedUserId === null) {
+            placeholdersByGroup.delete(groupId);
+            persistLedger();
+          }
+        }
+        activeTask = null;
+        if (sendOpts?.stopDuringRetryWait && (sendObj.status === "retry_soon" || sendObj.status === "no_composer")) {
+          return { sent: false, blockedReason: `stopped_during_${sendObj.status}_wait` };
+        }
+      }
       return { sent: false, blockedReason: sendObj.status };
     }
-    pendingRecord.baselineMessageIds = sendObj.baselineMessageIds ?? [];
+
+    const sentBaselineIds: string[] = Array.isArray(sendObj.baselineMessageIds) ? sendObj.baselineMessageIds : [];
+    if (boundTid && threadState?.pendingAttempt?.jobId === jobId) {
+      threadState.pendingAttempt.baselineIds = mergeIds(requiredBaselineIds, sentBaselineIds);
+      if (threadState.pendingAttempt.baselineIds.length > 0) {
+        threadState.pendingAttempt.knownEmptyThread = false;
+      }
+      persistLedger();
+    }
+
+    activeTask = {
+      jobId,
+      groupId,
+      promptText,
+      expectedPath,
+      boundThreadUrl: boundUrl,
+      boundFormalTid: boundTid,
+      sentBaselineIds,
+      sessionGen: currentAccountGen,
+      awaitingReloadRecovery: false,
+      lastRealText: "",
+    };
     return { sent: true, jobId };
   }
 
-  function pollActiveJob(): { state: string; text: string } | null {
-    if (!activeJobId) return null;
-    const raw = vm.runInNewContext(
-      renderPollJs({ jobId: activeJobId, boundThreadUrl: "https://muse.ai/thread/side_private" }),
+  function noteFormalPollConfirmed(
+    tid: string,
+    groupId: string,
+    jobId: string,
+    pinnedUserId: string,
+    firstAssistantId: string,
+    tailRowId: string,
+    tailRowRole: string
+  ): boolean {
+    const state = threadsById.get(tid);
+    if (!state || state.retired || state.ownerGroupId !== groupId || !pinnedUserId) return false;
+    const incomingIsAsst = tailRowRole === "assistant" && Boolean(tailRowId) && tailRowId !== pinnedUserId;
+    const effFirstAsst = incomingIsAsst ? firstAssistantId || tailRowId : null;
+    const effTailId = incomingIsAsst ? tailRowId : pinnedUserId;
+    const effTailRole = incomingIsAsst ? "assistant" : "user";
+
+    if (state.pendingAttempt) {
+      if (state.pendingAttempt.jobId !== jobId) return false;
+      const baseSet = new Set(state.pendingAttempt.baselineIds);
+      if (baseSet.has(pinnedUserId) || (incomingIsAsst && (baseSet.has(effTailId) || (effFirstAsst && baseSet.has(effFirstAsst))))) {
+        return false;
+      }
+    }
+    if (state.confirmedBoundary) {
+      const prev = state.confirmedBoundary;
+      if (prev.jobId === jobId) {
+        if (pinnedUserId !== prev.userId) return false;
+        if (prev.tailRole === "assistant" && !incomingIsAsst) return false;
+        if (prev.firstAssistantId && effFirstAsst !== prev.firstAssistantId) return false;
+      } else {
+        const prevIds = new Set(boundaryRequiredIds(prev));
+        if (prevIds.has(pinnedUserId) || (incomingIsAsst && (prevIds.has(effTailId) || (effFirstAsst && prevIds.has(effFirstAsst))))) {
+          return false;
+        }
+      }
+    }
+    state.confirmedBoundary = {
+      jobId,
+      userId: pinnedUserId,
+      firstAssistantId: effFirstAsst ?? state.confirmedBoundary?.firstAssistantId ?? null,
+      tailId: effTailId,
+      tailRole: effTailRole,
+    };
+    if (state.pendingAttempt?.jobId === jobId) {
+      runtimeLeases.delete(`${jobId}#${state.pendingAttempt.attemptSeq}`);
+      state.pendingAttempt = null;
+    }
+    persistLedger();
+    return true;
+  }
+
+  function tryRecoverActiveJob(): string {
+    if (!activeTask) return "no_active_task";
+    const tid = activeTask.boundFormalTid ?? extractFormalTid(activeTask.boundThreadUrl);
+    if (!tid) return "placeholder_unrecoverable";
+    const state = threadsById.get(tid);
+    const confirmed = state?.confirmedBoundary?.jobId === activeTask.jobId ? state.confirmedBoundary : null;
+    const recRaw = vm.runInNewContext(
+      renderSendJs({
+        jobId: activeTask.jobId,
+        promptText: activeTask.promptText,
+        expectedPath: activeTask.expectedPath,
+        sessionGen: activeTask.sessionGen,
+        recoverOnly: true,
+        recoverLastText: activeTask.lastRealText,
+        baselineMessageIdsOverride: activeTask.sentBaselineIds,
+        recoverTurn: {
+          userId: confirmed?.userId ?? "",
+          firstAssistantId: confirmed?.firstAssistantId ?? "",
+          tailId: confirmed?.tailId ?? "",
+          tailRole: confirmed?.tailRole ?? "",
+        },
+      }),
       makeVmGlobals()
     );
-    const pObj = JSON.parse(raw);
-    const diag = pObj.diag ?? {};
-    if (diag.urlMatch !== false && diag.pinnedRowId) {
-      if (pendingRecord && pendingRecord.jobId === activeJobId && !pendingRecord.baselineMessageIds.includes(diag.pinnedRowId)) {
-        pendingRecord = null;
+    const recRes = JSON.parse(recRaw);
+    if (recRes.ok) {
+      if (recRes.pinnedRowId) {
+        const ok = noteFormalPollConfirmed(
+          tid,
+          activeTask.groupId,
+          activeTask.jobId,
+          recRes.pinnedRowId,
+          recRes.firstAssistantId || "",
+          recRes.tailRowId || recRes.pinnedRowId,
+          recRes.tailRowRole || "user"
+        );
+        if (!ok) return "recover_id_mismatch";
       }
-      confirmedBoundary = {
-        requiredUserId: diag.pinnedRowId,
-        tailRowId: diag.tailRowId || diag.pinnedRowId,
-        tailRowRole: diag.tailRowRole || "user",
-      };
+      return "recovered";
     }
+    return String(recRes.status || "recover_failed");
+  }
+
+  function pollActiveJob(): { state: string; text: string; recoverStatus?: string } | null {
+    if (!activeTask) return null;
+    if (activeTask.awaitingReloadRecovery) {
+      const recSt = tryRecoverActiveJob();
+      if (recSt !== "recovered") {
+        return { state: "recover_waiting", text: "", recoverStatus: recSt };
+      }
+      activeTask.awaitingReloadRecovery = false;
+    }
+
+    let raw = vm.runInNewContext(
+      renderPollJs({
+        jobId: activeTask.jobId,
+        boundThreadUrl: activeTask.boundThreadUrl,
+        expectedNewThread: !activeTask.boundThreadUrl,
+      }),
+      makeVmGlobals()
+    );
+    let pObj = JSON.parse(raw);
+
+    if (pObj.jobMissing) {
+      for (const lease of runtimeLeases.values()) lease.exclusiveViewUnbroken = false;
+      activeTask.awaitingReloadRecovery = true;
+      const recSt = tryRecoverActiveJob();
+      if (recSt !== "recovered") {
+        return { state: "recover_waiting", text: "", recoverStatus: recSt };
+      }
+      activeTask.awaitingReloadRecovery = false;
+      raw = vm.runInNewContext(
+        renderPollJs({
+          jobId: activeTask.jobId,
+          boundThreadUrl: activeTask.boundThreadUrl,
+          expectedNewThread: !activeTask.boundThreadUrl,
+        }),
+        makeVmGlobals()
+      );
+      pObj = JSON.parse(raw);
+    }
+
+    const diag = pObj.diag ?? {};
+    if (diag.tailVerifyFailed) {
+      return { state: "rejected_poll", text: "" };
+    }
+
+    const pinnedId = String(diag.pinnedRowId || "").trim();
+    const firstAsstId = String(diag.firstAssistantId || "").trim();
+    const tailId = String(diag.tailRowId || pinnedId).trim();
+    const tailRole = String(diag.tailRowRole || "user").trim();
+    const jsTid = String(diag.jsThreadId || "").trim() || null;
+
+    if (activeTask.boundFormalTid) {
+      if (diag.urlMatch !== false) {
+        if (pinnedId) {
+          const accepted = noteFormalPollConfirmed(
+            activeTask.boundFormalTid,
+            activeTask.groupId,
+            activeTask.jobId,
+            pinnedId,
+            firstAsstId,
+            tailId,
+            tailRole
+          );
+          if (!accepted) {
+            return { state: "rejected_poll", text: "" };
+          }
+        } else {
+          const st = threadsById.get(activeTask.boundFormalTid);
+          if (st?.confirmedBoundary?.jobId === activeTask.jobId) {
+            return { state: "rejected_poll", text: "" };
+          }
+        }
+      }
+    } else {
+      // Unbound placeholder turn (`/c/new`):
+      const ph = placeholdersByGroup.get(activeTask.groupId);
+      const lk = ph ? `${ph.jobId}#${ph.attemptSeq}` : "";
+      const lease = lk ? runtimeLeases.get(lk) : undefined;
+      const leaseOk = Boolean(
+        ph &&
+          ph.jobId === activeTask.jobId &&
+          lease &&
+          lease.sendDocRevision === docRevision &&
+          lease.sessionGen === currentAccountGen &&
+          lease.exclusiveViewUnbroken
+      );
+      if (jsTid) {
+        if (!pinnedId) {
+          if (!leaseOk || threadsById.has(jsTid)) {
+            activeTask = null;
+            return null;
+          }
+          return { state: "waiting_placeholder_pin", text: "" };
+        }
+        if (!leaseOk || threadsById.has(jsTid) || (ph?.observedUserId && ph.observedUserId !== pinnedId)) {
+          activeTask = null;
+          return null;
+        }
+        const incomingIsAsst = tailRole === "assistant" && Boolean(tailId) && tailId !== pinnedId;
+        threadsById.set(jsTid, {
+          threadId: jsTid,
+          ownerGroupId: activeTask.groupId,
+          ownerTopicEpoch: 0,
+          retired: false,
+          confirmedBoundary: {
+            jobId: activeTask.jobId,
+            userId: pinnedId,
+            firstAssistantId: incomingIsAsst ? firstAsstId || tailId : ph?.observedFirstAssistantId ?? null,
+            tailId: incomingIsAsst ? tailId : pinnedId,
+            tailRole: incomingIsAsst ? "assistant" : "user",
+          },
+          pendingAttempt: null,
+        });
+        placeholdersByGroup.delete(activeTask.groupId);
+        if (lk) runtimeLeases.delete(lk);
+        const claimedUrl = `https://muse.ai${location.pathname}`;
+        groupBoundUrls.set(activeTask.groupId, claimedUrl);
+        activeTask.boundThreadUrl = claimedUrl;
+        activeTask.boundFormalTid = jsTid;
+        activeTask.expectedPath = location.pathname;
+        persistLedger();
+      } else if (pinnedId) {
+        if (!leaseOk || !ph || (ph.observedUserId && ph.observedUserId !== pinnedId)) {
+          return { state: "rejected_poll", text: "" };
+        }
+        const incomingIsAsst = tailRole === "assistant" && Boolean(tailId) && tailId !== pinnedId;
+        if (ph.observedTailRole === "assistant" && !incomingIsAsst) {
+          return { state: "rejected_poll", text: "" };
+        }
+        ph.observedUserId = pinnedId;
+        ph.observedFirstAssistantId = incomingIsAsst ? firstAsstId || tailId : ph.observedFirstAssistantId;
+        ph.observedTailId = incomingIsAsst ? tailId : pinnedId;
+        ph.observedTailRole = incomingIsAsst ? "assistant" : "user";
+        persistLedger();
+      }
+    }
+
     const txt = String(pObj.text || "").trim();
-    if (txt && !pObj.transient) displayedAnswers.push(txt);
+    if (txt && !pObj.transient) {
+      activeTask.lastRealText = txt;
+      displayedAnswers.push(txt);
+    }
     if (pObj.state === "done" && txt) persistedAnswers.push(txt);
     return { state: pObj.state, text: txt };
   }
 
   function stopLocalOnlyForRetry() {
-    if (!activeJobId) return;
-    const jobId = activeJobId;
-    activeJobId = null;
+    if (!activeTask) return;
+    const task = activeTask;
+    activeTask = null;
     vm.runInNewContext(
       renderTargetedStopJs({
-        jobId,
-        expectedPath: "/thread/side_private",
-        sessionGen: 1,
+        jobId: task.jobId,
+        expectedPath: task.expectedPath,
+        sessionGen: task.sessionGen,
         experimentalAction: "none",
       }),
       makeVmGlobals()
@@ -1623,18 +2348,35 @@ function createEndToEndFlowHarness() {
   }
 
   function triggerExplicitStop(mode: "current_turn" | "abort_stream") {
-    if (!activeJobId) {
+    if (!activeTask) {
       // Unsettled / blocked turn has no activeGroupJobByMsg entry -> 0 page stop actions!
       return { clicked: false, abortedStreams: 0, skippedNoActiveJob: true };
     }
-    const jobId = activeJobId;
-    activeJobId = null;
+    const task = activeTask;
+    activeTask = null;
     return JSON.parse(
       vm.runInNewContext(
         renderTargetedStopJs({
-          jobId,
-          expectedPath: "/thread/side_private",
-          sessionGen: 1,
+          jobId: task.jobId,
+          expectedPath: task.expectedPath,
+          sessionGen: task.sessionGen,
+          experimentalAction: mode,
+        }),
+        makeVmGlobals()
+      )
+    );
+  }
+
+  function peekExplicitStopWithoutClearing(mode: "current_turn" | "abort_stream") {
+    if (!activeTask) {
+      return { clicked: false, abortedStreams: 0, skippedNoActiveJob: true };
+    }
+    return JSON.parse(
+      vm.runInNewContext(
+        renderTargetedStopJs({
+          jobId: activeTask.jobId,
+          expectedPath: activeTask.expectedPath,
+          sessionGen: activeTask.sessionGen,
           experimentalAction: mode,
         }),
         makeVmGlobals()
@@ -1645,8 +2387,20 @@ function createEndToEndFlowHarness() {
   return {
     composer,
     submittedPrompts,
+    getComposerInjections: () => composerInjections,
     displayedAnswers,
     persistedAnswers,
+    setComposerVisible,
+    clearFeed,
+    setRoutePath,
+    switchDedicatedViewToGroup,
+    getGroupBoundUrl: (gid = defaultGroupId) => groupBoundUrls.get(gid) ?? null,
+    getLastSavedDiskJson: () => lastSavedDiskJson,
+    setDiskSaveShouldFail: (v: boolean) => {
+      diskSaveShouldFail = v;
+    },
+    simulateConfigGenerationBump,
+    simulateProcessRestartFromDisk,
     mountUserRow,
     mountAssistantRow,
     startStream,
@@ -1654,8 +2408,10 @@ function createEndToEndFlowHarness() {
     simulatePageReload,
     attemptSend,
     pollActiveJob,
+    tryRecoverActiveJob,
     stopLocalOnlyForRetry,
     triggerExplicitStop,
+    peekExplicitStopWithoutClearing,
   };
 }
 
@@ -1834,3 +2590,343 @@ describe("P04/P05b 8/8 end-to-end send -> reconcile -> poll -> stop timing matri
     });
   }
 });
+
+describe("Review #6547734005 P03/P04/P05b thread ownership, reload recoverOnly, disk/config persistence & unsubmitted revocation (organic IDs)", () => {
+  it("Row 1: Group A submits on /c/new and stops before formal ID; dedicated view switches to Group B's formal side chat with identical first prompt -> Group A retry does 0 bindings, 0 injections, 0 submits", async () => {
+    for (const userRowAppearedOnPlaceholder of [false, true]) {
+      const h = createEndToEndFlowHarness({
+        initialPathname: "/c/new",
+        initialHistory: [],
+        defaultGroupId: "groupA",
+        defaultBoundUrl: null,
+      });
+
+      // Group A submits "相同首问" on /c/new
+      const firstA = await h.attemptSend("相同首问", { groupId: "groupA" });
+      assert.equal(firstA.sent, true);
+      await h.flushMicrotasksAndTimers();
+      assert.equal(h.submittedPrompts.length, 1);
+
+      if (userRowAppearedOnPlaceholder) {
+        // User row mounts while route is STILL /c/new (formal ownership not yet proven!)
+        h.mountUserRow("ua_temp", "相同首问");
+        h.pollActiveJob();
+        assert.equal(h.getGroupBoundUrl("groupA"), null);
+      }
+
+      // Group A ends collection before acquiring a formal thread ID
+      h.stopLocalOnlyForRetry();
+
+      // Same account's dedicated view switches to Group B's formal side chat /c/side_group_b with the EXACT same first question!
+      h.clearFeed();
+      h.switchDedicatedViewToGroup("groupB", "/c/side_group_b", true);
+      h.mountUserRow("ub_1", "相同首问");
+      h.mountAssistantRow("ab_1", "乙群专属回答");
+
+      const injectionsBeforeRetry = h.getComposerInjections();
+      const submitsBeforeRetry = h.submittedPrompts.length;
+
+      // Group A retries -> without independent creation ownership proof, bind = 0, inject = 0, submit = 0!
+      const retryA = await h.attemptSend("相同首问", { groupId: "groupA" });
+      assert.equal(retryA.sent, false);
+      assert.equal(retryA.blockedReason, "placeholder_ownership_unsettled");
+      assert.equal(h.getGroupBoundUrl("groupA"), null);
+      assert.equal(h.getComposerInjections(), injectionsBeforeRetry);
+      assert.equal(h.submittedPrompts.length, submitsBeforeRetry);
+    }
+  });
+
+  it("Row 1 positive: normal first send (正常首发) on /c/new claims fresh formal ID under unbroken lease and supports /c/ <-> /thread/ path aliases", async () => {
+    const h = createEndToEndFlowHarness({
+      initialPathname: "/c/new",
+      initialHistory: [],
+      defaultGroupId: "groupA",
+      defaultBoundUrl: null,
+    });
+
+    const first = await h.attemptSend("首发提问", { groupId: "groupA" });
+    assert.equal(first.sent, true);
+    await h.flushMicrotasksAndTimers();
+    assert.equal(h.submittedPrompts.length, 1);
+
+    // SPA pushState transitions /c/new -> /c/fresh_side_a within the same unbroken document lease
+    h.setRoutePath("/c/fresh_side_a", false);
+    h.mountUserRow("u_first", "首发提问");
+    const asst1 = h.mountAssistantRow("a_first", "首发回答正文", false);
+    assert.ok(asst1.rowEl);
+
+    const polled = h.pollActiveJob();
+    assert.equal(polled?.text, "首发回答正文");
+    assert.equal(h.getGroupBoundUrl("groupA"), "https://muse.ai/c/fresh_side_a");
+    h.stopLocalOnlyForRetry();
+
+    // Switch route to path alias /thread/fresh_side_a of the SAME owned formal ID -> Turn 2 works seamlessly!
+    h.setRoutePath("/thread/fresh_side_a", true);
+    const second = await h.attemptSend("第二轮追问", { groupId: "groupA" });
+    assert.equal(second.sent, true);
+    await h.flushMicrotasksAndTimers();
+    assert.equal(h.submittedPrompts.length, 2);
+
+    h.mountUserRow("u_second", "第二轮追问");
+    const asst2 = h.mountAssistantRow("a_second", "第二轮回答正文", true);
+    const polled2 = h.pollActiveJob();
+    assert.equal(polled2?.text, "第二轮回答正文");
+
+    const stopRes = h.triggerExplicitStop("current_turn");
+    assert.equal(stopRes.clicked, true);
+    assert.equal(asst2.stopClicks(), 1);
+  });
+
+  for (const stopMode of ["current_turn", "abort_stream"] as const) {
+    it(`[${stopMode}] Row 2: after u1/a1 confirmed organically, reload with only u1 waits without downgrading baseline (0 premature submits); reload swapped to same-text u2/a2 does 0 sampling / 0 writes / 0 stops; restoring u1/a1 recognizes ONLY u1/a1`, async () => {
+      const h = createEndToEndFlowHarness({
+        initialPathname: "/thread/side_private",
+        initialHistory: [],
+      });
+
+      // 1. Organically send Turn 1 on empty created formal thread and learn u1/a1 from real pollJs
+      const turn1 = await h.attemptSend("同文问题", { confirmedNewThreadPath: "/thread/side_private" });
+      assert.equal(turn1.sent, true);
+      await h.flushMicrotasksAndTimers();
+      assert.equal(h.submittedPrompts.length, 1);
+
+      h.mountUserRow("u1", "同文问题");
+      h.mountAssistantRow("a1", "原轮回答片段一", true);
+      const p1 = h.pollActiveJob();
+      assert.equal(p1?.text, "原轮回答片段一");
+      assert.deepEqual(h.displayedAnswers, ["原轮回答片段一"]);
+
+      // 2. Reload Case A: page reloads showing ONLY u1 (missing a1)
+      h.simulatePageReload();
+      h.clearFeed();
+      h.mountUserRow("u1", "同文问题");
+
+      const waitingPoll = h.pollActiveJob();
+      assert.equal(waitingPoll?.state, "recover_waiting");
+      assert.equal(waitingPoll?.recoverStatus, "recover_hydrating");
+      assert.deepEqual(h.displayedAnswers, ["原轮回答片段一"]);
+
+      // Reload Case B: DOM swaps to another same-text pair u2/a2 with live stop button & stream
+      h.simulatePageReload();
+      h.clearFeed();
+      const stream2 = h.startStream("u2", "同文问题", "side_private", []);
+      h.mountUserRow("u2", "同文问题");
+      const asst2 = h.mountAssistantRow("a2", "另一轮串入回答", true);
+
+      const swappedPoll = h.pollActiveJob();
+      assert.equal(swappedPoll?.state, "recover_waiting");
+      assert.equal(swappedPoll?.recoverStatus, "recover_id_mismatch");
+      // 0 sampling and 0 writes of a2!
+      assert.ok(!h.displayedAnswers.includes("另一轮串入回答"));
+      assert.deepEqual(h.persistedAnswers, []);
+
+      // Even if a targeted stop script runs against the reloaded page while u2/a2 is shown -> 0 clicks, 0 aborts!
+      const rawStopOnSwapped = h.peekExplicitStopWithoutClearing(stopMode);
+      assert.equal(rawStopOnSwapped.clicked, false);
+      assert.equal(asst2.stopClicks(), 0);
+      assert.equal(stream2.signal?.aborted, false);
+
+      // 3. Original rows u1/a1 are restored ("原行恢复后只认原轮") while u2/a2 is replaced back by u1/a1:
+      h.simulatePageReload();
+      h.clearFeed();
+      const stream1Restored = h.startStream("u1", "同文问题", "side_private", []);
+      h.mountUserRow("u1", "同文问题");
+      const asst1Restored = h.mountAssistantRow("a1", "原轮回答完整正文", true);
+
+      const recoveredPoll = h.pollActiveJob();
+      assert.equal(recoveredPoll?.text, "原轮回答完整正文");
+      assert.deepEqual(h.displayedAnswers, ["原轮回答片段一", "原轮回答完整正文"]);
+
+      const stopReceipt = h.triggerExplicitStop(stopMode);
+      if (stopMode === "current_turn") {
+        assert.equal(stopReceipt.clicked, true);
+        assert.equal(asst1Restored.stopClicks(), 1);
+        assert.equal(asst2.stopClicks(), 0);
+      } else {
+        assert.equal(stopReceipt.abortedStreams, 1);
+        assert.equal(stream1Restored.signal?.aborted, true);
+        assert.equal(stream2.signal?.aborted, false);
+      }
+
+      // 4. Verify baseline never downgraded to u1-only: if page reloads showing ONLY u1, Turn 2 refuses premature submit!
+      h.simulatePageReload();
+      h.clearFeed();
+      h.mountUserRow("u1", "同文问题");
+      const prematureTurn2 = await h.attemptSend("下一轮问题");
+      assert.equal(prematureTurn2.sent, false);
+      assert.equal(prematureTurn2.blockedReason, "retry_soon");
+      assert.equal(h.submittedPrompts.length, 1); // 0 premature submits!
+
+      // Once a1 finishes hydrating alongside u1, Turn 2 submits cleanly 1 time!
+      h.mountAssistantRow("a1", "原轮回答完整正文", false);
+      const validTurn2 = await h.attemptSend("下一轮问题");
+      assert.equal(validTurn2.sent, true);
+      await h.flushMicrotasksAndTimers();
+      assert.equal(h.submittedPrompts.length, 2);
+    });
+  }
+
+  for (const disruption of ["config_generation_bump", "process_restart"] as const) {
+    for (const stopMode of ["current_turn", "abort_stream"] as const) {
+      it(`[${disruption} + ${stopMode}] Row 3: submitted before first row -> ${disruption} restores only old history without saving prose -> manual retry before old Q&A does 0 sends / 0 old writes / 0 false stops, then settles cleanly`, async () => {
+        const h = createEndToEndFlowHarness({
+          initialPathname: "/thread/side_private",
+          initialHistory: [],
+        });
+
+        // Establish organic history [u0, a0] from Turn 0 first (no pre-filled IDs!)
+        const t0 = await h.attemptSend("历史首问", { confirmedNewThreadPath: "/thread/side_private" });
+        assert.equal(t0.sent, true);
+        await h.flushMicrotasksAndTimers();
+        h.mountUserRow("u0", "历史首问");
+        h.mountAssistantRow("a0", "历史首答", false);
+        assert.equal(h.pollActiveJob()?.text, "历史首答");
+        h.stopLocalOnlyForRetry();
+        h.displayedAnswers.length = 0;
+        h.persistedAnswers.length = 0;
+
+        // Turn 1 submits "秘密同文提问", and BEFORE u_old appears, config generation bumps OR process restarts!
+        const secretPrompt = "秘密同文提问_绝不可落盘正文";
+        const t1 = await h.attemptSend(secretPrompt);
+        assert.equal(t1.sent, true);
+        await h.flushMicrotasksAndTimers();
+        assert.equal(h.submittedPrompts.length, 2);
+
+        // Verify persisted ledger JSON stores ZERO message prose ("无需保存消息正文")!
+        assert.equal(h.getLastSavedDiskJson().includes(secretPrompt), false);
+        assert.equal(h.getLastSavedDiskJson().includes("历史首问"), false);
+
+        if (disruption === "config_generation_bump") {
+          h.simulateConfigGenerationBump();
+        } else {
+          h.simulateProcessRestartFromDisk();
+        }
+
+        // Reloaded bound formal thread initially restores ONLY old history [u0, a0]
+        h.clearFeed();
+        h.mountUserRow("u0", "历史首问");
+        h.mountAssistantRow("a0", "历史首答", false);
+
+        // Manual same-text retry BEFORE u_old/a_old appears -> blocked as unsettled (0 new sends!)
+        const earlyRetry = await h.attemptSend(secretPrompt);
+        assert.equal(earlyRetry.sent, false);
+        assert.equal(earlyRetry.blockedReason, "pending_turn_unsettled");
+        assert.equal(h.submittedPrompts.length, 2);
+
+        // Old Q&A u_old/a_old arrives AFTER manual retry with live stop button & stream:
+        const oldStream = h.startStream("u_old", secretPrompt, "side_private", [
+          { id: "u0", role: "user", content: "历史首问" },
+          { id: "a0", role: "assistant", content: "历史首答" },
+        ]);
+        h.mountUserRow("u_old", secretPrompt);
+        const oldAsst = h.mountAssistantRow("a_old", "迟到的旧回答", true);
+
+        // Old task has zero execution permission and retry was blocked: 0 old-answer writes, 0 false stops!
+        assert.equal(h.pollActiveJob(), null);
+        assert.deepEqual(h.displayedAnswers, []);
+        assert.deepEqual(h.persistedAnswers, []);
+        const falseStopAttempt = h.triggerExplicitStop(stopMode);
+        assert.equal(falseStopAttempt.clicked, false);
+        assert.equal(falseStopAttempt.abortedStreams, 0);
+        assert.equal(oldAsst.stopClicks(), 0);
+        assert.equal(oldStream.signal?.aborted, false);
+
+        // Once u_old/a_old finishes, manual retry reconciles u_old/a_old into baseline and sends 1 new turn cleanly!
+        oldAsst.removeStopButton();
+        const settledRetry = await h.attemptSend(secretPrompt);
+        assert.equal(settledRetry.sent, true);
+        await h.flushMicrotasksAndTimers();
+        assert.equal(h.submittedPrompts.length, 3);
+        assert.deepEqual(h.displayedAnswers, []);
+
+        const newStream = h.startStream("u_new", secretPrompt, "side_private", [
+          { id: "u0", role: "user", content: "历史首问" },
+          { id: "a0", role: "assistant", content: "历史首答" },
+          { id: "u_old", role: "user", content: secretPrompt },
+          { id: "a_old", role: "assistant", content: "迟到的旧回答" },
+        ]);
+        h.mountUserRow("u_new", secretPrompt);
+        const newAsst = h.mountAssistantRow("a_new", "核清后的新回答", true);
+
+        assert.equal(h.pollActiveJob()?.text, "核清后的新回答");
+        assert.deepEqual(h.displayedAnswers, ["核清后的新回答"]);
+
+        const stopNew = h.triggerExplicitStop(stopMode);
+        if (stopMode === "current_turn") {
+          assert.equal(stopNew.clicked, true);
+          assert.equal(newAsst.stopClicks(), 1);
+          assert.equal(oldAsst.stopClicks(), 0);
+        } else {
+          assert.equal(stopNew.abortedStreams, 1);
+          assert.equal(newStream.signal?.aborted, true);
+          assert.equal(oldStream.signal?.aborted, false);
+        }
+      });
+    }
+  }
+
+  it("Row 3 atomic save gate: when persisting pending marker fails before send, stops immediately with 0 injections and 0 submits", async () => {
+    const h = createEndToEndFlowHarness();
+    h.setDiskSaveShouldFail(true);
+
+    const res = await h.attemptSend("保存失败不应发送");
+    assert.equal(res.sent, false);
+    assert.equal(res.blockedReason, "ledger_save_failed");
+    await h.flushMicrotasksAndTimers();
+    assert.equal(h.getComposerInjections(), 0);
+    assert.equal(h.submittedPrompts.length, 0);
+  });
+
+  for (const unsubmittedKind of ["no_composer", "retry_soon"] as const) {
+    it(`[${unsubmittedKind}] Row 4: receiving ${unsubmittedKind} and stopping during 500ms wait immediately revokes attempt, preserves prior boundary, and manual retry after recovery/reload sends 1 time`, async () => {
+      const h = createEndToEndFlowHarness({
+        initialPathname: "/thread/side_private",
+        initialHistory: [],
+      });
+
+      // Establish organic prior boundary (u1, a1) from Turn 1
+      const t1 = await h.attemptSend("第一轮正常提问", { confirmedNewThreadPath: "/thread/side_private" });
+      assert.equal(t1.sent, true);
+      await h.flushMicrotasksAndTimers();
+      h.mountUserRow("u1", "第一轮正常提问");
+      h.mountAssistantRow("a1", "第一轮正常回答", false);
+      assert.equal(h.pollActiveJob()?.text, "第一轮正常回答");
+      h.stopLocalOnlyForRetry();
+      assert.equal(h.submittedPrompts.length, 1);
+
+      // Prepare Turn 2 to hit `no_composer` or `retry_soon` and stop during the 500ms wait:
+      if (unsubmittedKind === "no_composer") {
+        h.setComposerVisible(false);
+      } else {
+        // Unhydrated page missing a1 triggers `retry_soon`
+        h.clearFeed();
+        h.mountUserRow("u1", "第一轮正常提问");
+      }
+
+      const abortedAttempt = await h.attemptSend("第二轮重试提问", { stopDuringRetryWait: true });
+      assert.equal(abortedAttempt.sent, false);
+      assert.equal(abortedAttempt.blockedReason, `stopped_during_${unsubmittedKind}_wait`);
+      await h.flushMicrotasksAndTimers();
+      assert.equal(h.submittedPrompts.length, 1); // 0 submits occurred!
+
+      // Simulate page recovery + reload with prior boundary [u1, a1] and visible composer:
+      h.setComposerVisible(true);
+      h.simulatePageReload();
+      h.clearFeed();
+      h.mountUserRow("u1", "第一轮正常提问");
+      // Prior boundary (u1, a1) MUST still be preserved: missing a1 must still wait (`retry_soon`), proving boundary wasn't lost!
+      const stillNeedsPriorTail = await h.attemptSend("第二轮重试提问");
+      assert.equal(stillNeedsPriorTail.sent, false);
+      assert.equal(stillNeedsPriorTail.blockedReason, "retry_soon");
+      assert.equal(h.submittedPrompts.length, 1);
+
+      // Once [u1, a1] is hydrated, manual retry is NOT blocked by any phantom pending record and sends cleanly 1 time!
+      h.mountAssistantRow("a1", "第一轮正常回答", false);
+      const manualRetry = await h.attemptSend("第二轮重试提问");
+      assert.equal(manualRetry.sent, true);
+      await h.flushMicrotasksAndTimers();
+      assert.equal(h.submittedPrompts.length, 2); // Sent 1 time on manual retry!
+    });
+  }
+});
+
