@@ -314,6 +314,8 @@ enum MuseScripts {
       let sawExplicitDraftId = false;
       let sawErrorEnvelope = false;
       let sawProgressSignal = false;
+      let sawBaselineSingleTurnEcho = false;
+      let sawBaselineUserNode = false;
       const baseSet = opts && opts.baseSet ? opts.baseSet : new Set();
       const isRequest = Boolean(opts && opts.isRequest);
       const topLevelThreadResource = Boolean(opts && opts.topLevelThreadResource);
@@ -350,10 +352,14 @@ enum MuseScripts {
         const msgRole = readMsgRole(node);
         const msgId = readMsgId(node);
         if (msgId && isUserRole(msgRole)) {
-          sawProgressSignal = true;
-          if (!baseSet.has(msgId)) pushUnique(userTurnIds, msgId);
+          if (!baseSet.has(msgId)) {
+            sawProgressSignal = true;
+            pushUnique(userTurnIds, msgId);
+          } else if (!isRequest) {
+            sawBaselineUserNode = true;
+          }
         } else if (msgId && isNonUserRole(msgRole)) {
-          sawProgressSignal = true;
+          if (!baseSet.has(msgId)) sawProgressSignal = true;
         }
 
         const explicitType = String(node.__typename || node.object || node.type || node.kind || '').trim();
@@ -375,7 +381,8 @@ enum MuseScripts {
 
         for (const k of Object.keys(node)) {
           if (budget <= 0) break;
-          if (SKIP_VALUE_SUBTREE_RE.test(k) || EXCLUDED_ID_KEY_RE.test(k)) {
+          const isExplicitUserTurnField = USER_TURN_KEY_RE.test(k) || USER_MSG_OBJ_KEY_RE.test(k);
+          if (SKIP_VALUE_SUBTREE_RE.test(k) || (!isExplicitUserTurnField && EXCLUDED_ID_KEY_RE.test(k))) {
             if (/^(?:delta|deltas|content|parts)$/i.test(k) && node[k] != null) sawProgressSignal = true;
             continue;
           }
@@ -424,8 +431,12 @@ enum MuseScripts {
               sawExplicitDraftId = true;
               sawProgressSignal = true;
             } else if (USER_TURN_KEY_RE.test(k)) {
-              sawProgressSignal = true;
-              if (!baseSet.has(sv)) pushUnique(userTurnIds, sv);
+              if (!baseSet.has(sv)) {
+                sawProgressSignal = true;
+                pushUnique(userTurnIds, sv);
+              } else if (!isRequest) {
+                sawBaselineSingleTurnEcho = true;
+              }
             } else if (ROUTE_KEY_RE.test(k) || k === 'digest') {
               if (k === 'digest') {
                 const dm = sv.match(/NEXT_REDIRECT;(?:push|replace);(\/(?:thread|c|chat|s)\/[^;?#\s"']+)/i);
@@ -445,8 +456,12 @@ enum MuseScripts {
               const mid = readMsgId(val);
               const mrole = readMsgRole(val);
               if (mid && !isNonUserRole(mrole)) {
-                sawProgressSignal = true;
-                if (!baseSet.has(mid)) pushUnique(userTurnIds, mid);
+                if (!baseSet.has(mid)) {
+                  sawProgressSignal = true;
+                  pushUnique(userTurnIds, mid);
+                } else if (!isRequest) {
+                  sawBaselineSingleTurnEcho = true;
+                }
               }
               walk(val, depth + 1, k);
             } else if (!Array.isArray(val) && GENERIC_MSG_OBJ_KEY_RE.test(k)) {
@@ -466,7 +481,9 @@ enum MuseScripts {
         sawPlaceholderRoute,
         sawExplicitDraftId,
         sawErrorOnly: sawErrorEnvelope && !sawProgressSignal,
-        sawProgressSignal
+        sawProgressSignal,
+        sawBaselineSingleTurnEcho,
+        sawBaselineUserNode
       };
     };
 
@@ -828,7 +845,13 @@ enum MuseScripts {
         const pr = parseRouteSegment(rh);
         if (pr.formalId) pushUnique(respThreadIds, pr.formalId);
       }
-      if (hdrs.xUserMsgId && !op.baselineSet.has(hdrs.xUserMsgId)) pushUnique(respUserIds, hdrs.xUserMsgId);
+      if (hdrs.xUserMsgId) {
+        if (op.baselineSet.has(hdrs.xUserMsgId)) {
+          emitSubmissionMismatch(op);
+          return true;
+        }
+        pushUnique(respUserIds, hdrs.xUserMsgId);
+      }
 
       const frag = parseJsonFragments(accumulatedText || '');
       for (const rt of frag.redirectThreadIds) pushUnique(respThreadIds, rt);
@@ -837,6 +860,10 @@ enum MuseScripts {
         isRequest: false,
         topLevelThreadResource: false
       });
+      if (env.sawBaselineSingleTurnEcho) {
+        emitSubmissionMismatch(op);
+        return true;
+      }
       for (const t of env.threadIds) pushUnique(respThreadIds, t);
       for (const uid of env.userTurnIds) pushUnique(respUserIds, uid);
 
@@ -860,7 +887,8 @@ enum MuseScripts {
         respUserIds.length === 1 ||
         (!env.sawErrorOnly && (env.sawProgressSignal || respThreadIds.length === 1 || streamFinished))
       );
-      const finalUid = respUserIds[0] || (acceptedByServer && reqEnv.userTurnIds.length === 1 ? reqEnv.userTurnIds[0] : '');
+      const canFallbackToReqUserId = acceptedByServer && !env.sawBaselineUserNode && reqEnv.userTurnIds.length === 1;
+      const finalUid = respUserIds[0] || (canFallbackToReqUserId ? reqEnv.userTurnIds[0] : '');
       if (finalTid && !isPlaceholder(finalTid) && finalUid && !op.baselineSet.has(finalUid)) {
         // Wait for server response body/first chunk unless headers or response body already confirmed server progress.
         if (respUserIds.length === 1 || env.sawProgressSignal || respThreadIds.length === 1 || streamFinished) {

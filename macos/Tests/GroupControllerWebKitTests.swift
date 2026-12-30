@@ -742,6 +742,7 @@ struct GroupControllerWebKitTests {
     let offlineFetchStubJs = #"""
     (() => {
       window.__mockProtocolMode = 'none';
+      window.__mockTurnIndex = 1;
       window.fetch = async function(input, init) {
         const rawUrl = typeof input === 'string' ? input : ((input && input.url) || '');
         const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
@@ -758,10 +759,16 @@ struct GroupControllerWebKitTests {
         }
         if (window.__mockProtocolMode === 'official' && method === 'POST' && pathname === '/api/chat') {
           const enc = new TextEncoder();
+          const turnIdx = Number(window.__mockTurnIndex || 1);
           const stream = new ReadableStream({
             start(ctrl) {
-              ctrl.enqueue(enc.encode('data: {"thread_id":"side_live_real","user_message":{"id":"u_live_1","role":"user"}}\n\n'));
-              ctrl.enqueue(enc.encode('data: {"type":"content_block_delta","assistant_message_id":"a_live_1","delta":"ok"}\n\n'));
+              if (turnIdx === 1) {
+                ctrl.enqueue(enc.encode('data: {"thread_id":"side_live_real","user_message":{"id":"u_live_1","role":"user"}}\n\n'));
+                ctrl.enqueue(enc.encode('data: {"type":"content_block_delta","assistant_message_id":"a_live_1","delta":"ok"}\n\n'));
+              } else {
+                ctrl.enqueue(enc.encode('data: {"thread_id":"side_live_real","messages":[{"id":"u_live_1","role":"user"},{"id":"a_live_1","role":"assistant"},{"id":"u_live_2","role":"user"}]}\n\n'));
+                ctrl.enqueue(enc.encode('data: {"type":"content_block_delta","assistant_message_id":"a_live_2","delta":"ok2"}\n\n'));
+              }
               ctrl.close();
             }
           });
@@ -900,13 +907,14 @@ struct GroupControllerWebKitTests {
             });
           }
 
-          window.__testResetLiveTurn = (expectedPrompt, mode) => {
+          window.__testResetLiveTurn = (expectedPrompt, mode, turnIdx) => {
             window.__testNewChatClicks = 0;
             window.__testComposerFills = 0;
             window.__testRawInputEvents = 0;
             window.__testSendClicks = 0;
             window.__testExpectedPrompt = String(expectedPrompt || '');
             window.__mockProtocolMode = String(mode || 'none');
+            window.__mockTurnIndex = Number(turnIdx || 1);
             lastObservedVal = composer.value || '';
           };
 
@@ -934,19 +942,30 @@ struct GroupControllerWebKitTests {
             window.__testSendClicks += 1;
             const text = composer.value || '';
             composer.value = '';
-            // Mount same-text old row X first (using data-message-author-role only!) to verify strict ID isolation:
-            mountRow('X', 'user', text);
-            mountRow('X_ans', 'assistant', 'OLD_ANSWER');
+            const turnIdx = Number(window.__mockTurnIndex || 1);
+            if (turnIdx === 1) {
+              // Mount same-text old row X first (using data-message-author-role only!) to verify strict ID isolation:
+              mountRow('X', 'user', text);
+              mountRow('X_ans', 'assistant', 'OLD_ANSWER');
+            }
             window.fetch('/api/chat', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ thread_id: 'side_live_real' })
             }).then(() => {
-              mountRow('u_live_1', 'user', text);
-              mountRow('a_live_1', 'assistant', '官网协议端到端证据闭环成功。');
-              try {
-                window.webkit.messageHandlers.offlineEvent.postMessage({ type: 'live_rows_mounted' });
-              } catch (_) {}
+              if (turnIdx === 1) {
+                mountRow('u_live_1', 'user', text);
+                mountRow('a_live_1', 'assistant', '官网协议端到端证据闭环成功。');
+                try {
+                  window.webkit.messageHandlers.offlineEvent.postMessage({ type: 'live_rows_mounted', tailId: 'a_live_1' });
+                } catch (_) {}
+              } else {
+                mountRow('u_live_2', 'user', text);
+                mountRow('a_live_2', 'assistant', '同一旁聊连续第二问正常完成。');
+                try {
+                  window.webkit.messageHandlers.offlineEvent.postMessage({ type: 'live_rows_mounted', tailId: 'a_live_2' });
+                } catch (_) {}
+              }
             });
           });
         })();
@@ -977,7 +996,7 @@ struct GroupControllerWebKitTests {
 
     // 3A: Bare pushState without server creation receipt MUST fail closed (0 binds, 0 fills, 0 inputs, 0 sends):
     _ = try await liveDedicatedView.webView.evaluateJavaScript(
-      "window.__testResetLiveTurn(\(jsQuoted("无服务端回执不应发出")), 'none'); true"
+      "window.__testResetLiveTurn(\(jsQuoted("无服务端回执不应发出")), 'none', 1); true"
     )
     liveController.prepareOfflineTurnRowForTesting(
       groupId: liveGroup.id,
@@ -1014,14 +1033,15 @@ struct GroupControllerWebKitTests {
     )
     print("PASS production siteEvidenceProvider: bare pushState without server creation receipt failed closed (clicks=1, binds=0, fills=0, inputs=0, sends=0)")
 
-    // 3B: Same document after retiring 3A's unconfirmed createAction -> real fetch/SSE protocol correlation:
+    // 3B: Same document after retiring 3A's unconfirmed createAction -> real fetch/SSE protocol correlation (Turn 1, attemptSeq == 0):
     liveBridge.onEvent = { body in
-      if (body["type"] as? String) == "live_rows_mounted" {
+      if (body["type"] as? String) == "live_rows_mounted",
+         let expectedTail = body["tailId"] as? String {
         Task { @MainActor in
           for _ in 0..<200 {
             let tail = liveController.ledgerSnapshotForTesting.threads
               .first(where: { $0.threadId == "side_live_real" })?.confirmedBoundary?.tailId
-            if tail == "a_live_1" { break }
+            if tail == expectedTail { break }
             try? await Task.sleep(nanoseconds: 10_000_000)
           }
           _ = try? await liveDedicatedView.webView.evaluateJavaScript("window.__testAdvanceClock(25000); true")
@@ -1029,7 +1049,7 @@ struct GroupControllerWebKitTests {
       }
     }
     _ = try await liveDedicatedView.webView.evaluateJavaScript(
-      "history.pushState({}, '', '/thread/main_1'); window.__testResetLiveTurn(\(jsQuoted("官网协议端到端核验")), 'official'); true"
+      "history.pushState({}, '', '/thread/main_1'); window.__testResetLiveTurn(\(jsQuoted("官网协议端到端核验")), 'official', 1); true"
     )
     liveController.prepareOfflineTurnRowForTesting(
       groupId: liveGroup.id,
@@ -1069,6 +1089,49 @@ struct GroupControllerWebKitTests {
         boundary3B?.userId == "u_live_1" && boundary3B?.assistantIds == ["a_live_1"],
       "Expected production siteEvidenceProvider end-to-end SSE correlation to succeed cleanly, got reply=\(String(describing: reply3B)), clicks=\(clicks3B), fills=\(fills3B), sends=\(sends3B), boundUrl=\(boundUrl3B), boundary=\(String(describing: boundary3B))"
     )
-    print("PASS production siteEvidenceProvider: end-to-end fetch/SSE creation & submission correlation succeeded without MockSiteEvidenceBook (clicks=1, fills=1, sends=1, data-message-author-role supported)")
+    print("PASS production siteEvidenceProvider: end-to-end fetch/SSE creation & Turn 1 submission correlation succeeded without MockSiteEvidenceBook (clicks=1, fills=1, sends=1, data-message-author-role supported)")
+
+    // 3C: Consecutive Turn 2 on the SAME bound side-chat (`side_live_real`) with first attempt (`attemptSeq == 0`),
+    //     zero cache clear, and SSE history `[u_live_1, a_live_1, u_live_2]` -> must NOT conflict with Turn 1's
+    //     cached `attemptSeq == 0` record and must complete cleanly (clicks=0, fills=1, sends=1):
+    _ = try await liveDedicatedView.webView.evaluateJavaScript(
+      "window.__testResetLiveTurn(\(jsQuoted("同一旁聊连续第二问")), 'official', 2); true"
+    )
+    liveController.prepareOfflineTurnRowForTesting(
+      groupId: liveGroup.id,
+      message: GroupChatMessage(
+        id: "m_live_3c_turn2",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_001_030,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    let reply3C = await liveController.runOfflineSingleMemberTurnForTesting(
+      groupId: liveGroup.id,
+      member: eligibleMember,
+      msgId: "m_live_3c_turn2",
+      rawContent: "同一旁聊连续第二问"
+    )
+    let clicks3C = try await evalLiveInt("window.__testNewChatClicks")
+    let fills3C = try await evalLiveInt("window.__testComposerFills")
+    let inputs3C = try await evalLiveInt("window.__testRawInputEvents")
+    let sends3C = try await evalLiveInt("window.__testSendClicks")
+    let boundary3C = liveController.ledgerSnapshotForTesting.threads
+      .first(where: { $0.threadId == "side_live_real" })?.confirmedBoundary
+    precondition(
+      reply3C == "同一旁聊连续第二问正常完成。" &&
+        clicks3C == 0 && fills3C == 1 && sends3C == 1 && inputs3C > 0 &&
+        boundary3C?.userId == "u_live_2" && boundary3C?.assistantIds == ["a_live_2"],
+      "Expected consecutive Turn 2 on same side-chat with attemptSeq 0 to complete cleanly without conflicting with Turn 1, got reply=\(String(describing: reply3C)), clicks=\(clicks3C), fills=\(fills3C), sends=\(sends3C), boundary=\(String(describing: boundary3C))"
+    )
+    print("PASS production siteEvidenceProvider: consecutive Turn 2 on same side-chat (attemptSeq=0, cached Turn 1 preserved) completed cleanly (clicks=0, fills=1, sends=1)")
   }
 }

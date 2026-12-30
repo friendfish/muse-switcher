@@ -425,15 +425,31 @@ struct GroupSession {
       let operation: CreateOperationKey
       let target: CreationTarget
       var promotedFormalThreadId: String?
+      var promotedByJobId: String?
     }
 
-    private static let maxEntries = 256
+    private enum CreationEntry {
+      case verified(StoredCreation)
+      case mismatch
+    }
 
-    private var creationOrder: [String] = []
-    private var creationsByActionId: [String: StoredCreation] = [:]
-    private var mismatchedCreateActionIds: Set<String> = []
-    private var submissions: [VerifiedSubmission] = []
-    private var mismatchedJobIds: Set<String> = []
+    private enum SubmissionEntry {
+      case verified(VerifiedSubmission)
+      case mismatch
+    }
+
+    private struct AccountBucket {
+      var creationOrder: [String] = []
+      var creationsByActionId: [String: CreationEntry] = [:]
+      var submissionOrder: [SubmitOperationKey] = []
+      var submissionsByOperation: [SubmitOperationKey: SubmissionEntry] = [:]
+      var mismatchedJobOrder: [String] = []
+      var mismatchedJobIds: Set<String> = []
+    }
+
+    private static let maxEntriesPerAccount = 256
+
+    private var bucketsByAccount: [String: AccountBucket] = [:]
 
     init() {}
 
@@ -451,43 +467,139 @@ struct GroupSession {
       return nil
     }
 
-    private func trimCapacityIfNeeded() {
-      while creationOrder.count > Self.maxEntries {
-        let oldest = creationOrder.removeFirst()
-        creationsByActionId.removeValue(forKey: oldest)
+    private static func upsertCreationEntry(
+      _ bucket: inout AccountBucket,
+      actionId: String,
+      entry: CreationEntry
+    ) {
+      if bucket.creationsByActionId[actionId] == nil {
+        bucket.creationOrder.append(actionId)
       }
-      if submissions.count > Self.maxEntries {
-        submissions.removeFirst(submissions.count - Self.maxEntries)
+      bucket.creationsByActionId[actionId] = entry
+    }
+
+    private static func upsertSubmissionEntry(
+      _ bucket: inout AccountBucket,
+      operation: SubmitOperationKey,
+      entry: SubmissionEntry
+    ) {
+      if bucket.submissionsByOperation[operation] == nil {
+        bucket.submissionOrder.append(operation)
+      }
+      bucket.submissionsByOperation[operation] = entry
+    }
+
+    private static func markJobMismatch(_ bucket: inout AccountBucket, jobId: String) {
+      if !bucket.mismatchedJobIds.contains(jobId) {
+        bucket.mismatchedJobIds.insert(jobId)
+        bucket.mismatchedJobOrder.append(jobId)
+      }
+      for key in Array(bucket.submissionsByOperation.keys) where key.jobId == jobId {
+        bucket.submissionsByOperation[key] = .mismatch
       }
     }
 
-    func recordCreationMismatch(forCreateActionId actionId: String) {
-      let clean = actionId.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !clean.isEmpty else { return }
-      creationsByActionId.removeValue(forKey: clean)
-      mismatchedCreateActionIds.insert(clean)
+    /// Returns true only when `byJobId` is allowed to poison `actionId` (i.e. `actionId` is not
+    /// an already-completed direct creation or a placeholder already promoted by a different job).
+    private static func canPoisonCreateAction(
+      _ bucket: AccountBucket,
+      actionId: String,
+      byJobId: String?
+    ) -> Bool {
+      guard let existing = bucket.creationsByActionId[actionId] else {
+        return true
+      }
+      switch existing {
+      case .mismatch:
+        return true
+      case .verified(let stored):
+        guard let byJobId else {
+          return true
+        }
+        switch stored.target {
+        case .directFormalThread:
+          return false
+        case .dedicatedPlaceholder:
+          if let ownerJob = stored.promotedByJobId {
+            return ownerJob == byJobId
+          }
+          return true
+        }
+      }
+    }
+
+    private static func trimBucketIfNeeded(_ bucket: inout AccountBucket) {
+      while bucket.creationOrder.count > Self.maxEntriesPerAccount {
+        let oldest = bucket.creationOrder.removeFirst()
+        bucket.creationsByActionId.removeValue(forKey: oldest)
+      }
+      while bucket.submissionOrder.count > Self.maxEntriesPerAccount {
+        let oldestOp = bucket.submissionOrder.removeFirst()
+        bucket.submissionsByOperation.removeValue(forKey: oldestOp)
+      }
+      while bucket.mismatchedJobOrder.count > Self.maxEntriesPerAccount {
+        let oldestJob = bucket.mismatchedJobOrder.removeFirst()
+        bucket.mismatchedJobIds.remove(oldestJob)
+      }
+    }
+
+    func recordCreationMismatch(accountId: String, forCreateActionId actionId: String) {
+      let cleanAcc = accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cleanAct = actionId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !cleanAcc.isEmpty, !cleanAct.isEmpty else { return }
+      var bucket = bucketsByAccount[cleanAcc] ?? AccountBucket()
+      Self.upsertCreationEntry(&bucket, actionId: cleanAct, entry: .mismatch)
+      Self.trimBucketIfNeeded(&bucket)
+      bucketsByAccount[cleanAcc] = bucket
     }
 
     @discardableResult
     func recordVerifiedCreation(operation: CreateOperationKey, target: CreationTarget) -> Bool {
+      let cleanAcc = operation.accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cleanGroup = operation.groupId.trimmingCharacters(in: .whitespacesAndNewlines)
       let actionId = operation.createActionId.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !actionId.isEmpty,
-            !operation.accountId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            !operation.groupId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      guard !cleanAcc.isEmpty,
+            !cleanGroup.isEmpty,
+            !actionId.isEmpty,
             operation.topicEpoch >= 0,
             operation.sessionGen >= 0 else {
         return false
       }
-      if mismatchedCreateActionIds.contains(actionId) {
+      let normalizedOp = CreateOperationKey(
+        accountId: cleanAcc,
+        groupId: cleanGroup,
+        topicEpoch: operation.topicEpoch,
+        sessionGen: operation.sessionGen,
+        createActionId: actionId,
+        source: operation.source
+      )
+      var bucket = bucketsByAccount[cleanAcc] ?? AccountBucket()
+      if case .mismatch = bucket.creationsByActionId[actionId] {
         return false
       }
+
       let normalizedTarget: CreationTarget
       let initialPromotedTid: String?
       switch target {
       case .directFormalThread(let rawTid):
         let cleanTid = rawTid.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTid.isEmpty, !PendingTurnLedger.isPlaceholderSegment(cleanTid) else {
-          recordCreationMismatch(forCreateActionId: actionId)
+          Self.upsertCreationEntry(&bucket, actionId: actionId, entry: .mismatch)
+          Self.trimBucketIfNeeded(&bucket)
+          bucketsByAccount[cleanAcc] = bucket
+          return false
+        }
+        let alreadyOwnedElsewhere = bucket.creationsByActionId.values.contains { entry in
+          guard case .verified(let otherCr) = entry else { return false }
+          return otherCr.operation.createActionId != actionId && otherCr.promotedFormalThreadId == cleanTid
+        } || bucket.submissionsByOperation.values.contains { entry in
+          guard case .verified(let otherSub) = entry else { return false }
+          return otherSub.formalThreadId == cleanTid
+        }
+        if alreadyOwnedElsewhere {
+          Self.upsertCreationEntry(&bucket, actionId: actionId, entry: .mismatch)
+          Self.trimBucketIfNeeded(&bucket)
+          bucketsByAccount[cleanAcc] = bucket
           return false
         }
         normalizedTarget = .directFormalThread(cleanTid)
@@ -497,29 +609,53 @@ struct GroupSession {
         initialPromotedTid = nil
       }
 
-      if let existing = creationsByActionId[actionId] {
-        if existing.operation == operation && existing.target == normalizedTarget {
-          return true
+      if let existingEntry = bucket.creationsByActionId[actionId] {
+        switch existingEntry {
+        case .mismatch:
+          return false
+        case .verified(let existing):
+          if existing.operation == normalizedOp && existing.target == normalizedTarget {
+            return true
+          }
+          Self.upsertCreationEntry(&bucket, actionId: actionId, entry: .mismatch)
+          Self.trimBucketIfNeeded(&bucket)
+          bucketsByAccount[cleanAcc] = bucket
+          return false
         }
-        recordCreationMismatch(forCreateActionId: actionId)
-        return false
       }
 
-      creationOrder.append(actionId)
-      creationsByActionId[actionId] = StoredCreation(
-        operation: operation,
-        target: normalizedTarget,
-        promotedFormalThreadId: initialPromotedTid
+      Self.upsertCreationEntry(
+        &bucket,
+        actionId: actionId,
+        entry: .verified(StoredCreation(
+          operation: normalizedOp,
+          target: normalizedTarget,
+          promotedFormalThreadId: initialPromotedTid,
+          promotedByJobId: nil
+        ))
       )
-      trimCapacityIfNeeded()
+      Self.trimBucketIfNeeded(&bucket)
+      bucketsByAccount[cleanAcc] = bucket
       return true
     }
 
-    func recordSubmissionMismatch(forJobId jobId: String) {
-      let clean = jobId.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !clean.isEmpty else { return }
-      submissions.removeAll { $0.operation.jobId == clean }
-      mismatchedJobIds.insert(clean)
+    func recordSubmissionMismatch(
+      accountId: String,
+      forJobId jobId: String,
+      createActionId: String? = nil
+    ) {
+      let cleanAcc = accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cleanJob = jobId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cleanAct = createActionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !cleanAcc.isEmpty, !cleanJob.isEmpty else { return }
+      var bucket = bucketsByAccount[cleanAcc] ?? AccountBucket()
+      Self.markJobMismatch(&bucket, jobId: cleanJob)
+      if let act = cleanAct, !act.isEmpty,
+         Self.canPoisonCreateAction(bucket, actionId: act, byJobId: cleanJob) {
+        Self.upsertCreationEntry(&bucket, actionId: act, entry: .mismatch)
+      }
+      Self.trimBucketIfNeeded(&bucket)
+      bucketsByAccount[cleanAcc] = bucket
     }
 
     @discardableResult
@@ -530,106 +666,169 @@ struct GroupSession {
       createActionId: String? = nil,
       verifiedSource: Source? = nil
     ) -> Bool {
+      let cleanAcc = operation.accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cleanGroup = operation.groupId.trimmingCharacters(in: .whitespacesAndNewlines)
       let cleanJobId = operation.jobId.trimmingCharacters(in: .whitespacesAndNewlines)
       let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
       let cleanUid = userId.trimmingCharacters(in: .whitespacesAndNewlines)
       let rawAct = createActionId?.trimmingCharacters(in: .whitespacesAndNewlines)
       let cleanAct: String? = (rawAct?.isEmpty == false) ? rawAct : nil
 
-      guard !cleanJobId.isEmpty,
-            !operation.accountId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            !operation.groupId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      guard !cleanAcc.isEmpty,
+            !cleanGroup.isEmpty,
+            !cleanJobId.isEmpty,
             operation.topicEpoch >= 0,
             operation.sessionGen >= 0,
             operation.attemptSeq >= 0 else {
         return false
       }
+      let normalizedOp = SubmitOperationKey(
+        accountId: cleanAcc,
+        groupId: cleanGroup,
+        topicEpoch: operation.topicEpoch,
+        sessionGen: operation.sessionGen,
+        jobId: cleanJobId,
+        attemptSeq: operation.attemptSeq
+      )
       guard !cleanTid.isEmpty,
             !PendingTurnLedger.isPlaceholderSegment(cleanTid),
             !cleanUid.isEmpty else {
-        recordSubmissionMismatch(forJobId: cleanJobId)
-        if let act = cleanAct { recordCreationMismatch(forCreateActionId: act) }
-        return false
-      }
-      if mismatchedJobIds.contains(cleanJobId) {
+        recordSubmissionMismatch(accountId: cleanAcc, forJobId: cleanJobId, createActionId: cleanAct)
         return false
       }
 
-      if let exact = submissions.first(where: { $0.operation == operation }) {
-        if exact.formalThreadId == cleanTid && exact.userId == cleanUid && exact.createActionId == cleanAct {
+      var bucket = bucketsByAccount[cleanAcc] ?? AccountBucket()
+      if bucket.mismatchedJobIds.contains(cleanJobId) {
+        return false
+      }
+
+      if let existingEntry = bucket.submissionsByOperation[normalizedOp] {
+        switch existingEntry {
+        case .mismatch:
+          return false
+        case .verified(let exact):
+          if exact.formalThreadId == cleanTid && exact.userId == cleanUid && exact.createActionId == cleanAct {
+            return true
+          }
+          Self.markJobMismatch(&bucket, jobId: cleanJobId)
+          if let act = cleanAct, Self.canPoisonCreateAction(bucket, actionId: act, byJobId: cleanJobId) {
+            Self.upsertCreationEntry(&bucket, actionId: act, entry: .mismatch)
+          }
+          Self.trimBucketIfNeeded(&bucket)
+          bucketsByAccount[cleanAcc] = bucket
+          return false
+        }
+      }
+
+      // Same jobId recorded under a different SubmitOperationKey (attemptSeq/groupId/topicEpoch/sessionGen) -> conflict for this jobId.
+      if bucket.submissionsByOperation.keys.contains(where: { $0.jobId == cleanJobId }) {
+        Self.upsertSubmissionEntry(&bucket, operation: normalizedOp, entry: .mismatch)
+        Self.markJobMismatch(&bucket, jobId: cleanJobId)
+        if let act = cleanAct, Self.canPoisonCreateAction(bucket, actionId: act, byJobId: cleanJobId) {
+          Self.upsertCreationEntry(&bucket, actionId: act, entry: .mismatch)
+        }
+        Self.trimBucketIfNeeded(&bucket)
+        bucketsByAccount[cleanAcc] = bucket
+        return false
+      }
+
+      // Distinguish "cached completed turn A" (harmless) from "current turn B's result erroneously pointing to A"
+      // (same `(formalThreadId, userId)`, reused `createActionId`, or `formalThreadId` owned by a different slot):
+      // reject & latch ONLY B as `.mismatch` while keeping A's completed record intact.
+      let pointsToPriorOrForeignRecord = bucket.submissionsByOperation.values.contains { entry in
+        guard case .verified(let existing) = entry else { return false }
+        if existing.formalThreadId == cleanTid && existing.userId == cleanUid {
           return true
         }
-        recordSubmissionMismatch(forJobId: cleanJobId)
-        if let act = cleanAct { recordCreationMismatch(forCreateActionId: act) }
+        if let act = cleanAct, existing.createActionId == act {
+          return true
+        }
+        if existing.formalThreadId == cleanTid &&
+            (existing.operation.groupId != cleanGroup || existing.operation.topicEpoch != normalizedOp.topicEpoch) {
+          return true
+        }
         return false
       }
-
-      let conflictingJobIds = submissions.compactMap { rec -> String? in
-        if rec.operation.jobId == operation.jobId {
-          return rec.operation.jobId
+      if pointsToPriorOrForeignRecord {
+        Self.upsertSubmissionEntry(&bucket, operation: normalizedOp, entry: .mismatch)
+        Self.markJobMismatch(&bucket, jobId: cleanJobId)
+        if let act = cleanAct, Self.canPoisonCreateAction(bucket, actionId: act, byJobId: cleanJobId) {
+          Self.upsertCreationEntry(&bucket, actionId: act, entry: .mismatch)
         }
-        if rec.operation.accountId == operation.accountId &&
-            rec.operation.groupId == operation.groupId &&
-            rec.operation.topicEpoch == operation.topicEpoch &&
-            rec.operation.sessionGen == operation.sessionGen &&
-            rec.operation.attemptSeq == operation.attemptSeq &&
-            rec.operation.jobId != operation.jobId {
-          return rec.operation.jobId
-        }
-        return nil
-      }
-      if !conflictingJobIds.isEmpty {
-        for cid in conflictingJobIds {
-          recordSubmissionMismatch(forJobId: cid)
-        }
-        recordSubmissionMismatch(forJobId: cleanJobId)
-        if let act = cleanAct { recordCreationMismatch(forCreateActionId: act) }
+        Self.trimBucketIfNeeded(&bucket)
+        bucketsByAccount[cleanAcc] = bucket
         return false
       }
 
       if let act = cleanAct {
-        guard !mismatchedCreateActionIds.contains(act),
-              var cr = creationsByActionId[act],
-              cr.operation.accountId == operation.accountId,
-              cr.operation.groupId == operation.groupId,
-              cr.operation.topicEpoch == operation.topicEpoch,
-              cr.operation.sessionGen == operation.sessionGen,
+        guard let crEntry = bucket.creationsByActionId[act],
+              case .verified(var cr) = crEntry,
+              cr.operation.accountId == cleanAcc,
+              cr.operation.groupId == cleanGroup,
+              cr.operation.topicEpoch == normalizedOp.topicEpoch,
+              cr.operation.sessionGen == normalizedOp.sessionGen,
               verifiedSource == nil || cr.operation.source == verifiedSource,
-              cr.promotedFormalThreadId == nil || cr.promotedFormalThreadId == cleanTid else {
-          recordCreationMismatch(forCreateActionId: act)
-          recordSubmissionMismatch(forJobId: cleanJobId)
+              cr.promotedFormalThreadId == nil || cr.promotedFormalThreadId == cleanTid,
+              cr.promotedByJobId == nil || cr.promotedByJobId == cleanJobId else {
+          Self.upsertSubmissionEntry(&bucket, operation: normalizedOp, entry: .mismatch)
+          Self.markJobMismatch(&bucket, jobId: cleanJobId)
+          if Self.canPoisonCreateAction(bucket, actionId: act, byJobId: cleanJobId) {
+            Self.upsertCreationEntry(&bucket, actionId: act, entry: .mismatch)
+          }
+          Self.trimBucketIfNeeded(&bucket)
+          bucketsByAccount[cleanAcc] = bucket
+          return false
+        }
+        let claimedByOtherCreation = bucket.creationsByActionId.values.contains { entry in
+          guard case .verified(let otherCr) = entry else { return false }
+          return otherCr.operation.createActionId != act && otherCr.promotedFormalThreadId == cleanTid
+        }
+        if claimedByOtherCreation {
+          Self.upsertSubmissionEntry(&bucket, operation: normalizedOp, entry: .mismatch)
+          Self.markJobMismatch(&bucket, jobId: cleanJobId)
+          if Self.canPoisonCreateAction(bucket, actionId: act, byJobId: cleanJobId) {
+            Self.upsertCreationEntry(&bucket, actionId: act, entry: .mismatch)
+          }
+          Self.trimBucketIfNeeded(&bucket)
+          bucketsByAccount[cleanAcc] = bucket
           return false
         }
         cr.promotedFormalThreadId = cleanTid
-        creationsByActionId[act] = cr
+        cr.promotedByJobId = cleanJobId
+        bucket.creationsByActionId[act] = .verified(cr)
+      } else {
+        let foreignCreationOwner = bucket.creationsByActionId.values.contains { entry in
+          guard case .verified(let cr) = entry, cr.promotedFormalThreadId == cleanTid else { return false }
+          return cr.operation.groupId != cleanGroup || cr.operation.topicEpoch != normalizedOp.topicEpoch
+        }
+        if foreignCreationOwner {
+          Self.upsertSubmissionEntry(&bucket, operation: normalizedOp, entry: .mismatch)
+          Self.markJobMismatch(&bucket, jobId: cleanJobId)
+          Self.trimBucketIfNeeded(&bucket)
+          bucketsByAccount[cleanAcc] = bucket
+          return false
+        }
       }
 
-      submissions.append(VerifiedSubmission(
-        operation: operation,
-        formalThreadId: cleanTid,
-        userId: cleanUid,
-        createActionId: cleanAct
-      ))
-      trimCapacityIfNeeded()
+      Self.upsertSubmissionEntry(
+        &bucket,
+        operation: normalizedOp,
+        entry: .verified(VerifiedSubmission(
+          operation: normalizedOp,
+          formalThreadId: cleanTid,
+          userId: cleanUid,
+          createActionId: cleanAct
+        ))
+      )
+      Self.trimBucketIfNeeded(&bucket)
+      bucketsByAccount[cleanAcc] = bucket
       return true
     }
 
     func purgeAccount(_ accountId: String) {
-      let removedActions = creationsByActionId.compactMap { key, val in
-        val.operation.accountId == accountId ? key : nil
-      }
-      for act in removedActions {
-        creationsByActionId.removeValue(forKey: act)
-        mismatchedCreateActionIds.remove(act)
-      }
-      creationOrder.removeAll { removedActions.contains($0) }
-      let removedJobs = submissions.compactMap { rec in
-        rec.operation.accountId == accountId ? rec.operation.jobId : nil
-      }
-      submissions.removeAll { $0.operation.accountId == accountId }
-      for jid in removedJobs {
-        mismatchedJobIds.remove(jid)
-      }
+      let cleanAcc = accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !cleanAcc.isEmpty else { return }
+      bucketsByAccount.removeValue(forKey: cleanAcc)
     }
 
     /// Validates and ingests a structured evidence message from a dedicated `.group` view's
@@ -642,13 +841,14 @@ struct GroupSession {
       verifiedSource: Source,
       expectedDocumentBinding: String
     ) -> Bool {
-      guard !accountId.isEmpty,
+      let cleanAccount = accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !cleanAccount.isEmpty,
             !expectedDocumentBinding.isEmpty,
             currentGeneration >= 0,
             verifiedSource.generation == currentGeneration,
             let kind = (body["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
             let msgAccount = (body["accountId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-            msgAccount == accountId,
+            msgAccount == cleanAccount,
             let msgBinding = (body["documentBinding"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
             msgBinding == expectedDocumentBinding,
             let msgGen = Self.strictInt(body["sessionGen"]),
@@ -662,7 +862,7 @@ struct GroupSession {
               !act.isEmpty else {
           return false
         }
-        recordCreationMismatch(forCreateActionId: act)
+        recordCreationMismatch(accountId: cleanAccount, forCreateActionId: act)
         return true
 
       case "creation_verified":
@@ -676,7 +876,7 @@ struct GroupSession {
           return false
         }
         let op = CreateOperationKey(
-          accountId: accountId,
+          accountId: cleanAccount,
           groupId: groupId,
           topicEpoch: topicEpoch,
           sessionGen: msgGen,
@@ -690,7 +890,7 @@ struct GroupSession {
         case "dedicated_placeholder":
           return recordVerifiedCreation(operation: op, target: .dedicatedPlaceholder)
         default:
-          recordCreationMismatch(forCreateActionId: act)
+          recordCreationMismatch(accountId: cleanAccount, forCreateActionId: act)
           return false
         }
 
@@ -699,11 +899,8 @@ struct GroupSession {
               !jobId.isEmpty else {
           return false
         }
-        recordSubmissionMismatch(forJobId: jobId)
-        if let act = (body["createActionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !act.isEmpty {
-          recordCreationMismatch(forCreateActionId: act)
-        }
+        let createAct = (body["createActionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        recordSubmissionMismatch(accountId: cleanAccount, forJobId: jobId, createActionId: createAct)
         return true
 
       case "submission_verified":
@@ -721,7 +918,7 @@ struct GroupSession {
         let uid = ((body["userId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let createAct = (body["createActionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let op = SubmitOperationKey(
-          accountId: accountId,
+          accountId: cleanAccount,
           groupId: groupId,
           topicEpoch: topicEpoch,
           sessionGen: msgGen,
@@ -745,66 +942,100 @@ struct GroupSession {
       SiteEvidenceProvider(
         readCreation: { [weak self] query in
           guard let self else { return .unknown }
-          let actionId = query.operation.createActionId
-          if self.mismatchedCreateActionIds.contains(actionId) {
-            return .mismatch
-          }
-          guard let stored = self.creationsByActionId[actionId] else {
+          let cleanAcc = query.operation.accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+          let cleanGroup = query.operation.groupId.trimmingCharacters(in: .whitespacesAndNewlines)
+          let actionId = query.operation.createActionId.trimmingCharacters(in: .whitespacesAndNewlines)
+          guard !cleanAcc.isEmpty,
+                !actionId.isEmpty,
+                let bucket = self.bucketsByAccount[cleanAcc],
+                let entry = bucket.creationsByActionId[actionId] else {
             return .unknown
           }
-          guard stored.operation == query.operation,
-                query.currentSource == stored.operation.source else {
+          switch entry {
+          case .mismatch:
             return .mismatch
-          }
-          let candidateTid = query.candidateFormalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-          switch stored.target {
-          case .directFormalThread(let expectedTid):
-            if candidateTid.isEmpty {
-              return .unknown
-            }
-            guard candidateTid == expectedTid else {
+          case .verified(let stored):
+            let normalizedQueryOp = CreateOperationKey(
+              accountId: cleanAcc,
+              groupId: cleanGroup,
+              topicEpoch: query.operation.topicEpoch,
+              sessionGen: query.operation.sessionGen,
+              createActionId: actionId,
+              source: query.operation.source
+            )
+            guard stored.operation == normalizedQueryOp,
+                  query.currentSource == stored.operation.source else {
               return .mismatch
             }
-            return .verified(operation: stored.operation, target: .directFormalThread(expectedTid))
-          case .dedicatedPlaceholder:
-            if candidateTid.isEmpty {
-              guard PendingTurnLedger.isPlaceholderRoutePath(query.currentPathname) else {
+            let candidateTid = query.candidateFormalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            switch stored.target {
+            case .directFormalThread(let expectedTid):
+              if candidateTid.isEmpty {
                 return .unknown
               }
-              return .verified(operation: stored.operation, target: .dedicatedPlaceholder)
+              guard candidateTid == expectedTid else {
+                return .mismatch
+              }
+              return .verified(operation: stored.operation, target: .directFormalThread(expectedTid))
+            case .dedicatedPlaceholder:
+              if candidateTid.isEmpty {
+                guard PendingTurnLedger.isPlaceholderRoutePath(query.currentPathname) else {
+                  return .unknown
+                }
+                return .verified(operation: stored.operation, target: .dedicatedPlaceholder)
+              }
+              if let promoted = stored.promotedFormalThreadId, promoted == candidateTid {
+                return .verified(operation: stored.operation, target: .directFormalThread(promoted))
+              }
+              return .mismatch
             }
-            if let promoted = stored.promotedFormalThreadId, promoted == candidateTid {
-              return .verified(operation: stored.operation, target: .directFormalThread(promoted))
-            }
-            return .mismatch
           }
         },
         readSubmission: { [weak self] query in
           guard let self else { return .unknown }
-          if self.mismatchedJobIds.contains(query.operation.jobId) {
+          let cleanAcc = query.operation.accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+          let cleanGroup = query.operation.groupId.trimmingCharacters(in: .whitespacesAndNewlines)
+          let cleanJobId = query.operation.jobId.trimmingCharacters(in: .whitespacesAndNewlines)
+          guard !cleanAcc.isEmpty,
+                !cleanJobId.isEmpty,
+                let bucket = self.bucketsByAccount[cleanAcc] else {
+            return .unknown
+          }
+          if bucket.mismatchedJobIds.contains(cleanJobId) {
             return .mismatch
           }
-          if let exact = self.submissions.first(where: { $0.operation == query.operation }) {
-            if let expTid = query.expectedFormalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !expTid.isEmpty, exact.formalThreadId != expTid {
+          let normalizedQueryOp = SubmitOperationKey(
+            accountId: cleanAcc,
+            groupId: cleanGroup,
+            topicEpoch: query.operation.topicEpoch,
+            sessionGen: query.operation.sessionGen,
+            jobId: cleanJobId,
+            attemptSeq: query.operation.attemptSeq
+          )
+          if let entry = bucket.submissionsByOperation[normalizedQueryOp] {
+            switch entry {
+            case .mismatch:
               return .mismatch
+            case .verified(let exact):
+              if let expTid = query.expectedFormalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                 !expTid.isEmpty, exact.formalThreadId != expTid {
+                return .mismatch
+              }
+              if let expAct = query.expectedCreateActionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                 !expAct.isEmpty, exact.createActionId != expAct {
+                return .mismatch
+              }
+              if let act = exact.createActionId,
+                 case .mismatch = bucket.creationsByActionId[act] {
+                return .mismatch
+              }
+              return .verified(exact)
             }
-            if let expAct = query.expectedCreateActionId?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !expAct.isEmpty, exact.createActionId != expAct {
-              return .mismatch
-            }
-            return .verified(exact)
           }
-          let conflicting = self.submissions.contains { rec in
-            rec.operation.jobId == query.operation.jobId ||
-              (rec.operation.accountId == query.operation.accountId &&
-               rec.operation.groupId == query.operation.groupId &&
-               rec.operation.topicEpoch == query.operation.topicEpoch &&
-               rec.operation.sessionGen == query.operation.sessionGen &&
-               rec.operation.attemptSeq == query.operation.attemptSeq &&
-               rec.operation.jobId != query.operation.jobId)
+          let sameJobDifferentKey = bucket.submissionsByOperation.keys.contains { key in
+            key.jobId == cleanJobId
           }
-          return conflicting ? .mismatch : .unknown
+          return sameJobDifferentKey ? .mismatch : .unknown
         }
       )
     }

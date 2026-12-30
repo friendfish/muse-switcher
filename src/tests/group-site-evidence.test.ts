@@ -519,4 +519,118 @@ describe("Official-site protocol evidence correlation (groupSiteEvidenceInitJs)"
     await expEnv.flush();
     assert.equal(expEnv.bridgeMessages.length, 0);
   });
+
+  it("7. Consecutive turns A -> B (both attemptSeq 0) verify cleanly, while Turn C echoing Turn A's user_message emits submission_mismatch", async () => {
+    let callIdx = 0;
+    const env = createPageEnv(() => {
+      callIdx++;
+      if (callIdx === 1) {
+        return {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+          sseChunks: [
+            'data: {"thread_id":"side_multi_1","user_message":{"id":"u_turn_A","role":"user"}}\n\n',
+            'data: {"type":"content_block_delta","delta":"Ans A"}\n\n',
+          ],
+        };
+      }
+      if (callIdx === 2) {
+        return {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+          sseChunks: [
+            'data: {"thread_id":"side_multi_1","messages":[{"id":"u_turn_A","role":"user"},{"id":"a_turn_A","role":"assistant"},{"id":"u_turn_B","role":"user"}]}\n\n',
+            'data: {"type":"content_block_delta","delta":"Ans B"}\n\n',
+          ],
+        };
+      }
+      return {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+        sseChunks: [
+          'data: {"thread_id":"side_multi_1","user_message":{"id":"u_turn_A","role":"user"}}\n\n',
+          'data: {"type":"content_block_delta","delta":"Stale A"}\n\n',
+        ],
+      };
+    });
+
+    // Turn A (attemptSeq: 0):
+    assert.equal(
+      env.window.__museGroupEvidence.armSubmission({
+        accountId: "acc1",
+        groupId: "g1",
+        topicEpoch: 0,
+        sessionGen: 1,
+        jobId: "job_turn_A",
+        attemptSeq: 0,
+        documentBinding: "doc-uuid-1",
+        expectedThreadId: "side_multi_1",
+        createActionId: "",
+        baselineMessageIds: [],
+      }),
+      true
+    );
+    await env.window.fetch("/api/chat", { method: "POST", body: JSON.stringify({ thread_id: "side_multi_1" }) });
+    await env.flush();
+
+    // Turn B (attemptSeq: 0, baseline [u_turn_A, a_turn_A]):
+    assert.equal(
+      env.window.__museGroupEvidence.armSubmission({
+        accountId: "acc1",
+        groupId: "g1",
+        topicEpoch: 0,
+        sessionGen: 1,
+        jobId: "job_turn_B",
+        attemptSeq: 0,
+        documentBinding: "doc-uuid-1",
+        expectedThreadId: "side_multi_1",
+        createActionId: "",
+        baselineMessageIds: ["u_turn_A", "a_turn_A"],
+      }),
+      true
+    );
+    await env.window.fetch("/api/chat", { method: "POST", body: JSON.stringify({ thread_id: "side_multi_1" }) });
+    await env.flush();
+
+    // Turn C (attemptSeq: 0, request carries client UUID u_turn_C_req, but server single-turn user_message echoes u_turn_A!):
+    assert.equal(
+      env.window.__museGroupEvidence.armSubmission({
+        accountId: "acc1",
+        groupId: "g1",
+        topicEpoch: 0,
+        sessionGen: 1,
+        jobId: "job_turn_C",
+        attemptSeq: 0,
+        documentBinding: "doc-uuid-1",
+        expectedThreadId: "side_multi_1",
+        createActionId: "",
+        baselineMessageIds: ["u_turn_A", "a_turn_A", "u_turn_B", "a_turn_B"],
+      }),
+      true
+    );
+    await env.window.fetch("/api/chat", {
+      method: "POST",
+      body: JSON.stringify({
+        thread_id: "side_multi_1",
+        messages: [
+          { id: "u_turn_A", role: "user" },
+          { id: "a_turn_A", role: "assistant" },
+          { id: "u_turn_B", role: "user" },
+          { id: "a_turn_B", role: "assistant" },
+          { id: "u_turn_C_req", role: "user" },
+        ],
+      }),
+    });
+    await env.flush();
+
+    assert.equal(env.bridgeMessages.length, 3);
+    assert.equal(env.bridgeMessages[0].kind, "submission_verified");
+    assert.equal(env.bridgeMessages[0].jobId, "job_turn_A");
+    assert.equal(env.bridgeMessages[0].userId, "u_turn_A");
+    assert.equal(env.bridgeMessages[1].kind, "submission_verified");
+    assert.equal(env.bridgeMessages[1].jobId, "job_turn_B");
+    assert.equal(env.bridgeMessages[1].userId, "u_turn_B");
+    assert.equal(env.bridgeMessages[2].kind, "submission_mismatch");
+    assert.equal(env.bridgeMessages[2].jobId, "job_turn_C");
+  });
 });

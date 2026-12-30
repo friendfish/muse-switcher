@@ -2034,10 +2034,10 @@ enum GroupSessionTests {
       }
     }
 
-    run("LiveSiteEvidenceBook: unrecorded .unknown, verified direct/placeholder ingestion, and monotonic conflict latching") {
+    test("LiveSiteEvidenceBook: unrecorded .unknown, verified direct/placeholder ingestion, and monotonic conflict latching") {
       final class DummyView {}
       let view = DummyView()
-      var session = GroupSession()
+      let session = GroupSession()
       let doc1 = UUID()
       let doc2 = UUID()
       let src1 = session.source(view: view, document: doc1)
@@ -2272,11 +2272,630 @@ enum GroupSessionTests {
       )) == .mismatch)
 
       liveBook.purgeAccount("acc_live")
+      try check(provider.readCreation(GroupSession.CreationEvidenceQuery(
+        operation: createOp1,
+        currentSource: src1,
+        currentPathname: "/thread/side_live_1",
+        candidateFormalThreadId: "side_live_1"
+      )) == .unknown)
       try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
         operation: phSubmitOp,
         expectedFormalThreadId: "side_promoted_1",
         expectedCreateActionId: "act_ph_1"
       )) == .unknown)
+    }
+
+    test("Review #6563938981 Item 2: LiveSiteEvidenceBook supports consecutive turns A -> B -> C on same slot with attemptSeq 0 across both query/write orders, keeps prior verified records intact, blocks wrong-task settlement, and rejects cross-turn aliasing") {
+      var ledger = GroupSession.PendingTurnLedger()
+      let session = GroupSession()
+      let doc = UUID()
+      let src = session.source(view: view, document: doc)
+      let liveBook = GroupSession.LiveSiteEvidenceBook()
+      let provider = liveBook.provider
+      let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc_seq", groupId: "g_seq", topicEpoch: 0)
+
+      try check(ledger.verifyOrBindFormalThread(slot: slot, threadId: "side_seq", persist: { _ in true }))
+
+      let prompt134 = String(repeating: "a", count: 125) + "同一问"
+      let retryPrompt9 = "同一问"
+      try check(prompt134.utf8.count == 134 && retryPrompt9.utf8.count == 9)
+
+      // Turn A (first attempt `attemptSeq: 0`, 134-byte wrapped prompt):
+      let opA = GroupSession.SubmitOperationKey(
+        accountId: "acc_seq",
+        groupId: "g_seq",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        jobId: "job_seq_A",
+        attemptSeq: 0
+      )
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot,
+        formalThreadId: "side_seq",
+        jobId: "job_seq_A",
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        baselineIds: ["hQ", "hA"],
+        knownEmptyThread: false,
+        sendSource: src,
+        inMemorySentPrompt: prompt134,
+        persist: { _ in true }
+      ))
+      try check(ledger.updateFormalSubmittedBaseline(
+        slot: slot,
+        formalThreadId: "side_seq",
+        jobId: "job_seq_A",
+        attemptSeq: 0,
+        baselineIds: ["hQ", "hA"]
+      ))
+
+      // Wrong task (`job_WRONG`, `attemptSeq: 0`) recorded on another thread MUST NOT settle `job_seq_A`:
+      try check(liveBook.ingestPageMessage(
+        [
+          "kind": "submission_verified",
+          "accountId": "acc_seq",
+          "groupId": "g_other",
+          "topicEpoch": 0,
+          "sessionGen": session.generation,
+          "jobId": "job_WRONG",
+          "attemptSeq": 0,
+          "documentBinding": doc.uuidString,
+          "formalThreadId": "side_other",
+          "userId": "u_wrong"
+        ],
+        accountId: "acc_seq",
+        currentGeneration: session.generation,
+        verifiedSource: src,
+        expectedDocumentBinding: doc.uuidString
+      ))
+      try check(ledger.evaluateSubmissionEvidence(operation: opA, expectedFormalThreadId: "side_seq", provider: provider) == .unknown)
+      try check(ledger.applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: "side_seq",
+        jobId: "job_seq_A",
+        observation: .confirmedUserTurn(
+          userId: "u_wrong",
+          firstAssistantId: "a_wrong",
+          tailRowId: "a_wrong",
+          tailRowRole: "assistant",
+          threadId: "side_seq",
+          turnAssistantIds: ["a_wrong"],
+          observedUserText: prompt134
+        ),
+        currentSource: src,
+        currentAccountGen: session.generation,
+        evidenceProvider: provider
+      ) == .blockedUnsettled)
+
+      // Ingest Turn A's real submission receipt (`job_seq_A`, `attemptSeq: 0` -> `u_A`) WITHOUT clearing cache:
+      try check(liveBook.ingestPageMessage(
+        [
+          "kind": "submission_verified",
+          "accountId": "acc_seq",
+          "groupId": "g_seq",
+          "topicEpoch": 0,
+          "sessionGen": session.generation,
+          "jobId": "job_seq_A",
+          "attemptSeq": 0,
+          "documentBinding": doc.uuidString,
+          "formalThreadId": "side_seq",
+          "userId": "u_A"
+        ],
+        accountId: "acc_seq",
+        currentGeneration: session.generation,
+        verifiedSource: src,
+        expectedDocumentBinding: doc.uuidString
+      ))
+      // Comparable prose mismatch still blocks settlement:
+      try check(ledger.applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: "side_seq",
+        jobId: "job_seq_A",
+        observation: .confirmedUserTurn(
+          userId: "u_A",
+          firstAssistantId: "a_A",
+          tailRowId: "a_A",
+          tailRowRole: "assistant",
+          threadId: "side_seq",
+          turnAssistantIds: ["a_A"],
+          observedUserText: "完全不同的旧问 X"
+        ),
+        currentSource: src,
+        currentAccountGen: session.generation,
+        evidenceProvider: provider
+      ) == .blockedUnsettled)
+      // Settle Turn A cleanly:
+      try check(ledger.applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: "side_seq",
+        jobId: "job_seq_A",
+        observation: .confirmedUserTurn(
+          userId: "u_A",
+          firstAssistantId: "a_A",
+          tailRowId: "a_A",
+          tailRowRole: "assistant",
+          threadId: "side_seq",
+          turnAssistantIds: ["a_A"],
+          observedUserText: prompt134
+        ),
+        currentSource: src,
+        currentAccountGen: session.generation,
+        evidenceProvider: provider
+      ) == .allow(formalThreadId: "side_seq", priorRowId: "a_A", priorRowRole: "assistant", requiredBaselineIds: ["u_A", "a_A"]))
+
+      // Turn B on the SAME `liveBook` and `ledger` (no rebuild, no cache clear, `attemptSeq: 0`),
+      // Order 1: Query B BEFORE B's receipt arrives!
+      let opB = GroupSession.SubmitOperationKey(
+        accountId: "acc_seq",
+        groupId: "g_seq",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        jobId: "job_seq_B",
+        attemptSeq: 0
+      )
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot,
+        formalThreadId: "side_seq",
+        jobId: "job_seq_B",
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        baselineIds: ["hQ", "hA", "u_A", "a_A"],
+        knownEmptyThread: false,
+        sendSource: src,
+        inMemorySentPrompt: retryPrompt9,
+        persist: { _ in true }
+      ))
+      // While B's receipt has NOT arrived yet, querying B MUST return `.unknown` (wait), NEVER `.mismatch`!
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: opB,
+        expectedFormalThreadId: "side_seq",
+        expectedCreateActionId: nil
+      )) == .unknown)
+      try check(ledger.evaluateSubmissionEvidence(operation: opB, expectedFormalThreadId: "side_seq", provider: provider) == .unknown)
+      try check(!ledger.canExecuteTargetedStop(
+        slot: slot,
+        formalThreadId: "side_seq",
+        operation: opB,
+        currentSource: src,
+        currentAccountGen: session.generation,
+        evidenceProvider: provider
+      ))
+      // Completed A's cached record MUST NOT allow settling pending B:
+      try check(!ledger.notePollConfirmed(
+        slot: slot,
+        formalThreadId: "side_seq",
+        operation: opB,
+        currentSource: src,
+        currentAccountGen: session.generation,
+        pinnedUserId: "u_B",
+        firstAssistantId: "a_B",
+        tailRowId: "a_B",
+        tailRowRole: "assistant",
+        turnAssistantIds: ["a_B"],
+        evidenceProvider: provider
+      ))
+      // Now B's receipt arrives (`job_seq_B`, `attemptSeq: 0` -> `u_B`):
+      try check(liveBook.ingestPageMessage(
+        [
+          "kind": "submission_verified",
+          "accountId": "acc_seq",
+          "groupId": "g_seq",
+          "topicEpoch": 0,
+          "sessionGen": session.generation,
+          "jobId": "job_seq_B",
+          "attemptSeq": 0,
+          "documentBinding": doc.uuidString,
+          "formalThreadId": "side_seq",
+          "userId": "u_B"
+        ],
+        accountId: "acc_seq",
+        currentGeneration: session.generation,
+        verifiedSource: src,
+        expectedDocumentBinding: doc.uuidString
+      ))
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: opB,
+        expectedFormalThreadId: "side_seq",
+        expectedCreateActionId: nil
+      )) == .verified(GroupSession.VerifiedSubmission(
+        operation: opB,
+        formalThreadId: "side_seq",
+        userId: "u_B",
+        createActionId: nil
+      )))
+      // Turn A's record MUST remain unchanged:
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: opA,
+        expectedFormalThreadId: "side_seq",
+        expectedCreateActionId: nil
+      )) == .verified(GroupSession.VerifiedSubmission(
+        operation: opA,
+        formalThreadId: "side_seq",
+        userId: "u_A",
+        createActionId: nil
+      )))
+      try check(ledger.notePollConfirmed(
+        slot: slot,
+        formalThreadId: "side_seq",
+        operation: opB,
+        currentSource: src,
+        currentAccountGen: session.generation,
+        pinnedUserId: "u_B",
+        firstAssistantId: "a_B",
+        tailRowId: "a_B",
+        tailRowRole: "assistant",
+        turnAssistantIds: ["a_B"],
+        evidenceProvider: provider
+      ))
+      try check(ledger.canExecuteTargetedStop(
+        slot: slot,
+        formalThreadId: "side_seq",
+        operation: opB,
+        currentSource: src,
+        currentAccountGen: session.generation,
+        evidenceProvider: provider
+      ))
+
+      // Turn C on the SAME `liveBook` and `ledger` (`attemptSeq: 0`),
+      // Order 2: Write C's receipt FIRST before any query for C!
+      let opC = GroupSession.SubmitOperationKey(
+        accountId: "acc_seq",
+        groupId: "g_seq",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        jobId: "job_seq_C",
+        attemptSeq: 0
+      )
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot,
+        formalThreadId: "side_seq",
+        jobId: "job_seq_C",
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        baselineIds: ["hQ", "hA", "u_A", "a_A", "u_B", "a_B"],
+        knownEmptyThread: false,
+        sendSource: src,
+        inMemorySentPrompt: "第三问",
+        persist: { _ in true }
+      ))
+      try check(liveBook.ingestPageMessage(
+        [
+          "kind": "submission_verified",
+          "accountId": "acc_seq",
+          "groupId": "g_seq",
+          "topicEpoch": 0,
+          "sessionGen": session.generation,
+          "jobId": "job_seq_C",
+          "attemptSeq": 0,
+          "documentBinding": doc.uuidString,
+          "formalThreadId": "side_seq",
+          "userId": "u_C"
+        ],
+        accountId: "acc_seq",
+        currentGeneration: session.generation,
+        verifiedSource: src,
+        expectedDocumentBinding: doc.uuidString
+      ))
+      // C settles cleanly while BOTH A and B remain `.verified` and unchanged!
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: opC,
+        expectedFormalThreadId: "side_seq",
+        expectedCreateActionId: nil
+      )) == .verified(GroupSession.VerifiedSubmission(
+        operation: opC,
+        formalThreadId: "side_seq",
+        userId: "u_C",
+        createActionId: nil
+      )))
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: opA,
+        expectedFormalThreadId: "side_seq",
+        expectedCreateActionId: nil
+      )) == .verified(GroupSession.VerifiedSubmission(
+        operation: opA,
+        formalThreadId: "side_seq",
+        userId: "u_A",
+        createActionId: nil
+      )))
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: opB,
+        expectedFormalThreadId: "side_seq",
+        expectedCreateActionId: nil
+      )) == .verified(GroupSession.VerifiedSubmission(
+        operation: opB,
+        formalThreadId: "side_seq",
+        userId: "u_B",
+        createActionId: nil
+      )))
+      try check(ledger.notePollConfirmed(
+        slot: slot,
+        formalThreadId: "side_seq",
+        operation: opC,
+        currentSource: src,
+        currentAccountGen: session.generation,
+        pinnedUserId: "u_C",
+        firstAssistantId: "a_C",
+        tailRowId: "a_C",
+        tailRowRole: "assistant",
+        turnAssistantIds: ["a_C"],
+        evidenceProvider: provider
+      ))
+      try check(ledger.canExecuteTargetedStop(
+        slot: slot,
+        formalThreadId: "side_seq",
+        operation: opC,
+        currentSource: src,
+        currentAccountGen: session.generation,
+        evidenceProvider: provider
+      ))
+
+      // Contradictory receipt for the SAME operation `opC` latches `opC` as `.mismatch` and revokes targeted stop,
+      // WITHOUT poisoning already-completed A or B:
+      try check(!liveBook.ingestPageMessage(
+        [
+          "kind": "submission_verified",
+          "accountId": "acc_seq",
+          "groupId": "g_seq",
+          "topicEpoch": 0,
+          "sessionGen": session.generation,
+          "jobId": "job_seq_C",
+          "attemptSeq": 0,
+          "documentBinding": doc.uuidString,
+          "formalThreadId": "side_seq",
+          "userId": "u_C_contradict"
+        ],
+        accountId: "acc_seq",
+        currentGeneration: session.generation,
+        verifiedSource: src,
+        expectedDocumentBinding: doc.uuidString
+      ))
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: opC,
+        expectedFormalThreadId: "side_seq",
+        expectedCreateActionId: nil
+      )) == .mismatch)
+      try check(!ledger.canExecuteTargetedStop(
+        slot: slot,
+        formalThreadId: "side_seq",
+        operation: opC,
+        currentSource: src,
+        currentAccountGen: session.generation,
+        evidenceProvider: provider
+      ))
+
+      // Turn D (`job_seq_D`, `attemptSeq: 0`) whose result ERRONEOUSLY points to Turn A (`u_A`) MUST be rejected
+      // and latched as `.mismatch` for D, while Turn A and Turn B remain `.verified`!
+      let opD = GroupSession.SubmitOperationKey(
+        accountId: "acc_seq",
+        groupId: "g_seq",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        jobId: "job_seq_D",
+        attemptSeq: 0
+      )
+      try check(!liveBook.ingestPageMessage(
+        [
+          "kind": "submission_verified",
+          "accountId": "acc_seq",
+          "groupId": "g_seq",
+          "topicEpoch": 0,
+          "sessionGen": session.generation,
+          "jobId": "job_seq_D",
+          "attemptSeq": 0,
+          "documentBinding": doc.uuidString,
+          "formalThreadId": "side_seq",
+          "userId": "u_A"
+        ],
+        accountId: "acc_seq",
+        currentGeneration: session.generation,
+        verifiedSource: src,
+        expectedDocumentBinding: doc.uuidString
+      ))
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: opD,
+        expectedFormalThreadId: "side_seq",
+        expectedCreateActionId: nil
+      )) == .mismatch)
+      // Querying `job_seq_A` with wrong `attemptSeq: 1` returns `.mismatch`, while `opA` (`attemptSeq: 0`) and `opB` remain `.verified`:
+      let opAWrongAttempt = GroupSession.SubmitOperationKey(
+        accountId: "acc_seq",
+        groupId: "g_seq",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        jobId: "job_seq_A",
+        attemptSeq: 1
+      )
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: opAWrongAttempt,
+        expectedFormalThreadId: "side_seq",
+        expectedCreateActionId: nil
+      )) == .mismatch)
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: opA,
+        expectedFormalThreadId: "side_seq",
+        expectedCreateActionId: nil
+      )) == .verified(GroupSession.VerifiedSubmission(
+        operation: opA,
+        formalThreadId: "side_seq",
+        userId: "u_A",
+        createActionId: nil
+      )))
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: opB,
+        expectedFormalThreadId: "side_seq",
+        expectedCreateActionId: nil
+      )) == .verified(GroupSession.VerifiedSubmission(
+        operation: opB,
+        formalThreadId: "side_seq",
+        userId: "u_B",
+        createActionId: nil
+      )))
+    }
+
+    test("Review #6563938981 Item 3: LiveSiteEvidenceBook per-account purge removes both verified and mismatch creation/submission states only for deleted account and is idempotent") {
+      let session = GroupSession()
+      let docAlpha = UUID()
+      let docBeta = UUID()
+      let srcAlpha = session.source(view: view, document: docAlpha)
+      let srcBeta = session.source(view: view, document: docBeta)
+      let liveBook = GroupSession.LiveSiteEvidenceBook()
+      let provider = liveBook.provider
+
+      func seedAccount(
+        _ acc: String,
+        doc: UUID,
+        src: GroupSession.Source
+      ) throws -> (
+        crOk: GroupSession.CreateOperationKey,
+        crConflict: GroupSession.CreateOperationKey,
+        crDirectMismatch: GroupSession.CreateOperationKey,
+        subOk: GroupSession.SubmitOperationKey,
+        subConflict: GroupSession.SubmitOperationKey,
+        subDirectMismatch: GroupSession.SubmitOperationKey
+      ) {
+        let crOk = GroupSession.CreateOperationKey(
+          accountId: acc, groupId: "g_ok", topicEpoch: 0, sessionGen: session.generation,
+          createActionId: "act_\(acc)_ok", source: src
+        )
+        let crConflict = GroupSession.CreateOperationKey(
+          accountId: acc, groupId: "g_cf", topicEpoch: 0, sessionGen: session.generation,
+          createActionId: "act_\(acc)_cf", source: src
+        )
+        let crDirectMismatch = GroupSession.CreateOperationKey(
+          accountId: acc, groupId: "g_dm", topicEpoch: 0, sessionGen: session.generation,
+          createActionId: "act_\(acc)_dm", source: src
+        )
+        let subOk = GroupSession.SubmitOperationKey(
+          accountId: acc, groupId: "g_ok", topicEpoch: 0, sessionGen: session.generation,
+          jobId: "job_\(acc)_ok", attemptSeq: 0
+        )
+        let subConflict = GroupSession.SubmitOperationKey(
+          accountId: acc, groupId: "g_cf", topicEpoch: 0, sessionGen: session.generation,
+          jobId: "job_\(acc)_cf", attemptSeq: 0
+        )
+        let subDirectMismatch = GroupSession.SubmitOperationKey(
+          accountId: acc, groupId: "g_dm", topicEpoch: 0, sessionGen: session.generation,
+          jobId: "job_\(acc)_dm", attemptSeq: 0
+        )
+
+        // Verified creation:
+        try check(liveBook.ingestPageMessage([
+          "kind": "creation_verified", "accountId": acc, "groupId": "g_ok", "topicEpoch": 0,
+          "sessionGen": session.generation, "createActionId": crOk.createActionId,
+          "documentBinding": doc.uuidString, "targetKind": "direct_formal", "formalThreadId": "tid_\(acc)_ok"
+        ], accountId: acc, currentGeneration: session.generation, verifiedSource: src, expectedDocumentBinding: doc.uuidString))
+
+        // Conflict-latched creation (.verified -> .mismatch):
+        try check(liveBook.ingestPageMessage([
+          "kind": "creation_verified", "accountId": acc, "groupId": "g_cf", "topicEpoch": 0,
+          "sessionGen": session.generation, "createActionId": crConflict.createActionId,
+          "documentBinding": doc.uuidString, "targetKind": "direct_formal", "formalThreadId": "tid_\(acc)_cf_1"
+        ], accountId: acc, currentGeneration: session.generation, verifiedSource: src, expectedDocumentBinding: doc.uuidString))
+        try check(!liveBook.ingestPageMessage([
+          "kind": "creation_verified", "accountId": acc, "groupId": "g_cf", "topicEpoch": 0,
+          "sessionGen": session.generation, "createActionId": crConflict.createActionId,
+          "documentBinding": doc.uuidString, "targetKind": "direct_formal", "formalThreadId": "tid_\(acc)_cf_2"
+        ], accountId: acc, currentGeneration: session.generation, verifiedSource: src, expectedDocumentBinding: doc.uuidString))
+
+        // Direct creation_mismatch without prior verified record:
+        try check(liveBook.ingestPageMessage([
+          "kind": "creation_mismatch", "accountId": acc, "sessionGen": session.generation,
+          "createActionId": crDirectMismatch.createActionId, "documentBinding": doc.uuidString
+        ], accountId: acc, currentGeneration: session.generation, verifiedSource: src, expectedDocumentBinding: doc.uuidString))
+
+        // Verified submission:
+        try check(liveBook.ingestPageMessage([
+          "kind": "submission_verified", "accountId": acc, "groupId": "g_ok", "topicEpoch": 0,
+          "sessionGen": session.generation, "jobId": subOk.jobId, "attemptSeq": 0,
+          "documentBinding": doc.uuidString, "formalThreadId": "tid_\(acc)_ok", "userId": "u_\(acc)_ok"
+        ], accountId: acc, currentGeneration: session.generation, verifiedSource: src, expectedDocumentBinding: doc.uuidString))
+
+        // Conflict-latched submission (.verified -> .mismatch):
+        try check(liveBook.ingestPageMessage([
+          "kind": "submission_verified", "accountId": acc, "groupId": "g_cf", "topicEpoch": 0,
+          "sessionGen": session.generation, "jobId": subConflict.jobId, "attemptSeq": 0,
+          "documentBinding": doc.uuidString, "formalThreadId": "tid_\(acc)_sub_cf", "userId": "u_\(acc)_cf1"
+        ], accountId: acc, currentGeneration: session.generation, verifiedSource: src, expectedDocumentBinding: doc.uuidString))
+        try check(!liveBook.ingestPageMessage([
+          "kind": "submission_verified", "accountId": acc, "groupId": "g_cf", "topicEpoch": 0,
+          "sessionGen": session.generation, "jobId": subConflict.jobId, "attemptSeq": 0,
+          "documentBinding": doc.uuidString, "formalThreadId": "tid_\(acc)_sub_cf", "userId": "u_\(acc)_cf2"
+        ], accountId: acc, currentGeneration: session.generation, verifiedSource: src, expectedDocumentBinding: doc.uuidString))
+
+        // Direct submission_mismatch without prior verified record:
+        try check(liveBook.ingestPageMessage([
+          "kind": "submission_mismatch", "accountId": acc, "sessionGen": session.generation,
+          "jobId": subDirectMismatch.jobId, "documentBinding": doc.uuidString
+        ], accountId: acc, currentGeneration: session.generation, verifiedSource: src, expectedDocumentBinding: doc.uuidString))
+
+        return (crOk, crConflict, crDirectMismatch, subOk, subConflict, subDirectMismatch)
+      }
+
+      let alpha = try seedAccount("acc_alpha", doc: docAlpha, src: srcAlpha)
+      let beta = try seedAccount("acc_beta", doc: docBeta, src: srcBeta)
+
+      func assertPopulated(
+        _ acc: String,
+        src: GroupSession.Source,
+        keys: (
+          crOk: GroupSession.CreateOperationKey,
+          crConflict: GroupSession.CreateOperationKey,
+          crDirectMismatch: GroupSession.CreateOperationKey,
+          subOk: GroupSession.SubmitOperationKey,
+          subConflict: GroupSession.SubmitOperationKey,
+          subDirectMismatch: GroupSession.SubmitOperationKey
+        )
+      ) throws {
+        try check(provider.readCreation(GroupSession.CreationEvidenceQuery(
+          operation: keys.crOk, currentSource: src, currentPathname: "/thread/tid_\(acc)_ok", candidateFormalThreadId: "tid_\(acc)_ok"
+        )) == .verified(operation: keys.crOk, target: .directFormalThread("tid_\(acc)_ok")))
+        try check(provider.readCreation(GroupSession.CreationEvidenceQuery(
+          operation: keys.crConflict, currentSource: src, currentPathname: "/thread/tid_\(acc)_cf_1", candidateFormalThreadId: "tid_\(acc)_cf_1"
+        )) == .mismatch)
+        try check(provider.readCreation(GroupSession.CreationEvidenceQuery(
+          operation: keys.crDirectMismatch, currentSource: src, currentPathname: "/thread/tid_\(acc)_dm", candidateFormalThreadId: "tid_\(acc)_dm"
+        )) == .mismatch)
+        try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+          operation: keys.subOk, expectedFormalThreadId: "tid_\(acc)_ok", expectedCreateActionId: nil
+        )) == .verified(GroupSession.VerifiedSubmission(
+          operation: keys.subOk, formalThreadId: "tid_\(acc)_ok", userId: "u_\(acc)_ok", createActionId: nil
+        )))
+        try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+          operation: keys.subConflict, expectedFormalThreadId: "tid_\(acc)_sub_cf", expectedCreateActionId: nil
+        )) == .mismatch)
+        try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+          operation: keys.subDirectMismatch, expectedFormalThreadId: "tid_\(acc)_dm", expectedCreateActionId: nil
+        )) == .mismatch)
+      }
+
+      try assertPopulated("acc_alpha", src: srcAlpha, keys: alpha)
+      try assertPopulated("acc_beta", src: srcBeta, keys: beta)
+
+      // Purge acc_alpha once and then a second time (idempotent repeat cleanup):
+      for _ in 0..<2 {
+        liveBook.purgeAccount("acc_alpha")
+        try check(provider.readCreation(GroupSession.CreationEvidenceQuery(
+          operation: alpha.crOk, currentSource: srcAlpha, currentPathname: "/thread/tid_acc_alpha_ok", candidateFormalThreadId: "tid_acc_alpha_ok"
+        )) == .unknown)
+        try check(provider.readCreation(GroupSession.CreationEvidenceQuery(
+          operation: alpha.crConflict, currentSource: srcAlpha, currentPathname: "/thread/tid_acc_alpha_cf_1", candidateFormalThreadId: "tid_acc_alpha_cf_1"
+        )) == .unknown)
+        try check(provider.readCreation(GroupSession.CreationEvidenceQuery(
+          operation: alpha.crDirectMismatch, currentSource: srcAlpha, currentPathname: "/thread/tid_acc_alpha_dm", candidateFormalThreadId: "tid_acc_alpha_dm"
+        )) == .unknown)
+        try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+          operation: alpha.subOk, expectedFormalThreadId: "tid_acc_alpha_ok", expectedCreateActionId: nil
+        )) == .unknown)
+        try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+          operation: alpha.subConflict, expectedFormalThreadId: "tid_acc_alpha_sub_cf", expectedCreateActionId: nil
+        )) == .unknown)
+        try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+          operation: alpha.subDirectMismatch, expectedFormalThreadId: "tid_acc_alpha_dm", expectedCreateActionId: nil
+        )) == .unknown)
+
+        // acc_beta verified and mismatch records MUST remain completely unchanged:
+        try assertPopulated("acc_beta", src: srcBeta, keys: beta)
+      }
     }
 
     print("GroupSession: \(total - failed)/\(total) passed")
