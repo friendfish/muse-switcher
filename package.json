@@ -13,7 +13,9 @@
     "build:dmg": "bash scripts/build-dmg.sh",
     "build:win": "npm run audit:gate && npm run build:ui && npm run build:mobile && cd windows && npx --yes @tauri-apps/cli@2 build --bundles nsis",
     "start": "npm run build:app && open \"dist/Muse Switcher.app\"",
-    "test": "tsc -p tsconfig.tests.json && node -e \"const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process');const dir=path.join('dist-tests','tests');const files=fs.readdirSync(dir).filter(f=>f.endsWith('.test.js')).sort().map(f=>path.join(dir,f));const r=cp.spawnSync(process.execPath,['--test',...files],{stdio:'inherit'});process.exit(r.status??1);\""
+    "test": "tsc -p tsconfig.tests.json && node -e \"const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process');const dir=path.join('dist-tests','tests');const files=fs.readdirSync(dir).filter(f=>f.endsWith('.test.js')).sort().map(f=>path.join(dir,f));const r=cp.spawnSync(process.execPath,['--test',...files],{stdio:'inherit'});process.exit(r.status??1);\"",
+    "test:poc-functional": "tsc -p tsconfig.tests.json && node --test dist-tests/tests/group-poc-functional-53.test.js",
+    "test:poc-diagnostic": "tsc -p tsconfig.tests.json && node --test dist-tests/tests/group-poc-diagnostic-15.test.js"
   },
   "keywords": [
     "muse",

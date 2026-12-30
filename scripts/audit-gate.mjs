@@ -414,6 +414,39 @@ assert(
   "macOS PoC separates thread ownership, prose-free persisted boundaries, runtime execution leases, reload ID verification, and 4-checkpoint member retirement"
 );
 
+const stopEvidenceTest = read("src/tests/group-stop-evidence.test.ts");
+const pocHarness = read("src/tests/helpers/group-poc-harness.ts");
+assert(
+  macGroupSession.includes("struct SiteEvidenceProvider") &&
+    macGroupSession.includes("enum CreationEvidence:") &&
+    macGroupSession.includes("enum SubmissionEvidence:") &&
+    macGroupSession.includes("struct FirstSendPermit:") &&
+    macGroupSession.includes("mutating func evaluateCreationGate(") &&
+    macGroupSession.includes("mutating func markAttemptDeliveryUnknown(") &&
+    macGroupSession.includes("func canExecuteTargetedStop(") &&
+    macScriptsGuard.includes("verifiedUserId: String = \"\"") &&
+    macScriptsGuard.includes("submission_evidence_unverified") &&
+    macApp.includes("var siteEvidenceProvider: GroupSession.SiteEvidenceProvider = .unknown") &&
+    macApp.includes("pendingTurnLedger.evaluateCreationGate(") &&
+    macApp.includes("pendingTurnLedger.canExecuteTargetedStop("),
+  "macOS PoC enforces independent creation/submission site evidence (.unknown default), 1-shot FirstSendPermit separation, and shared targeted-stop verification"
+);
+
+assert(
+  macGroupSession.includes("static func sanitizePageOrderIds(") &&
+    macGroupSession.includes("static func isOrderedSubsequence(") &&
+    macGroupSession.includes("static func validatePreSendDomHistory(") &&
+    macModels.includes("var assistantIds: [String]?") &&
+    macScriptsGuard.includes("confirmedAssistantIds") &&
+    macScriptsGuard.includes("tailMissingInDom") &&
+    !macGroupSession.includes("mergeOrderedIds(") &&
+    !stopEvidenceTest.includes("mergeIds(requiredBaselineIds") &&
+    !pocHarness.includes("mergeIds(requiredBaselineIds") &&
+    fs.existsSync(path.join(ROOT, "src/tests/group-poc-functional-53.test.ts")) &&
+    fs.existsSync(path.join(ROOT, "src/tests/group-poc-diagnostic-15.test.ts")),
+  "macOS PoC preserves exact page order on every attempt without requiredBaselineIds prepending, locks multi-row contiguous assistant chains, and maintains separate 53+15 offline suites"
+);
+
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);
 if (errors.length > 0) {
   for (const e of errors) console.error("  " + e);

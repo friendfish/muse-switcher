@@ -1081,6 +1081,7 @@ struct PersistedConfirmedBoundary: Codable, Equatable {
   var firstAssistantId: String?
   var tailId: String
   var tailRole: String
+  var assistantIds: [String]? = nil
 }
 
 struct PersistedPendingAttempt: Codable, Equatable {
@@ -1105,6 +1106,7 @@ struct PersistedPlaceholderCreateRecord: Codable, Equatable {
   var accountId: String
   var groupId: String
   var topicEpoch: Int
+  var createActionId: String? = nil
   var jobId: String
   var attemptSeq: Int
   var sessionGen: Int
@@ -1113,6 +1115,7 @@ struct PersistedPlaceholderCreateRecord: Codable, Equatable {
   var observedFirstAssistantId: String?
   var observedTailId: String?
   var observedTailRole: String?
+  var observedAssistantIds: [String]? = nil
 }
 
 struct GroupThreadLedgerSnapshot: Codable, Equatable {

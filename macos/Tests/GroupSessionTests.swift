@@ -709,7 +709,7 @@ enum GroupSessionTests {
         currentSource: src2,
         currentAccountGen: session.generation
       ) == .blockedUnsettled)
-      // Once oldq/olda arrives on side_1 and is confirmed in read-only mode, both enter requiredBaselineIds for the next manual retry:
+      // Without independent site submission evidence (.unknown default), even a new user row on side_1 stays blocked:
       try check(ledger.applyFormalReconciliation(
         slot: slot,
         formalThreadId: "side_1",
@@ -717,6 +717,29 @@ enum GroupSessionTests {
         observation: .confirmedUserTurn(userId: "oldq", firstAssistantId: "olda", tailRowId: "olda", tailRowRole: "assistant", threadId: "side_1"),
         currentSource: src2,
         currentAccountGen: session.generation
+      ) == .blockedUnsettled)
+      // Once independent submission evidence confirms (job_late, attemptSeq: 0) -> ("side_1", "oldq"), both enter requiredBaselineIds:
+      let evidenceBook = GroupSession.MockSiteEvidenceBook()
+      evidenceBook.recordSubmission(
+        operation: GroupSession.SubmitOperationKey(
+          accountId: "accA",
+          groupId: "g1",
+          topicEpoch: 0,
+          sessionGen: session.generation,
+          jobId: "job_late",
+          attemptSeq: 0
+        ),
+        formalThreadId: "side_1",
+        userId: "oldq"
+      )
+      try check(ledger.applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: "side_1",
+        jobId: "job_late",
+        observation: .confirmedUserTurn(userId: "oldq", firstAssistantId: "olda", tailRowId: "olda", tailRowRole: "assistant", threadId: "side_1"),
+        currentSource: src2,
+        currentAccountGen: session.generation,
+        evidenceProvider: evidenceBook.provider
       ) == .allow(
         formalThreadId: "side_1",
         priorRowId: "olda",
@@ -851,9 +874,10 @@ enum GroupSessionTests {
       try check(!importedOnLoggedOut.needsColdRecoveryCheck(authState: "logged_out"))
     }
 
-    test("P03/P04 Row 1: placeholder /c/new creation association stays isolated from other groups, main chat, and retired topics until unbroken creation lease proves formal ID") {
+    test("P03/P04 Row 1: placeholder /c/new creation association stays isolated from other groups, main chat, and retired topics until unbroken creation lease and independent site evidence prove formal ID") {
       var ledger = GroupSession.PendingTurnLedger()
       let session = GroupSession()
+      let evidenceBook = GroupSession.MockSiteEvidenceBook()
       let slotA = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "groupA", topicEpoch: 0)
       let slotB = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "groupB", topicEpoch: 0)
       let srcA = session.source(view: view, document: UUID())
@@ -866,10 +890,42 @@ enum GroupSessionTests {
       try check(GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: "/chat/side_99") == "side_99")
       try check(GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: "/s/side_99") == "side_99")
 
-      // Group A submits on /c/new while beforeThreadId was "old_before"
+      // Without independent creation evidence, placeholder send is blocked (0 sends):
       ledger.noteDedicatedViewAcquired(accountId: "acc1", groupId: "groupA", topicEpoch: 0)
+      try check(!ledger.beginPlaceholderSendAttempt(
+        slot: slotA,
+        jobId: "job_no_permit",
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        beforeThreadId: "old_before",
+        sendSource: srcA,
+        persist: { _ in true }
+      ))
+
+      // Record independent placeholder creation evidence for Group A and grant 1-shot first-send permit:
+      let createOpA = GroupSession.CreateOperationKey(
+        accountId: "acc1",
+        groupId: "groupA",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        createActionId: "act_a1",
+        source: srcA
+      )
+      evidenceBook.recordPlaceholderCreation(operation: createOpA)
+      try check(ledger.evaluateCreationGate(
+        slot: slotA,
+        operation: createOpA,
+        currentSource: srcA,
+        currentAccountGen: session.generation,
+        currentPathname: "/c/new",
+        candidateFormalThreadId: nil,
+        beforeThreadId: "old_before",
+        evidenceProvider: evidenceBook.provider
+      ) == .permittedDedicatedPlaceholder(createActionId: "act_a1"))
+
       try check(ledger.beginPlaceholderSendAttempt(
         slot: slotA,
+        createActionId: "act_a1",
         jobId: "job_a1",
         attemptSeq: 0,
         sessionGen: session.generation,
@@ -877,6 +933,32 @@ enum GroupSessionTests {
         sendSource: srcA,
         persist: { _ in true }
       ))
+      ledger.consumeFirstSendPermit(slot: slotA)
+
+      let subOpA = GroupSession.SubmitOperationKey(
+        accountId: "acc1",
+        groupId: "groupA",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        jobId: "job_a1",
+        attemptSeq: 0
+      )
+      // Without submission evidence (.unknown), placeholder observation is rejected:
+      try check(!ledger.notePlaceholderPollObserved(
+        slot: slotA,
+        jobId: "job_a1",
+        currentSource: srcA,
+        currentAccountGen: session.generation,
+        pinnedUserId: "u_a1",
+        tailRowId: "u_a1",
+        tailRowRole: "user"
+      ))
+      evidenceBook.recordSubmission(
+        operation: subOpA,
+        formalThreadId: "pending_side_a1",
+        userId: "u_a1",
+        createActionId: "act_a1"
+      )
       // Even when user row appears on /c/new before formal thread ID, placeholder association MUST remain pending:
       try check(ledger.notePlaceholderPollObserved(
         slot: slotA,
@@ -885,7 +967,8 @@ enum GroupSessionTests {
         currentAccountGen: session.generation,
         pinnedUserId: "u_a1",
         tailRowId: "u_a1",
-        tailRowRole: "user"
+        tailRowRole: "user",
+        evidenceProvider: evidenceBook.provider
       ))
       try check(ledger.placeholder(for: slotA)?.observedUserId == "u_a1")
       try check(ledger.activeFormalThreadId(for: slotA) == nil)
@@ -900,7 +983,8 @@ enum GroupSessionTests {
         mainChatThreadIds: ["main_chat_1"],
         pinnedUserId: "u_a1",
         tailRowId: "u_a1",
-        tailRowRole: "user"
+        tailRowRole: "user",
+        evidenceProvider: evidenceBook.provider
       ))
       try check(!ledger.claimFormalThreadFromPlaceholder(
         slot: slotA,
@@ -910,7 +994,8 @@ enum GroupSessionTests {
         currentAccountGen: session.generation,
         pinnedUserId: "u_a1",
         tailRowId: "u_a1",
-        tailRowRole: "user"
+        tailRowRole: "user",
+        evidenceProvider: evidenceBook.provider
       ))
 
       // Dedicated view switches to Group B's formal side chat "side_b": breaks Group A's runtime creation lease!
@@ -927,7 +1012,8 @@ enum GroupSessionTests {
         jobId: "job_a1",
         observation: .revokedBeforeSubmit,
         currentSource: srcA,
-        currentAccountGen: session.generation
+        currentAccountGen: session.generation,
+        evidenceProvider: evidenceBook.provider
       ) == .blockedUnsettled)
       try check(!ledger.claimFormalThreadFromPlaceholder(
         slot: slotA,
@@ -937,18 +1023,39 @@ enum GroupSessionTests {
         currentAccountGen: session.generation,
         pinnedUserId: "u_a1",
         tailRowId: "u_a1",
-        tailRowRole: "user"
+        tailRowRole: "user",
+        evidenceProvider: evidenceBook.provider
       ))
       try check(!ledger.verifyOrBindFormalThread(slot: slotA, threadId: "side_b"))
       try check(ledger.activeFormalThreadId(for: slotA) == nil)
 
-      // Positive: Group A advances to a new topic (epoch 1) and completes a normal first send under unbroken lease -> claims "side_a_epoch1"
+      // Positive: Group A advances to a new topic (epoch 1) and completes a normal first send under unbroken lease + verified evidence -> claims "side_a_epoch1"
       try check(ledger.advanceTopicEpoch(forGroup: "groupA"))
       let slotA1 = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "groupA", topicEpoch: ledger.topicEpoch(forGroup: "groupA"))
       let srcA1 = session.source(view: view, document: UUID())
       ledger.noteDedicatedViewAcquired(accountId: "acc1", groupId: "groupA", topicEpoch: slotA1.topicEpoch)
+      let createOpA1 = GroupSession.CreateOperationKey(
+        accountId: "acc1",
+        groupId: "groupA",
+        topicEpoch: slotA1.topicEpoch,
+        sessionGen: session.generation,
+        createActionId: "act_a_ok",
+        source: srcA1
+      )
+      evidenceBook.recordPlaceholderCreation(operation: createOpA1)
+      try check(ledger.evaluateCreationGate(
+        slot: slotA1,
+        operation: createOpA1,
+        currentSource: srcA1,
+        currentAccountGen: session.generation,
+        currentPathname: "/c/new",
+        candidateFormalThreadId: nil,
+        beforeThreadId: "side_b",
+        evidenceProvider: evidenceBook.provider
+      ) == .permittedDedicatedPlaceholder(createActionId: "act_a_ok"))
       try check(ledger.beginPlaceholderSendAttempt(
         slot: slotA1,
+        createActionId: "act_a_ok",
         jobId: "job_a_ok",
         attemptSeq: 0,
         sessionGen: session.generation,
@@ -956,6 +1063,20 @@ enum GroupSessionTests {
         sendSource: srcA1,
         persist: { _ in true }
       ))
+      ledger.consumeFirstSendPermit(slot: slotA1)
+      evidenceBook.recordSubmission(
+        operation: GroupSession.SubmitOperationKey(
+          accountId: "acc1",
+          groupId: "groupA",
+          topicEpoch: slotA1.topicEpoch,
+          sessionGen: session.generation,
+          jobId: "job_a_ok",
+          attemptSeq: 0
+        ),
+        formalThreadId: "side_a_epoch1",
+        userId: "u_ok",
+        createActionId: "act_a_ok"
+      )
       try check(ledger.claimFormalThreadFromPlaceholder(
         slot: slotA1,
         jobId: "job_a_ok",
@@ -966,18 +1087,28 @@ enum GroupSessionTests {
         pinnedUserId: "u_ok",
         firstAssistantId: "a_ok",
         tailRowId: "a_ok",
-        tailRowRole: "assistant"
+        tailRowRole: "assistant",
+        evidenceProvider: evidenceBook.provider
       ))
       try check(ledger.activeFormalThreadId(for: slotA1) == "side_a_epoch1")
       // Group B cannot steal Group A's newly claimed thread:
       try check(!ledger.verifyOrBindFormalThread(slot: slotB, threadId: "side_a_epoch1"))
     }
 
-    test("P04/P05b Row 2: notePollConfirmed strictly locks user/assistant IDs and rejects assistant -> user tail regression on partial reload") {
+    test("P04/P05b Row 2: notePollConfirmed strictly locks user/assistant IDs with independent submission evidence and rejects assistant -> user tail regression on partial reload") {
       var ledger = GroupSession.PendingTurnLedger()
       let session = GroupSession()
+      let evidenceBook = GroupSession.MockSiteEvidenceBook()
       let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "g1", topicEpoch: 0)
       let src = session.source(view: view, document: UUID())
+      let op1 = GroupSession.SubmitOperationKey(
+        accountId: "acc1",
+        groupId: "g1",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        jobId: "job_1",
+        attemptSeq: 0
+      )
 
       try check(ledger.beginFormalSendAttempt(
         slot: slot,
@@ -990,14 +1121,30 @@ enum GroupSessionTests {
         sendSource: src,
         persist: { _ in true }
       ))
-      try check(ledger.notePollConfirmed(
+      // Rejects confirmation when independent submission evidence is missing (.unknown):
+      try check(!ledger.notePollConfirmed(
         slot: slot,
         formalThreadId: "side_1",
-        jobId: "job_1",
+        operation: op1,
+        currentSource: src,
+        currentAccountGen: session.generation,
         pinnedUserId: "u1",
         firstAssistantId: "a1",
         tailRowId: "a1",
         tailRowRole: "assistant"
+      ))
+      evidenceBook.recordSubmission(operation: op1, formalThreadId: "side_1", userId: "u1")
+      try check(ledger.notePollConfirmed(
+        slot: slot,
+        formalThreadId: "side_1",
+        operation: op1,
+        currentSource: src,
+        currentAccountGen: session.generation,
+        pinnedUserId: "u1",
+        firstAssistantId: "a1",
+        tailRowId: "a1",
+        tailRowRole: "assistant",
+        evidenceProvider: evidenceBook.provider
       ))
       try check(ledger.confirmedTurn(forSlot: slot, formalThreadId: "side_1", jobId: "job_1")?.requiredBaselineIds == ["u1", "a1"])
 
@@ -1005,29 +1152,38 @@ enum GroupSessionTests {
       try check(!ledger.notePollConfirmed(
         slot: slot,
         formalThreadId: "side_1",
-        jobId: "job_1",
+        operation: op1,
+        currentSource: src,
+        currentAccountGen: session.generation,
         pinnedUserId: "u1",
         tailRowId: "u1",
-        tailRowRole: "user"
+        tailRowRole: "user",
+        evidenceProvider: evidenceBook.provider
       ))
       // Swapped user row u2 or swapped first assistant row a2 for the same job MUST be rejected!
       try check(!ledger.notePollConfirmed(
         slot: slot,
         formalThreadId: "side_1",
-        jobId: "job_1",
+        operation: op1,
+        currentSource: src,
+        currentAccountGen: session.generation,
         pinnedUserId: "u2",
         firstAssistantId: "a2",
         tailRowId: "a2",
-        tailRowRole: "assistant"
+        tailRowRole: "assistant",
+        evidenceProvider: evidenceBook.provider
       ))
       try check(!ledger.notePollConfirmed(
         slot: slot,
         formalThreadId: "side_1",
-        jobId: "job_1",
+        operation: op1,
+        currentSource: src,
+        currentAccountGen: session.generation,
         pinnedUserId: "u1",
         firstAssistantId: "a2",
         tailRowId: "a2",
-        tailRowRole: "assistant"
+        tailRowRole: "assistant",
+        evidenceProvider: evidenceBook.provider
       ))
       // Confirmed boundary remains strictly ["u1", "a1"]:
       try check(ledger.checkBeforeSend(slot: slot, boundFormalThreadId: "side_1") == .allow(
@@ -1045,6 +1201,7 @@ enum GroupSessionTests {
       let storeFileUrl = tmpDir.appendingPathComponent("store.json")
 
       var session = GroupSession()
+      let evidenceBook = GroupSession.MockSiteEvidenceBook()
       let src1 = session.source(view: view, document: UUID())
       let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "g1", topicEpoch: 0)
       var ledger = GroupSession.PendingTurnLedger()
@@ -1070,6 +1227,15 @@ enum GroupSessionTests {
       try check(ledger.threadState(accountId: "acc1", threadId: "side_persist") == nil)
 
       // 2. Establish Turn 1 confirmed boundary (u1, a1) on disk:
+      let opT1 = GroupSession.SubmitOperationKey(
+        accountId: "acc1",
+        groupId: "g1",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        jobId: "job_t1",
+        attemptSeq: 0
+      )
+      evidenceBook.recordSubmission(operation: opT1, formalThreadId: "side_persist", userId: "u1")
       try check(ledger.beginFormalSendAttempt(
         slot: slot,
         formalThreadId: "side_persist",
@@ -1084,11 +1250,14 @@ enum GroupSessionTests {
       try check(ledger.notePollConfirmed(
         slot: slot,
         formalThreadId: "side_persist",
-        jobId: "job_t1",
+        operation: opT1,
+        currentSource: src1,
+        currentAccountGen: session.generation,
         pinnedUserId: "u1",
         firstAssistantId: "a1",
         tailRowId: "a1",
         tailRowRole: "assistant",
+        evidenceProvider: evidenceBook.provider,
         persist: persistOk
       ))
 
@@ -1247,6 +1416,303 @@ enum GroupSessionTests {
       try check(chats[1].messages[1].status == "error" && msgGens["g2_ext1_queued"] == 1)
       // Peer member in g1 continues unaffected:
       try check(chats[0].messages[1].status == "streaming" && (msgGens["g1_peer_streaming"] ?? 0) == 0)
+    }
+
+    test("Review #6548950242 Rule 1: 4-branch creation gate separates placeholder first-send permit from formal binding and retains empty-thread permit across explicit pre-submit failures only on identical source") {
+      var ledger = GroupSession.PendingTurnLedger()
+      var session = GroupSession()
+      let evidenceBook = GroupSession.MockSiteEvidenceBook()
+      let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gDirect", topicEpoch: 0)
+      let src1 = session.source(view: view, document: UUID())
+
+      // 1. Unknown creation evidence -> .waitReadOnly, 0 bindings, 0 permits:
+      let opUnknown = GroupSession.CreateOperationKey(
+        accountId: "acc1", groupId: "gDirect", topicEpoch: 0,
+        sessionGen: session.generation, createActionId: "act_unknown", source: src1
+      )
+      try check(ledger.evaluateCreationGate(
+        slot: slot, operation: opUnknown, currentSource: src1, currentAccountGen: session.generation,
+        currentPathname: "/thread/legacy_side", candidateFormalThreadId: "legacy_side",
+        beforeThreadId: nil, evidenceProvider: evidenceBook.provider
+      ) == .waitReadOnly)
+      try check(ledger.activeFormalThreadId(for: slot) == nil)
+      try check(!ledger.hasValidFirstSendPermit(slot: slot, target: .directFormalThread("legacy_side"), currentSource: src1, currentAccountGen: session.generation))
+
+      // 2. Main-chat / beforeThread exclusion blocks direct formal binding even with creation record:
+      let opMain = GroupSession.CreateOperationKey(
+        accountId: "acc1", groupId: "gDirect", topicEpoch: 0,
+        sessionGen: session.generation, createActionId: "act_main", source: src1
+      )
+      evidenceBook.recordDirectCreation(operation: opMain, formalThreadId: "main_1")
+      if case .rejected = ledger.evaluateCreationGate(
+        slot: slot, operation: opMain, currentSource: src1, currentAccountGen: session.generation,
+        currentPathname: "/thread/main_1", candidateFormalThreadId: "main_1",
+        beforeThreadId: nil, mainChatThreadIds: ["main_1"], evidenceProvider: evidenceBook.provider
+      ) {
+        // expected
+      } else {
+        throw Failure(line: #line)
+      }
+      try check(ledger.activeFormalThreadId(for: slot) == nil)
+
+      // 3. Verified direct empty formal thread -> binds & grants 1-shot permit; survives no_composer/retry_soon revocation on same source:
+      let opDirect = GroupSession.CreateOperationKey(
+        accountId: "acc1", groupId: "gDirect", topicEpoch: 0,
+        sessionGen: session.generation, createActionId: "act_direct_ok", source: src1
+      )
+      evidenceBook.recordDirectCreation(operation: opDirect, formalThreadId: "fresh_direct")
+      try check(ledger.evaluateCreationGate(
+        slot: slot, operation: opDirect, currentSource: src1, currentAccountGen: session.generation,
+        currentPathname: "/thread/fresh_direct", candidateFormalThreadId: "fresh_direct",
+        beforeThreadId: "main_1", mainChatThreadIds: ["main_1"], evidenceProvider: evidenceBook.provider
+      ) == .boundDirectFormalThread(threadId: "fresh_direct"))
+      try check(ledger.hasValidFirstSendPermit(slot: slot, target: .directFormalThread("fresh_direct"), currentSource: src1, currentAccountGen: session.generation))
+
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "fresh_direct", jobId: "job_empty_0", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: [], knownEmptyThread: true,
+        sendSource: src1, persist: { _ in true }
+      ))
+      try check(ledger.threadState(accountId: "acc1", threadId: "fresh_direct")?.pendingAttempt?.knownEmptyThread == true)
+      // Explicit pre-submit revocation (no_composer / retry_soon) preserves the empty-thread permit on src1:
+      try check(ledger.revokeExplicitlyUnsubmitted(slot: slot, formalThreadId: "fresh_direct", jobId: "job_empty_0", attemptSeq: 0))
+      try check(ledger.hasValidFirstSendPermit(slot: slot, target: .directFormalThread("fresh_direct"), currentSource: src1, currentAccountGen: session.generation))
+
+      // Different document source cannot use src1's permit:
+      let srcReloaded = session.source(view: view, document: UUID())
+      try check(!ledger.hasValidFirstSendPermit(slot: slot, target: .directFormalThread("fresh_direct"), currentSource: srcReloaded, currentAccountGen: session.generation))
+
+      // Same-source retry succeeds once, and delivery_unknown / sent immediately consumes the permit:
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "fresh_direct", jobId: "job_empty_1", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: [], knownEmptyThread: true,
+        sendSource: src1, persist: { _ in true }
+      ))
+      ledger.markAttemptDeliveryUnknown(slot: slot, jobId: "job_empty_1", attemptSeq: 0)
+      try check(!ledger.hasValidFirstSendPermit(slot: slot, target: .directFormalThread("fresh_direct"), currentSource: src1, currentAccountGen: session.generation))
+      try check(!ledger.isExclusiveLeaseIntact(jobId: "job_empty_1", attemptSeq: 0, currentSource: src1, currentAccountGen: session.generation, expectedSessionGen: session.generation))
+
+      // Generation bump also clears any remaining permits:
+      try check(session.revoke(.configuration))
+      ledger.revokeRuntimeExecution(forAccount: "acc1")
+      try check(!ledger.hasValidFirstSendPermit(slot: slot, target: .directFormalThread("fresh_direct"), currentSource: src1, currentAccountGen: session.generation))
+    }
+
+    test("Review #6548950242 Rule 2: settles old turn across 134 -> 9 UTF-8 byte context-synced retry without requiring retry prose equality, rejects swapped jobId on same attemptSeq, and gates canExecuteTargetedStop") {
+      var ledger = GroupSession.PendingTurnLedger()
+      let session = GroupSession()
+      let evidenceBook = GroupSession.MockSiteEvidenceBook()
+      let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gCtx", topicEpoch: 0)
+      let src = session.source(view: view, document: UUID())
+      try check(ledger.verifyOrBindFormalThread(slot: slot, threadId: "side_ctx"))
+
+      let prompt134 = "[共享上下文]\n测试背景A\n\n[当前问题]\n同一问\n\n（请直接回答「当前问题」，不要复述上方方括号标题）"
+      let retryPrompt9 = "同一问"
+      try check(prompt134.utf8.count == 134 && retryPrompt9.utf8.count == 9)
+
+      // Turn 1 sends 134-byte context-wrapped prompt and stops before rendering:
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "side_ctx", jobId: "job_ctx_1", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: ["hQ", "hA"], knownEmptyThread: false,
+        sendSource: src, inMemorySentPrompt: prompt134, persist: { _ in true }
+      ))
+      try check(ledger.updateFormalSubmittedBaseline(
+        slot: slot, formalThreadId: "side_ctx", jobId: "job_ctx_1", attemptSeq: 0,
+        baselineIds: ["hQ", "hA"]
+      ))
+
+      // 1. Out-of-band different question X or swapped jobId on same attemptSeq=0 MUST NOT settle job_ctx_1:
+      let swappedOp = GroupSession.SubmitOperationKey(
+        accountId: "acc1", groupId: "gCtx", topicEpoch: 0,
+        sessionGen: session.generation, jobId: "job_SWAPPED", attemptSeq: 0
+      )
+      evidenceBook.recordSubmission(operation: swappedOp, formalThreadId: "side_ctx", userId: "u_X")
+      let op1 = GroupSession.SubmitOperationKey(
+        accountId: "acc1", groupId: "gCtx", topicEpoch: 0,
+        sessionGen: session.generation, jobId: "job_ctx_1", attemptSeq: 0
+      )
+      try check(ledger.evaluateSubmissionEvidence(operation: op1, expectedFormalThreadId: "side_ctx", provider: evidenceBook.provider) == .mismatch)
+      try check(ledger.applyFormalReconciliation(
+        slot: slot, formalThreadId: "side_ctx", jobId: "job_ctx_1",
+        observation: .confirmedUserTurn(userId: "u_X", firstAssistantId: "a_X", tailRowId: "a_X", tailRowRole: "assistant", threadId: "side_ctx", turnAssistantIds: ["a_X"], observedUserText: "完全不同的旧问 X"),
+        currentSource: src, currentAccountGen: session.generation, evidenceProvider: evidenceBook.provider
+      ) == .blockedUnsettled)
+
+      // 2. Clear conflicting mock entry and record exact op1 -> u1; retry with 9-byte prompt settles 134-byte original turn cleanly!
+      evidenceBook.clearSubmissions()
+      evidenceBook.recordSubmission(operation: op1, formalThreadId: "side_ctx", userId: "u1")
+      // Comparable prose mismatch against original in-memory 134-byte text still excludes a wrong candidate:
+      try check(ledger.applyFormalReconciliation(
+        slot: slot, formalThreadId: "side_ctx", jobId: "job_ctx_1",
+        observation: .confirmedUserTurn(userId: "u1", firstAssistantId: "a1", tailRowId: "a1", tailRowRole: "assistant", threadId: "side_ctx", turnAssistantIds: ["a1"], observedUserText: "完全不同的旧问 X"),
+        currentSource: src, currentAccountGen: session.generation, evidenceProvider: evidenceBook.provider
+      ) == .blockedUnsettled)
+      // Matching original 134-byte text (or missing original text after disk restart) settles cleanly for the 9-byte retry:
+      try check(ledger.applyFormalReconciliation(
+        slot: slot, formalThreadId: "side_ctx", jobId: "job_ctx_1",
+        observation: .confirmedUserTurn(userId: "u1", firstAssistantId: "a1", tailRowId: "a1", tailRowRole: "assistant", threadId: "side_ctx", turnAssistantIds: ["a1"], observedUserText: prompt134),
+        currentSource: src, currentAccountGen: session.generation, evidenceProvider: evidenceBook.provider
+      ) == .allow(formalThreadId: "side_ctx", priorRowId: "a1", priorRowRole: "assistant", requiredBaselineIds: ["u1", "a1"]))
+
+      // 3. Turn 2 sends 9-byte retry and checks canExecuteTargetedStop across missing / mismatch / verified:
+      let op2 = GroupSession.SubmitOperationKey(
+        accountId: "acc1", groupId: "gCtx", topicEpoch: 0,
+        sessionGen: session.generation, jobId: "job_ctx_2", attemptSeq: 0
+      )
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "side_ctx", jobId: "job_ctx_2", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: ["hQ", "hA", "u1", "a1"], knownEmptyThread: false,
+        sendSource: src, inMemorySentPrompt: retryPrompt9, persist: { _ in true }
+      ))
+      // Missing evidence -> cannot confirm poll, cannot execute targeted stop:
+      try check(!ledger.canExecuteTargetedStop(slot: slot, formalThreadId: "side_ctx", operation: op2, currentSource: src, currentAccountGen: session.generation, evidenceProvider: evidenceBook.provider))
+      evidenceBook.recordSubmission(operation: op2, formalThreadId: "side_ctx", userId: "u2")
+      try check(ledger.notePollConfirmed(
+        slot: slot, formalThreadId: "side_ctx", operation: op2,
+        currentSource: src, currentAccountGen: session.generation,
+        pinnedUserId: "u2", firstAssistantId: "a2", tailRowId: "a2", tailRowRole: "assistant",
+        turnAssistantIds: ["a2"], evidenceProvider: evidenceBook.provider
+      ))
+      try check(ledger.canExecuteTargetedStop(slot: slot, formalThreadId: "side_ctx", operation: op2, currentSource: src, currentAccountGen: session.generation, evidenceProvider: evidenceBook.provider))
+      // Mismatched evidence immediately revokes targeted stop eligibility:
+      evidenceBook.recordSubmissionMismatch(forJobId: "job_ctx_2")
+      try check(!ledger.canExecuteTargetedStop(slot: slot, formalThreadId: "side_ctx", operation: op2, currentSource: src, currentAccountGen: session.generation, evidenceProvider: evidenceBook.provider))
+    }
+
+    test("Review #6548950242 Rule 3a: preserves exact page order [hQ, hA, u1, a1] on disk across attemptSeq 0 -> 1 without prepending requiredBaselineIds and keeps pendingAttempt unsettled if post-submit receipt save fails") {
+      let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("muse-order-test-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: tmpDir) }
+      let storeFileUrl = tmpDir.appendingPathComponent("store.json")
+
+      let session = GroupSession()
+      let evidenceBook = GroupSession.MockSiteEvidenceBook()
+      let src = session.source(view: view, document: UUID())
+      let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gOrder", topicEpoch: 0)
+      var ledger = GroupSession.PendingTurnLedger()
+      var store = StorePersistence.createDefaultStore()
+
+      let persistToDisk: (GroupThreadLedgerSnapshot) -> Bool = { snap in
+        store.groupThreadLedger = snap
+        return StorePersistence.saveAtomic(store, to: storeFileUrl)
+      }
+
+      // Turn 1 confirms [u1, a1] after existing history [hQ, hA]:
+      let op1 = GroupSession.SubmitOperationKey(
+        accountId: "acc1", groupId: "gOrder", topicEpoch: 0,
+        sessionGen: session.generation, jobId: "job_o1", attemptSeq: 0
+      )
+      evidenceBook.recordSubmission(operation: op1, formalThreadId: "side_order", userId: "u1")
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "side_order", jobId: "job_o1", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: ["hQ", "hA"], knownEmptyThread: false,
+        sendSource: src, persist: persistToDisk
+      ))
+      try check(ledger.notePollConfirmed(
+        slot: slot, formalThreadId: "side_order", operation: op1,
+        currentSource: src, currentAccountGen: session.generation,
+        pinnedUserId: "u1", firstAssistantId: "a1", tailRowId: "a1", tailRowRole: "assistant",
+        turnAssistantIds: ["a1"], evidenceProvider: evidenceBook.provider, persist: persistToDisk
+      ))
+
+      // Duplicate IDs in page probe are rejected before send:
+      try check(GroupSession.PendingTurnLedger.sanitizePageOrderIds(["hQ", "hA", "hQ"]) == nil)
+
+      // Turn 2 attempt 0 probes partial [hQ, hA, u1] -> sendJs returns retry_soon -> revokeExplicitlyUnsubmitted:
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "side_order", jobId: "job_o2", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: ["hQ", "hA", "u1"], knownEmptyThread: false,
+        sendSource: src, persist: persistToDisk
+      ))
+      try check(ledger.revokeExplicitlyUnsubmitted(slot: slot, formalThreadId: "side_order", jobId: "job_o2", attemptSeq: 0, persist: persistToDisk))
+
+      // Turn 2 attempt 1 re-probes restored [hQ, hA, u1, a1], persists before input, then script return is dropped:
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "side_order", jobId: "job_o2", attemptSeq: 1,
+        sessionGen: session.generation, baselineIds: ["hQ", "hA", "u1", "a1"], knownEmptyThread: false,
+        sendSource: src, persist: persistToDisk
+      ))
+      ledger.markAttemptDeliveryUnknown(slot: slot, jobId: "job_o2", attemptSeq: 1)
+
+      // Assert disk snapshot equals EXACT ["hQ", "hA", "u1", "a1"] with attemptSeq == 1:
+      let loaded = StorePersistence.load(from: storeFileUrl)
+      let diskRec = loaded.groupThreadLedger.threads.first { $0.threadId == "side_order" }
+      try check(diskRec?.pendingAttempt?.attemptSeq == 1)
+      try check(diskRec?.pendingAttempt?.baselineIds == ["hQ", "hA", "u1", "a1"])
+
+      // Also verify post-submit receipt save failure keeps pre-send pendingAttempt unsettled:
+      try check(!ledger.updateFormalSubmittedBaseline(
+        slot: slot, formalThreadId: "side_order", jobId: "job_o2", attemptSeq: 1,
+        baselineIds: ["hQ", "hA", "u1", "a1"], persist: { _ in false }
+      ))
+      try check(ledger.threadState(accountId: "acc1", threadId: "side_order")?.pendingAttempt?.baselineIds == ["hQ", "hA", "u1", "a1"])
+    }
+
+    test("Review #6548950242 Rule 3b: multi-row contiguous assistant chain [u1, a1, a2] blocks [u1, a1], [u1, a1, x], and cross-question [u1, a1, u2, a2], while advancing cleanly on [u1, a1, a2, a3]") {
+      var ledger = GroupSession.PendingTurnLedger()
+      let session = GroupSession()
+      let evidenceBook = GroupSession.MockSiteEvidenceBook()
+      let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gChain", topicEpoch: 0)
+      let src = session.source(view: view, document: UUID())
+
+      let op1 = GroupSession.SubmitOperationKey(
+        accountId: "acc1", groupId: "gChain", topicEpoch: 0,
+        sessionGen: session.generation, jobId: "job_c1", attemptSeq: 0
+      )
+      evidenceBook.recordSubmission(operation: op1, formalThreadId: "side_chain", userId: "u1")
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "side_chain", jobId: "job_c1", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: [], knownEmptyThread: false,
+        sendSource: src, persist: { _ in true }
+      ))
+      try check(ledger.notePollConfirmed(
+        slot: slot, formalThreadId: "side_chain", operation: op1,
+        currentSource: src, currentAccountGen: session.generation,
+        pinnedUserId: "u1", firstAssistantId: "a1", tailRowId: "a2", tailRowRole: "assistant",
+        turnAssistantIds: ["a1", "a2"], evidenceProvider: evidenceBook.provider
+      ))
+      guard let b2 = ledger.confirmedTurn(forSlot: slot, formalThreadId: "side_chain", jobId: "job_c1") else {
+        throw Failure(line: #line)
+      }
+      try check(b2.assistantChainIds == ["a1", "a2"] && b2.tailId == "a2")
+
+      // Shrinking to [u1, a1] or mutating tail to [u1, a1, x] MUST be rejected and preserve tailId == "a2":
+      try check(!ledger.notePollConfirmed(
+        slot: slot, formalThreadId: "side_chain", operation: op1,
+        currentSource: src, currentAccountGen: session.generation,
+        pinnedUserId: "u1", firstAssistantId: "a1", tailRowId: "a1", tailRowRole: "assistant",
+        turnAssistantIds: ["a1"], evidenceProvider: evidenceBook.provider
+      ))
+      try check(!ledger.notePollConfirmed(
+        slot: slot, formalThreadId: "side_chain", operation: op1,
+        currentSource: src, currentAccountGen: session.generation,
+        pinnedUserId: "u1", firstAssistantId: "a1", tailRowId: "x", tailRowRole: "assistant",
+        turnAssistantIds: ["a1", "x"], evidenceProvider: evidenceBook.provider
+      ))
+      try check(ledger.confirmedTurn(forSlot: slot, formalThreadId: "side_chain", jobId: "job_c1")?.tailId == "a2")
+
+      // Cross-question [u1, a1, u2, a2] MUST fail pre-send DOM validation even though [u1, a1, a2] is a whole-page subsequence:
+      typealias Row = GroupSession.PendingTurnLedger.DomRow
+      try check(!GroupSession.PendingTurnLedger.validatePreSendDomHistory(
+        rows: [Row(id: "u1", role: "user"), Row(id: "a1", role: "assistant"), Row(id: "u2", role: "user"), Row(id: "a2", role: "assistant")],
+        requiredBoundary: b2,
+        allowKnownEmpty: false
+      ))
+      // Restored contiguous [u1, a1, a2] passes pre-send DOM validation:
+      try check(GroupSession.PendingTurnLedger.validatePreSendDomHistory(
+        rows: [Row(id: "u1", role: "user"), Row(id: "a1", role: "assistant"), Row(id: "a2", role: "assistant")],
+        requiredBoundary: b2,
+        allowKnownEmpty: false
+      ))
+
+      // Monotonic append [u1, a1, a2, a3] advances confirmed tail to a3:
+      try check(ledger.notePollConfirmed(
+        slot: slot, formalThreadId: "side_chain", operation: op1,
+        currentSource: src, currentAccountGen: session.generation,
+        pinnedUserId: "u1", firstAssistantId: "a1", tailRowId: "a3", tailRowRole: "assistant",
+        turnAssistantIds: ["a1", "a2", "a3"], evidenceProvider: evidenceBook.provider
+      ))
+      try check(ledger.confirmedTurn(forSlot: slot, formalThreadId: "side_chain", jobId: "job_c1")?.assistantChainIds == ["a1", "a2", "a3"])
     }
 
     print("GroupSession: \(total - failed)/\(total) passed")

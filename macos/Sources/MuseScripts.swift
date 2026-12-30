@@ -2591,8 +2591,8 @@ enum MuseScripts {
 """#.replacingOccurrences(of: "__PAYLOAD__", with: payloadJson)
   }
 
-  static func buildGroupSendJs(adapter: SiteAdapterConfig, jobId: String, promptText: String, attachments: [GroupChatAttachment] = [], recoverOnly: Bool = false, recoverLastText: String = "", strictGuard: Bool = false, expectedPath: String = "", sessionGen: Int = 0, baselineMessageIdsOverride: [String]? = nil, confirmedNewThreadPath: String = "", priorRowId: String = "", priorRowRole: String = "", requiredBaselineIds: [String] = [], recoverPinnedUserId: String = "", recoverFirstAssistantId: String = "", recoverTailRowId: String = "", recoverTailRowRole: String = "") -> String {
-    let payloadJson = "{\"adapter\":\(jsonString(adapter)),\"jobId\":\(jsonString(jobId)),\"promptText\":\(jsonString(promptText)),\"attachments\":\(jsonString(attachments)),\"recoverOnly\":\(recoverOnly ? "true" : "false"),\"recoverLastText\":\(jsonString(recoverLastText)),\"strictGuard\":\(strictGuard ? "true" : "false"),\"expectedPath\":\(jsonString(expectedPath)),\"sessionGen\":\(sessionGen),\"baselineMessageIdsOverride\":\(baselineMessageIdsOverride.map { jsonString($0) } ?? "null"),\"confirmedNewThreadPath\":\(jsonString(confirmedNewThreadPath)),\"priorRow\":{\"id\":\(jsonString(priorRowId)),\"role\":\(jsonString(priorRowRole))},\"requiredBaselineIds\":\(jsonString(requiredBaselineIds)),\"recoverTurn\":{\"userId\":\(jsonString(recoverPinnedUserId)),\"firstAssistantId\":\(jsonString(recoverFirstAssistantId)),\"tailId\":\(jsonString(recoverTailRowId)),\"tailRole\":\(jsonString(recoverTailRowRole))}}"
+  static func buildGroupSendJs(adapter: SiteAdapterConfig, jobId: String, promptText: String, attachments: [GroupChatAttachment] = [], recoverOnly: Bool = false, recoverLastText: String = "", strictGuard: Bool = false, expectedPath: String = "", sessionGen: Int = 0, baselineMessageIdsOverride: [String]? = nil, confirmedNewThreadPath: String = "", priorRowId: String = "", priorRowRole: String = "", requiredBaselineIds: [String] = [], recoverPinnedUserId: String = "", recoverFirstAssistantId: String = "", recoverTailRowId: String = "", recoverTailRowRole: String = "", recoverAssistantIds: [String] = []) -> String {
+    let payloadJson = "{\"adapter\":\(jsonString(adapter)),\"jobId\":\(jsonString(jobId)),\"promptText\":\(jsonString(promptText)),\"attachments\":\(jsonString(attachments)),\"recoverOnly\":\(recoverOnly ? "true" : "false"),\"recoverLastText\":\(jsonString(recoverLastText)),\"strictGuard\":\(strictGuard ? "true" : "false"),\"expectedPath\":\(jsonString(expectedPath)),\"sessionGen\":\(sessionGen),\"baselineMessageIdsOverride\":\(baselineMessageIdsOverride.map { jsonString($0) } ?? "null"),\"confirmedNewThreadPath\":\(jsonString(confirmedNewThreadPath)),\"priorRow\":{\"id\":\(jsonString(priorRowId)),\"role\":\(jsonString(priorRowRole))},\"requiredBaselineIds\":\(jsonString(requiredBaselineIds)),\"recoverTurn\":{\"userId\":\(jsonString(recoverPinnedUserId)),\"firstAssistantId\":\(jsonString(recoverFirstAssistantId)),\"tailId\":\(jsonString(recoverTailRowId)),\"tailRole\":\(jsonString(recoverTailRowRole)),\"assistantIds\":\(jsonString(recoverAssistantIds))}}"
     return #"""
     (() => {
       let mayHaveTouchedPage = false;
@@ -2895,14 +2895,16 @@ enum MuseScripts {
         };
         const baselineStatusBusyCount = countStatusBusyWords();
         let baselineTailEl = null;
+        let baselineHasDuplicateIds = false;
         const baselineMessageIds = (() => {
           const ids = []; const seen = new Set();
           try {
             const sel = strictGuard ? '[data-message-id], [data-message-role]' : '[data-message-id][data-message-role]';
             for (const el of getSearchRoot().querySelectorAll(sel)) {
               if (strictGuard && !recoverOnly) baselineTailEl = el;
-              const id = el.getAttribute('data-message-id');
-              if (!id || seen.has(id)) continue;
+              const id = (el.getAttribute('data-message-id') || '').trim();
+              if (!id) continue;
+              if (seen.has(id)) { baselineHasDuplicateIds = true; continue; }
               seen.add(id); ids.push(id);
             }
           } catch (_) {}
@@ -3012,11 +3014,17 @@ enum MuseScripts {
           const recFirstAsstId = String(recTurn.firstAssistantId || '').trim();
           const recTailId = String(recTurn.tailId || '').trim();
           const recTailRole = String(recTurn.tailRole || '').trim().toLowerCase();
+          const recAsstIds = Array.isArray(recTurn.assistantIds)
+            ? recTurn.assistantIds.map((x) => String(x || '').trim()).filter(Boolean)
+            : [];
           let recoveredPinId = '';
           let recoveredPinEl = null;
           let recoveredAsstRows = [];
 
-          if (strictGuard && recUserId) {
+          if (strictGuard && __args.recoverTurn !== undefined) {
+            if (!recUserId) {
+              return failRecover('recover_hydrating', '独立提交证据尚未确认本轮用户行');
+            }
             const rows = Array.from(getSearchRoot().querySelectorAll('[data-message-id], [data-message-role]'));
             const seenIds = new Set();
             for (const el of rows) {
@@ -3029,7 +3037,8 @@ enum MuseScripts {
               : [];
             if (baseOverride.includes(recUserId) ||
                 (recFirstAsstId && baseOverride.includes(recFirstAsstId)) ||
-                (recTailId && recTailId !== recUserId && baseOverride.includes(recTailId))) {
+                (recTailId && recTailId !== recUserId && baseOverride.includes(recTailId)) ||
+                recAsstIds.some((aid) => baseOverride.includes(aid))) {
               return failRecover('recover_id_conflict', '重载恢复锚点与历史基线冲突');
             }
             let prevBasePos = -1;
@@ -3042,22 +3051,22 @@ enum MuseScripts {
             if (prevBasePos >= 0 && rows.slice(prevBasePos + 1).some((el) => baseOverride.includes((el.getAttribute('data-message-id') || '').trim()))) {
               return failRecover('recover_id_mismatch', '历史基线在恢复锚点后重复出现');
             }
-            let uPos = -1;
-            for (let i = prevBasePos + 1; i < rows.length; i++) {
-              const el = rows[i];
-              const rRole = (el.getAttribute('data-message-role') || '').trim().toLowerCase();
-              const rId = (el.getAttribute('data-message-id') || '').trim();
-              if (rRole === 'assistant') {
-                if (rId === recUserId || (recFirstAsstId && rId === recFirstAsstId) || (recTailId && rId === recTailId)) {
-                  return failRecover('recover_id_mismatch', '已确认助手行顺序位于用户行之前');
-                }
-                continue;
-              }
-              uPos = i;
-              break;
-            }
+            const uPos = rows.findIndex((el) => (el.getAttribute('data-message-id') || '').trim() === recUserId);
             if (uPos < 0) {
-              return failRecover('recover_hydrating', '本轮已确认用户行尚未渲染');
+              const hasOtherPostBaseUser = rows.slice(prevBasePos + 1).some(
+                (el) => (el.getAttribute('data-message-role') || '').trim().toLowerCase() === 'user'
+              );
+              return failRecover(hasOtherPostBaseUser ? 'recover_id_mismatch' : 'recover_hydrating', '本轮已确认用户行尚未渲染');
+            }
+            if (uPos <= prevBasePos) {
+              return failRecover('recover_id_mismatch', '重载后用户行顺序位于历史基线之前');
+            }
+            const knownAsstSet = new Set([recFirstAsstId, ...recAsstIds, recTailRole === 'assistant' ? recTailId : ''].filter(Boolean));
+            for (let i = 0; i < uPos; i++) {
+              const rId = (rows[i].getAttribute('data-message-id') || '').trim();
+              if (rId && knownAsstSet.has(rId)) {
+                return failRecover('recover_id_mismatch', '已确认助手行顺序位于用户行之前');
+              }
             }
             const uEl = rows[uPos];
             const uRole = (uEl.getAttribute('data-message-role') || '').trim().toLowerCase();
@@ -3084,86 +3093,31 @@ enum MuseScripts {
               if (wantFirst && turnAsst[0].id !== wantFirst) {
                 return failRecover('recover_id_mismatch', '重载后首条助手行 ID 已变更');
               }
-              if (recTailId && !turnAsst.some((x) => x.id === recTailId)) {
-                return failRecover('recover_id_mismatch', '重载后已确认助手尾行缺失');
+              const expectedChain = [];
+              for (const cid of [wantFirst, ...recAsstIds, recTailId]) {
+                if (cid && cid !== recUserId && !expectedChain.includes(cid)) expectedChain.push(cid);
+              }
+              let prevChainPos = -1;
+              let chainOk = true;
+              for (const cid of expectedChain) {
+                const pos = turnAsst.findIndex((x) => x.id === cid);
+                if (pos < 0 || pos <= prevChainPos) { chainOk = false; break; }
+                prevChainPos = pos;
+              }
+              if (!chainOk) {
+                const isHydratingPrefix = turnAsst.every((x) => expectedChain.includes(x.id)) && turnAsst.length < expectedChain.length;
+                return failRecover(isHydratingPrefix ? 'recover_hydrating' : 'recover_id_mismatch', '重载后已确认助手尾行缺失或已变更');
               }
             }
             recoveredPinId = recUserId;
             recoveredPinEl = uEl;
             recoveredAsstRows = turnAsst;
           } else {
-            // v6.4 navigate-recovery fallback when no user row ID was confirmed prior to reload:
-            let unconfirmedRecoverStatus = 'recover_anchor_not_found';
-            const hasStrictPostBaselineUserRow = () => {
-              if (!Array.isArray(__args.baselineMessageIdsOverride)) {
-                return Boolean(promptNeedle && baselineNeedleCount >= 1 && promptHead && baselineHeadCount >= 1);
-              }
-              const baseOverride = __args.baselineMessageIdsOverride.map((x) => String(x || '').trim()).filter(Boolean);
-              const rows = Array.from(getSearchRoot().querySelectorAll('[data-message-id], [data-message-role]'));
-              if (rows.length === 0 && baseOverride.length === 0) {
-                return Boolean(promptNeedle && baselineNeedleCount >= 1 && promptHead && baselineHeadCount >= 1);
-              }
-              const seenIds = new Set();
-              for (const el of rows) {
-                const id = (el.getAttribute('data-message-id') || '').trim();
-                if (id && seenIds.has(id)) {
-                  unconfirmedRecoverStatus = 'recover_id_conflict';
-                  return false;
-                }
-                if (id) seenIds.add(id);
-              }
-              let prevBasePos = -1;
-              for (const bid of baseOverride) {
-                const pos = rows.findIndex((el) => (el.getAttribute('data-message-id') || '').trim() === bid);
-                if (pos < 0) {
-                  unconfirmedRecoverStatus = 'recover_hydrating';
-                  return false;
-                }
-                if (pos <= prevBasePos) {
-                  unconfirmedRecoverStatus = 'recover_id_mismatch';
-                  return false;
-                }
-                prevBasePos = pos;
-              }
-              if (prevBasePos >= 0 && rows.slice(prevBasePos + 1).some((el) => baseOverride.includes((el.getAttribute('data-message-id') || '').trim()))) {
-                unconfirmedRecoverStatus = 'recover_id_mismatch';
-                return false;
-              }
-              const startIdx = prevBasePos + 1;
-              const promptNorm = normWs(promptText);
-              if (!promptNorm) return false;
-              for (let i = startIdx; i < rows.length; i++) {
-                const el = rows[i];
-                const rRole = (el.getAttribute('data-message-role') || '').trim().toLowerCase();
-                if (rRole === 'assistant') continue;
-                const rId = (el.getAttribute('data-message-id') || '').trim();
-                if (rRole !== 'user' || !rId || baseOverride.includes(rId)) return false;
-                const paras = Array.from(el.querySelectorAll('p'));
-                const body = paras.length ? paras.map(getNodeText).join(' ') : getNodeText(el);
-                if (normWs(body) !== promptNorm) return false;
-                recoveredPinId = rId;
-                recoveredPinEl = el;
-                const turnAsst = [];
-                for (let k = i + 1; k < rows.length; k++) {
-                  const aEl = rows[k];
-                  const aRole = (aEl.getAttribute('data-message-role') || '').trim().toLowerCase();
-                  const aId = (aEl.getAttribute('data-message-id') || '').trim();
-                  if (aRole === 'user') break;
-                  if (aRole !== 'assistant' || !aId || baseOverride.includes(aId)) break;
-                  turnAsst.push({ id: aId, el: aEl });
-                }
-                recoveredAsstRows = turnAsst;
-                return true;
-              }
-              return false;
-            };
-            const recoverAnchorInDom = strictGuard
-              ? (preserveExistingJob || hasStrictPostBaselineUserRow())
-              : (preserveExistingJob
-                  || baselineMarkerCount >= 1
-                  || (promptNeedle && baselineNeedleCount >= 1 && promptHead && baselineHeadCount >= 1));
+            const recoverAnchorInDom = preserveExistingJob
+              || (!strictGuard && baselineMarkerCount >= 1)
+              || (promptNeedle && baselineNeedleCount >= 1 && promptHead && baselineHeadCount >= 1);
             if (!recoverAnchorInDom) {
-              return failRecover(strictGuard ? unconfirmedRecoverStatus : 'recover_anchor_not_found', '導回後未確認本輪 prompt anchor');
+              return failRecover('recover_anchor_not_found', '導回後未確認本輪 prompt anchor');
             }
           }
           if (!preserveExistingJob) {
@@ -3192,12 +3146,15 @@ enum MuseScripts {
           }
           if (recoveredPinId) {
             jobRec.pinnedUserId = recoveredPinId;
+            jobRec.verifiedUserId = recoveredPinId;
             jobRec.pinnedUserEl = recoveredPinEl;
             if (recoveredAsstRows.length > 0) {
               jobRec.firstAssistantId = recoveredAsstRows[0].id;
               jobRec.confirmedTail = { id: recoveredAsstRows[recoveredAsstRows.length - 1].id, role: 'assistant' };
+              jobRec.confirmedAssistantIds = recoveredAsstRows.map((x) => x.id);
             } else if (!jobRec.confirmedTail) {
               jobRec.confirmedTail = { id: recoveredPinId, role: 'user' };
+              jobRec.confirmedAssistantIds = [];
             }
           }
           if (strictGuard) jobRec.submitted = true;
@@ -3210,7 +3167,8 @@ enum MuseScripts {
             pinnedRowId: jobRec.pinnedUserId || '',
             firstAssistantId: jobRec.firstAssistantId || '',
             tailRowId: jobRec.confirmedTail ? jobRec.confirmedTail.id : '',
-            tailRowRole: jobRec.confirmedTail ? jobRec.confirmedTail.role : ''
+            tailRowRole: jobRec.confirmedTail ? jobRec.confirmedTail.role : '',
+            turnAssistantIds: Array.isArray(jobRec.confirmedAssistantIds) ? jobRec.confirmedAssistantIds : []
           });
         }
 
@@ -3225,12 +3183,17 @@ enum MuseScripts {
           if (!composer.isConnected) return 'composer_gone';
           return '';
         };
+        if (strictGuard && baselineHasDuplicateIds) {
+          try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
+          delete window.__museGroupJobs[jobId];
+          return JSON.stringify({ ok: false, status: 'retry_soon', error: '会话历史存在重复消息 ID，等待页面稳定后再发送' });
+        }
         if (strictGuard && threadIdOf(expectedPath || '') && baselineMessageIds.length === 0 && !(__args.confirmedNewThreadPath && routeMatches(__args.confirmedNewThreadPath, expectedPath) && routeMatches(__args.confirmedNewThreadPath, location.pathname || ''))) {
           try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
           delete window.__museGroupJobs[jobId];
           return JSON.stringify({ ok: false, status: 'retry_soon', error: '已绑定会话历史尚未加载，等待历史行出现后再发送' });
         }
-        const requiredBaselineIds = Array.isArray(__args.requiredBaselineIds) ? __args.requiredBaselineIds.filter(Boolean) : [];
+        const requiredBaselineIds = Array.isArray(__args.requiredBaselineIds) ? __args.requiredBaselineIds.map((x) => String(x || '').trim()).filter(Boolean) : [];
         if (strictGuard && requiredBaselineIds.length > 0) {
           let prevReqPos = -1;
           let baselineOrderOk = true;
@@ -3239,13 +3202,46 @@ enum MuseScripts {
             if (p < 0 || p <= prevReqPos) { baselineOrderOk = false; break; }
             prevReqPos = p;
           }
+          if (baselineOrderOk) {
+            const domRows = Array.from(getSearchRoot().querySelectorAll('[data-message-id], [data-message-role]'));
+            const reqUserId = requiredBaselineIds[0];
+            const reqUserPos = domRows.findIndex((el) => (el.getAttribute('data-message-id') || '').trim() === reqUserId);
+            if (reqUserPos < 0 || (domRows[reqUserPos].getAttribute('data-message-role') || '').trim().toLowerCase() !== 'user') {
+              baselineOrderOk = false;
+            } else {
+              const reqTurnAsstIds = [];
+              for (let k = reqUserPos + 1; k < domRows.length; k++) {
+                const rRole = (domRows[k].getAttribute('data-message-role') || '').trim().toLowerCase();
+                const rId = (domRows[k].getAttribute('data-message-id') || '').trim();
+                if (rRole === 'user') break;
+                if (rRole !== 'assistant' || !rId || rId === reqUserId) {
+                  baselineOrderOk = false;
+                  break;
+                }
+                reqTurnAsstIds.push(rId);
+              }
+              if (baselineOrderOk && requiredBaselineIds.length > 1) {
+                const reqAsstIds = requiredBaselineIds.slice(1);
+                if (reqTurnAsstIds.length === 0 || reqTurnAsstIds[0] !== reqAsstIds[0]) {
+                  baselineOrderOk = false;
+                } else {
+                  let prevAsstPos = -1;
+                  for (const aid of reqAsstIds) {
+                    const ap = reqTurnAsstIds.indexOf(aid);
+                    if (ap < 0 || ap <= prevAsstPos) { baselineOrderOk = false; break; }
+                    prevAsstPos = ap;
+                  }
+                }
+              }
+            }
+          }
           if (!baselineOrderOk) {
             try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
             delete window.__museGroupJobs[jobId];
-            return JSON.stringify({ ok: false, status: 'retry_soon', error: '上次已确认消息边界尚未完整进入基线，等待历史到齐后再发送' });
+            return JSON.stringify({ ok: false, status: 'retry_soon', error: '上次已确认消息边界尚未完整进入连续基线，等待历史到齐后再发送' });
           }
         }
-        if (strictGuard && __args.priorRow && __args.priorRow.id && (!baselineMessageIds.includes(__args.priorRow.id) || (__args.priorRow.role && !Array.from((document.querySelector('main') || document).querySelectorAll('[data-message-id]')).some(el => el.getAttribute('data-message-id') === __args.priorRow.id && (el.getAttribute('data-message-role') || '').toLowerCase() === __args.priorRow.role)))) {
+        if (strictGuard && __args.priorRow && __args.priorRow.id && (!baselineMessageIds.includes(__args.priorRow.id) || (__args.priorRow.role && !Array.from(getSearchRoot().querySelectorAll('[data-message-id], [data-message-role]')).some(el => (el.getAttribute('data-message-id') || '').trim() === __args.priorRow.id && (el.getAttribute('data-message-role') || '').toLowerCase() === __args.priorRow.role)))) {
           try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
           delete window.__museGroupJobs[jobId];
           return JSON.stringify({ ok: false, status: 'retry_soon', error: '上次已确认尾行尚未出现，等待历史到齐后再发送' });
@@ -3460,9 +3456,10 @@ enum MuseScripts {
     baselineMessageIds: [String],
     knownEmptyThread: Bool,
     sameDocumentSource: Bool,
-    exclusiveLeaseIntact: Bool = true
+    exclusiveLeaseIntact: Bool = true,
+    verifiedUserId: String = ""
   ) -> String {
-    let payloadJson = "{\"jobId\":\(jsonString(jobId)),\"expectedPath\":\(jsonString(expectedPath)),\"sessionGen\":\(sessionGen),\"baselineMessageIds\":\(jsonString(baselineMessageIds)),\"knownEmptyThread\":\(knownEmptyThread ? "true" : "false"),\"sameDocumentSource\":\(sameDocumentSource ? "true" : "false"),\"exclusiveLeaseIntact\":\(exclusiveLeaseIntact ? "true" : "false")}"
+    let payloadJson = "{\"jobId\":\(jsonString(jobId)),\"expectedPath\":\(jsonString(expectedPath)),\"sessionGen\":\(sessionGen),\"baselineMessageIds\":\(jsonString(baselineMessageIds)),\"knownEmptyThread\":\(knownEmptyThread ? "true" : "false"),\"sameDocumentSource\":\(sameDocumentSource ? "true" : "false"),\"exclusiveLeaseIntact\":\(exclusiveLeaseIntact ? "true" : "false"),\"verifiedUserId\":\(jsonString(verifiedUserId))}"
     return #"""
     (() => {
       try {
@@ -3582,44 +3579,63 @@ enum MuseScripts {
           return JSON.stringify({ ok: true, status: 'unsettled', currentThreadId: curThreadId });
         }
 
-        for (let i = start; i < rows.length; i++) {
-          const r = rows[i];
-          if (r.role === 'assistant') continue;
-          if (r.role !== 'user' || !r.id || baseSet.has(r.id)) {
-            return JSON.stringify({ ok: true, status: 'unsettled', currentThreadId: curThreadId });
-          }
-          if (cfg.sameDocumentSource === true && oldJob && oldJob.baselineDomEls && oldJob.baselineDomEls.has(r.el)) {
-            return JSON.stringify({ ok: true, status: 'unsettled', currentThreadId: curThreadId });
-          }
-          if (cfg.sameDocumentSource === true && oldJob && oldJob.pinnedUserId && r.id !== oldJob.pinnedUserId) {
-            return JSON.stringify({ ok: true, status: 'unsettled', currentThreadId: curThreadId });
-          }
-          let firstAsstId = '';
-          let tailId = r.id;
-          let tailRole = 'user';
-          for (let j = i + 1; j < rows.length; j++) {
-            const ar = rows[j];
-            if (ar.role !== 'assistant' || !ar.id || baseSet.has(ar.id)) {
-              return JSON.stringify({ ok: true, status: 'unsettled', currentThreadId: curThreadId });
-            }
-            if (cfg.sameDocumentSource === true && oldJob && oldJob.baselineDomEls && oldJob.baselineDomEls.has(ar.el)) {
-              return JSON.stringify({ ok: true, status: 'unsettled', currentThreadId: curThreadId });
-            }
-            if (!firstAsstId) firstAsstId = ar.id;
-            tailId = ar.id;
-            tailRole = 'assistant';
-          }
-          return JSON.stringify({
-            ok: true,
-            status: 'confirmed_in_dom',
-            confirmedUserId: r.id,
-            firstAssistantId: firstAsstId,
-            tailRowId: tailId,
-            tailRowRole: tailRole,
-            currentThreadId: curThreadId
-          });
+        // Session ID only proves which side chat is open, never which submission rendered a row.
+        // Without an independently verified user row ID for this exact operation, keep unsettled.
+        const wantUserId = String(cfg.verifiedUserId || '').trim();
+        if (!wantUserId || baseSet.has(wantUserId)) {
+          return JSON.stringify({ ok: true, status: 'unsettled', reason: 'submission_evidence_unverified', currentThreadId: curThreadId });
         }
-        return JSON.stringify({ ok: true, status: 'unsettled', currentThreadId: curThreadId });
+        const uIdx = rows.findIndex((r) => r.id === wantUserId);
+        if (uIdx < start) {
+          return JSON.stringify({ ok: true, status: 'unsettled', currentThreadId: curThreadId });
+        }
+        const r = rows[uIdx];
+        if (r.role !== 'user' || !r.id) {
+          return JSON.stringify({ ok: true, status: 'unsettled', currentThreadId: curThreadId });
+        }
+        if (cfg.sameDocumentSource === true && oldJob && oldJob.baselineDomEls && oldJob.baselineDomEls.has(r.el)) {
+          return JSON.stringify({ ok: true, status: 'unsettled', currentThreadId: curThreadId });
+        }
+        if (cfg.sameDocumentSource === true && oldJob && oldJob.pinnedUserId && r.id !== oldJob.pinnedUserId) {
+          return JSON.stringify({ ok: true, status: 'unsettled', currentThreadId: curThreadId });
+        }
+        const extractRowText = (node) => {
+          try {
+            const paras = typeof node.querySelectorAll === 'function' ? Array.from(node.querySelectorAll('p')) : [];
+            const raw = paras.length
+              ? paras.map((p) => String(p.innerText || p.textContent || '').trim()).filter(Boolean).join(' ')
+              : String(node.innerText || node.textContent || '');
+            return raw.replace(/\s+/g, ' ').trim();
+          } catch (_) {
+            return '';
+          }
+        };
+        const turnAssistantIds = [];
+        for (let j = uIdx + 1; j < rows.length; j++) {
+          const ar = rows[j];
+          if (ar.role === 'user') break;
+          if (ar.role !== 'assistant' || !ar.id || baseSet.has(ar.id) || ar.id === r.id) {
+            return JSON.stringify({ ok: true, status: 'unsettled', currentThreadId: curThreadId });
+          }
+          if (cfg.sameDocumentSource === true && oldJob && oldJob.baselineDomEls && oldJob.baselineDomEls.has(ar.el)) {
+            return JSON.stringify({ ok: true, status: 'unsettled', currentThreadId: curThreadId });
+          }
+          turnAssistantIds.push(ar.id);
+        }
+        const firstAsstId = turnAssistantIds.length > 0 ? turnAssistantIds[0] : '';
+        const tailId = turnAssistantIds.length > 0 ? turnAssistantIds[turnAssistantIds.length - 1] : r.id;
+        const tailRole = turnAssistantIds.length > 0 ? 'assistant' : 'user';
+        return JSON.stringify({
+          ok: true,
+          status: 'confirmed_in_dom',
+          confirmedUserId: r.id,
+          observedUserText: extractRowText(r.el),
+          firstAssistantId: firstAsstId,
+          tailRowId: tailId,
+          tailRowRole: tailRole,
+          turnAssistantIds: turnAssistantIds,
+          currentThreadId: curThreadId
+        });
       } catch (_) {
         return JSON.stringify({ ok: false, status: 'error' });
       }
@@ -3756,13 +3772,25 @@ enum MuseScripts {
             const ids = rows.map(id).filter(Boolean);
             if (new Set(ids).size !== ids.length) return { state: 'ambiguous', tail: null };
             const base = job.baselineMessageIds;
-            if (!job.pinnedUserId || base.includes(job.pinnedUserId)) {
+            if (!job.pinnedUserId || base.includes(job.pinnedUserId) || (job.verifiedUserId && job.verifiedUserId !== job.pinnedUserId)) {
               return { state: 'unavailable', tail: null };
             }
             const pin = rows.findIndex(el => id(el) === job.pinnedUserId);
-            if (base.length || job.baselineTailEl) {
-              const lastBaseId = base.length ? base[base.length - 1] : '';
-              const prior = rows.findIndex(el => (lastBaseId && id(el) === lastBaseId) || (job.baselineTailEl && el === job.baselineTailEl));
+            if (base.length > 0) {
+              let prevBasePos = -1;
+              for (let bi = 0; bi < base.length; bi++) {
+                let bp = rows.findIndex(el => id(el) === base[bi]);
+                if (bp < 0 && bi === base.length - 1 && base.length === 1 && job.baselineTailEl) {
+                  bp = rows.findIndex(el => el === job.baselineTailEl);
+                }
+                if (bp < 0 || bp <= prevBasePos || bp >= pin) return { state: 'unavailable', tail: null };
+                prevBasePos = bp;
+              }
+              if (rows.slice(prevBasePos + 1).some(el => base.includes(id(el)))) {
+                return { state: 'unavailable', tail: null };
+              }
+            } else if (job.baselineTailEl) {
+              const prior = rows.findIndex(el => el === job.baselineTailEl);
               if (prior < 0 || prior >= pin) return { state: 'unavailable', tail: null };
             }
             if (pin < 0 || role(rows[pin]) !== 'user' || rows[pin] !== job.pinnedUserEl ||
@@ -3788,6 +3816,14 @@ enum MuseScripts {
             }
             if (job.confirmedTail?.role !== 'assistant' || !job.confirmedTail.id) {
               return { state: 'awaiting_tail_confirm', tail: null };
+            }
+            if (Array.isArray(job.confirmedAssistantIds) && job.confirmedAssistantIds.length > 0) {
+              let prevChainPos = -1;
+              for (const cid of job.confirmedAssistantIds) {
+                const cp = afterPin.findIndex(el => id(el) === cid);
+                if (cp < 0 || cp <= prevChainPos) return { state: 'unavailable', tail: null };
+                prevChainPos = cp;
+              }
             }
             const tail = rows[rows.length - 1];
             if (id(tail) !== job.confirmedTail.id) {
@@ -4088,9 +4124,9 @@ enum MuseScripts {
 """#.replacingOccurrences(of: "__URL__", with: urlJson)
   }
 
-  static func buildGroupPollJs(adapter: SiteAdapterConfig, jobId: String, memberAlias: String = "", boundThreadUrl: String? = nil, expectedNewThread: Bool = false) -> String {
+  static func buildGroupPollJs(adapter: SiteAdapterConfig, jobId: String, memberAlias: String = "", boundThreadUrl: String? = nil, expectedNewThread: Bool = false, verifiedUserId: String = "") -> String {
     let boundJson = boundThreadUrl.map { jsonString($0) } ?? "null"
-    let payloadJson = "{\"adapter\":\(jsonString(adapter)),\"jobId\":\(jsonString(jobId)),\"memberAlias\":\(jsonString(memberAlias)),\"boundThreadUrl\":\(boundJson),\"expectedNewThread\":\(expectedNewThread ? "true" : "false")}"
+    let payloadJson = "{\"adapter\":\(jsonString(adapter)),\"jobId\":\(jsonString(jobId)),\"memberAlias\":\(jsonString(memberAlias)),\"boundThreadUrl\":\(boundJson),\"expectedNewThread\":\(expectedNewThread ? "true" : "false"),\"verifiedUserId\":\(jsonString(verifiedUserId))}"
     return #"""
     (() => {
       try {
@@ -4098,6 +4134,7 @@ enum MuseScripts {
         const adapter = __args.adapter;
         const jobId = __args.jobId;
         const memberAlias = (__args.memberAlias || '').trim();
+        const verifiedUserId = String(__args.verifiedUserId || '').trim();
         const job = window.__museGroupJobs && window.__museGroupJobs[jobId];
         if (!job) return JSON.stringify({ state: 'error', jobMissing: true, text: '', error: '页面已刷新或任务上下文已丢失' });
 
@@ -4232,7 +4269,7 @@ enum MuseScripts {
           return (h >>> 0).toString(16);
         };
         const maskThreadId = (id) => id ? (id.slice(0, 4) + '…' + id.slice(-2)) : '';
-        const diagState = { stillUnsent: null, candidateAllowed: null, mismatchReason: '', generating: null, composerHasPrompt: null, anchorEvidence: anchorPreEvidence, userTurnFound: false, newThreadCreated: Boolean(currentThreadId && (!job.startThreadId || currentThreadId !== job.startThreadId)), statusTextKind: 'none', sendStage: 'poll', deliveryEvidence: 'none', pollutionGuard: anchorOverride ? 'anchor_override_no_bound_id' : 'thread_id_lock', candidateSourceThreadIdMasked: '', boundStale: false, captureRejectedReason: '', recoveryStage: 'none', blockedStreamingUpdate: false, assistantTurnPresent: false, sendingStatusMs: 0, lastCandidateProgressMs: 0, tailRowId: '', tailRowRole: '', pinnedRowId: '', firstAssistantId: '', tailVerifyFailed: false, authInvalid: false };
+        const diagState = { stillUnsent: null, candidateAllowed: null, mismatchReason: '', generating: null, composerHasPrompt: null, anchorEvidence: anchorPreEvidence, userTurnFound: false, newThreadCreated: Boolean(currentThreadId && (!job.startThreadId || currentThreadId !== job.startThreadId)), statusTextKind: 'none', sendStage: 'poll', deliveryEvidence: 'none', pollutionGuard: anchorOverride ? 'anchor_override_no_bound_id' : 'thread_id_lock', candidateSourceThreadIdMasked: '', boundStale: false, captureRejectedReason: '', recoveryStage: 'none', blockedStreamingUpdate: false, assistantTurnPresent: false, sendingStatusMs: 0, lastCandidateProgressMs: 0, tailRowId: '', tailRowRole: '', pinnedRowId: '', firstAssistantId: '', turnAssistantIds: [], tailVerifyFailed: false, tailMissingInDom: false, authInvalid: false };
         const makeDiag = (signals, stableMs, anchorConfirmed) => ({
           urlMatch,
           urlMismatch: urlMatch === false,
@@ -4267,7 +4304,10 @@ enum MuseScripts {
           stableMs: Math.round(stableMs || 0),
           authInvalid: Boolean(window.__museGroupSession?.blocked || window.__museAuthCheck && window.__museAuthCheck.status === 'invalid' && (window.__museAuthCheck.failCount || 0) >= 2),
           tailRowId: diagState.tailRowId, tailRowRole: diagState.tailRowRole, pinnedRowId: diagState.pinnedRowId,
-          firstAssistantId: diagState.firstAssistantId, tailVerifyFailed: Boolean(diagState.tailVerifyFailed),
+          firstAssistantId: diagState.firstAssistantId,
+          turnAssistantIds: Array.isArray(diagState.turnAssistantIds) ? diagState.turnAssistantIds : [],
+          tailVerifyFailed: Boolean(diagState.tailVerifyFailed),
+          tailMissingInDom: Boolean(diagState.tailMissingInDom),
           candidateLength: (job.lastText || '').length,
           candidateHash: job.lastText ? hashText(job.lastText) : '',
           sendStage: diagState.sendStage,
@@ -4841,11 +4881,40 @@ enum MuseScripts {
           const base = job.baselineMessageIds;
           if (!Array.isArray(base)) return null;
           let start = 0;
-          if (base.length || job.baselineTailEl) {
-            const tail = base.length ? base[base.length - 1] : '';
-            const pos = messageRows.findIndex(r => (tail && r.id === tail) || (job.baselineTailEl && r.el === job.baselineTailEl));
+          if (base.length > 0) {
+            let prevPos = -1;
+            for (let bi = 0; bi < base.length; bi++) {
+              let p = messageRows.findIndex(r => r.id === base[bi]);
+              if (p < 0 && bi === base.length - 1 && base.length === 1 && job.baselineTailEl) {
+                p = messageRows.findIndex(r => r.el === job.baselineTailEl);
+              }
+              if (p < 0 || p <= prevPos) return null;
+              prevPos = p;
+            }
+            if (messageRows.slice(prevPos + 1).some(r => r.id && base.includes(r.id))) return null;
+            start = prevPos + 1;
+          } else if (job.baselineTailEl) {
+            const pos = messageRows.findIndex(r => r.el === job.baselineTailEl);
             if (pos < 0) return null;
             start = pos + 1;
+          }
+          const wantVerifiedUid = (typeof verifiedUserId === 'string' && verifiedUserId)
+            ? verifiedUserId
+            : (job.verifiedUserId || '');
+          if (wantVerifiedUid) {
+            if (job.pinnedUserId && job.pinnedUserId !== wantVerifiedUid) return null;
+            const pinnedIdx = messageRows.findIndex(r => r.id === wantVerifiedUid);
+            const pinned = pinnedIdx >= start ? messageRows[pinnedIdx] : null;
+            if (!pinned || pinned.role !== 'user' || base.includes(pinned.id) || isBaselineNode(pinned.el)) return null;
+            const pinParas = Array.from(pinned.el.querySelectorAll('p'));
+            const pinBody = pinParas.length ? pinParas.map(getNodeText).join(' ') : getNodeText(pinned.el);
+            const pinBodyNorm = normWs(pinBody);
+            const plainComparable = (s) => Boolean(s) && !/[`*_#~>|\\]|\][(]/.test(s);
+            if (plainComparable(promptNormWs) && plainComparable(pinBodyNorm) && pinBodyNorm !== promptNormWs) return null;
+            job.verifiedUserId = wantVerifiedUid;
+            job.pinnedUserId = pinned.id;
+            job.pinnedUserEl = pinned.el;
+            return pinned;
           }
           if (job.pinnedUserId) {
             const pinnedIdx = messageRows.findIndex(r => r.id === job.pinnedUserId);
@@ -5023,12 +5092,31 @@ enum MuseScripts {
         // unsent prompt produces no fresh candidate.
         if (candidateAllowed && job.strictGuard && newUserRow) {
           const turnAsst = [];
+          let turnAsstInvalid = false;
           for (let i = messageRows.indexOf(newUserRow) + 1; i < messageRows.length; i++) {
             if (messageRows[i].role === 'user') break;
-            if (messageRows[i].role !== 'assistant' || !messageRows[i].id || (job.baselineMessageIds || []).includes(messageRows[i].id)) break;
+            if (messageRows[i].role !== 'assistant' || !messageRows[i].id || (job.baselineMessageIds || []).includes(messageRows[i].id) || messageRows[i].id === newUserRow.id) {
+              turnAsstInvalid = true;
+              break;
+            }
             turnAsst.push(messageRows[i]);
           }
-          if (!(job.firstAssistantId && turnAsst.length > 0 && turnAsst[0].id !== job.firstAssistantId)) {
+          let chainMonotonic = !turnAsstInvalid;
+          if (chainMonotonic && job.firstAssistantId && (turnAsst.length === 0 || turnAsst[0].id !== job.firstAssistantId)) {
+            chainMonotonic = false;
+          }
+          if (chainMonotonic && job.confirmedTail && job.confirmedTail.role === 'assistant' && job.confirmedTail.id) {
+            if (!turnAsst.some((r) => r.id === job.confirmedTail.id)) chainMonotonic = false;
+          }
+          if (chainMonotonic && Array.isArray(job.confirmedAssistantIds) && job.confirmedAssistantIds.length > 0) {
+            let prevIdx = -1;
+            for (const cid of job.confirmedAssistantIds) {
+              const p = turnAsst.findIndex((r) => r.id === cid);
+              if (p < 0 || p <= prevIdx) { chainMonotonic = false; break; }
+              prevIdx = p;
+            }
+          }
+          if (chainMonotonic) {
             const parts = [];
             for (const r of turnAsst) {
               const prose = r.el.querySelector('.prose');
@@ -5111,7 +5199,58 @@ enum MuseScripts {
         }
 
         if (candidateText) diagState.candidateSourceThreadIdMasked = maskThreadId(currentThreadId);
-        try { if (urlMatch !== false && (Boolean(currentThreadId) || (typeof onPlaceholderThreadPath !== 'undefined' && onPlaceholderThreadPath)) && job.pinnedUserId && candidateAllowed && strictNewTurn && newUserRow) { const turnAsst = []; for (let i = messageRows.indexOf(newUserRow) + 1; i < messageRows.length; i++) { const r = messageRows[i]; if (r.role !== 'assistant' || !r.id || (job.baselineMessageIds || []).includes(r.id)) break; turnAsst.push(r); } if (job.firstAssistantId && turnAsst.length > 0 && turnAsst[0].id !== job.firstAssistantId) { diagState.tailVerifyFailed = true; } else { if (!job.confirmedTail) job.confirmedTail = { id: job.pinnedUserId, role: 'user' }; if (turnAsst.length > 0) { if (!job.firstAssistantId) job.firstAssistantId = turnAsst[0].id; job.confirmedTail = { id: turnAsst[turnAsst.length - 1].id, role: 'assistant' }; } diagState.firstAssistantId = job.firstAssistantId || ''; diagState.tailRowId = job.confirmedTail.id; diagState.tailRowRole = job.confirmedTail.role; diagState.pinnedRowId = job.pinnedUserId; } } } catch (_) {}
+        try { if (urlMatch !== false && (Boolean(currentThreadId) || (typeof onPlaceholderThreadPath !== 'undefined' && onPlaceholderThreadPath)) && job.pinnedUserId && candidateAllowed && strictNewTurn && newUserRow) {
+            const turnAsst = [];
+            let turnAsstInvalid = false;
+            for (let i = messageRows.indexOf(newUserRow) + 1; i < messageRows.length; i++) {
+              const r = messageRows[i];
+              if (r.role === 'user') break;
+              if (r.role !== 'assistant' || !r.id || (job.baselineMessageIds || []).includes(r.id) || r.id === job.pinnedUserId) {
+                turnAsstInvalid = true;
+                break;
+              }
+              turnAsst.push(r);
+            }
+            if (turnAsstInvalid) {
+              diagState.tailVerifyFailed = true;
+            } else if (turnAsst.length === 0) {
+              if (!job.confirmedTail) job.confirmedTail = { id: job.pinnedUserId, role: 'user' };
+              if (job.confirmedTail.role === 'assistant') {
+                diagState.tailMissingInDom = true;
+              }
+              diagState.firstAssistantId = job.firstAssistantId || '';
+              diagState.tailRowId = job.confirmedTail.id;
+              diagState.tailRowRole = job.confirmedTail.role;
+              diagState.pinnedRowId = job.pinnedUserId;
+              diagState.turnAssistantIds = Array.isArray(job.confirmedAssistantIds) ? job.confirmedAssistantIds.slice() : [];
+            } else {
+              let chainOk = !job.firstAssistantId || turnAsst[0].id === job.firstAssistantId;
+              if (chainOk && job.confirmedTail && job.confirmedTail.role === 'assistant' && job.confirmedTail.id) {
+                if (!turnAsst.some((r) => r.id === job.confirmedTail.id)) chainOk = false;
+              }
+              if (chainOk && Array.isArray(job.confirmedAssistantIds) && job.confirmedAssistantIds.length > 0) {
+                let prevIdx = -1;
+                for (const cid of job.confirmedAssistantIds) {
+                  const p = turnAsst.findIndex((r) => r.id === cid);
+                  if (p < 0 || p <= prevIdx) { chainOk = false; break; }
+                  prevIdx = p;
+                }
+              }
+              if (!chainOk) {
+                diagState.tailVerifyFailed = true;
+              } else {
+                if (!job.firstAssistantId) job.firstAssistantId = turnAsst[0].id;
+                job.confirmedTail = { id: turnAsst[turnAsst.length - 1].id, role: 'assistant' };
+                job.confirmedAssistantIds = turnAsst.map((r) => r.id);
+                diagState.firstAssistantId = job.firstAssistantId || '';
+                diagState.tailRowId = job.confirmedTail.id;
+                diagState.tailRowRole = job.confirmedTail.role;
+                diagState.pinnedRowId = job.pinnedUserId;
+                diagState.turnAssistantIds = job.confirmedAssistantIds.slice();
+              }
+            }
+          }
+        } catch (_) {}
         const cleanupJob = () => {
           if (job && job.observer) { try { job.observer.disconnect(); } catch (_) {} }
           delete window.__museGroupJobs[jobId];

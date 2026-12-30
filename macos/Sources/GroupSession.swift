@@ -3,7 +3,7 @@ import Foundation
 /// An account generation owns its group jobs. A document owns only the observations
 /// made on that page. Neither wall-clock timestamps nor cached UI state prove recovery.
 struct GroupSession {
-  struct Source: Equatable {
+  struct Source: Equatable, Hashable {
     let view: ObjectIdentifier
     let document: UUID
     let generation: Int
@@ -186,6 +186,230 @@ struct GroupSession {
     return true
   }
 
+  // MARK: - Independent Site Evidence Interfaces (Creation & Submission, returning .unknown when unavailable)
+
+  struct CreateOperationKey: Hashable, Equatable {
+    let accountId: String
+    let groupId: String
+    let topicEpoch: Int
+    let sessionGen: Int
+    let createActionId: String
+    let source: Source
+  }
+
+  enum CreationTarget: Hashable, Equatable {
+    case directFormalThread(String)
+    case dedicatedPlaceholder
+  }
+
+  enum CreationEvidence: Equatable {
+    case unknown
+    case mismatch
+    case verified(operation: CreateOperationKey, target: CreationTarget)
+  }
+
+  struct CreationEvidenceQuery: Equatable {
+    let operation: CreateOperationKey
+    let currentSource: Source?
+    let currentPathname: String
+    let candidateFormalThreadId: String?
+  }
+
+  /// Original submission operation key:
+  /// `(account, group, topicEpoch, originalSessionGen, jobId, attemptSeq)`.
+  struct SubmitOperationKey: Hashable, Equatable {
+    let accountId: String
+    let groupId: String
+    let topicEpoch: Int
+    let sessionGen: Int
+    let jobId: String
+    let attemptSeq: Int
+  }
+
+  struct VerifiedSubmission: Equatable {
+    let operation: SubmitOperationKey
+    let formalThreadId: String
+    let userId: String
+    let createActionId: String?
+
+    init(
+      operation: SubmitOperationKey,
+      formalThreadId: String,
+      userId: String,
+      createActionId: String? = nil
+    ) {
+      self.operation = operation
+      self.formalThreadId = formalThreadId
+      self.userId = userId
+      self.createActionId = createActionId
+    }
+  }
+
+  enum SubmissionEvidence: Equatable {
+    case unknown
+    case mismatch
+    case verified(VerifiedSubmission)
+  }
+
+  struct SubmissionEvidenceQuery: Equatable {
+    let operation: SubmitOperationKey
+    let expectedFormalThreadId: String?
+    let expectedCreateActionId: String?
+  }
+
+  struct SiteEvidenceProvider {
+    let readCreation: (CreationEvidenceQuery) -> CreationEvidence
+    let readSubmission: (SubmissionEvidenceQuery) -> SubmissionEvidence
+
+    init(
+      readCreation: @escaping (CreationEvidenceQuery) -> CreationEvidence = { _ in .unknown },
+      readSubmission: @escaping (SubmissionEvidenceQuery) -> SubmissionEvidence = { _ in .unknown }
+    ) {
+      self.readCreation = readCreation
+      self.readSubmission = readSubmission
+    }
+
+    static let unknown = SiteEvidenceProvider()
+  }
+
+  /// Deterministic in-memory site evidence store for offline tests.
+  /// Production defaults to `SiteEvidenceProvider.unknown` whenever real site evidence is unavailable.
+  final class MockSiteEvidenceBook {
+    private struct StoredCreation {
+      let operation: CreateOperationKey
+      let target: CreationTarget
+      var promotedFormalThreadId: String?
+    }
+
+    private var creationsByActionId: [String: StoredCreation] = [:]
+    private var mismatchedCreateActionIds: Set<String> = []
+    private var submissions: [VerifiedSubmission] = []
+    private var mismatchedJobIds: Set<String> = []
+
+    init() {}
+
+    func recordDirectCreation(operation: CreateOperationKey, formalThreadId: String) {
+      let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
+      mismatchedCreateActionIds.remove(operation.createActionId)
+      creationsByActionId[operation.createActionId] = StoredCreation(
+        operation: operation,
+        target: .directFormalThread(cleanTid),
+        promotedFormalThreadId: cleanTid
+      )
+    }
+
+    func recordPlaceholderCreation(operation: CreateOperationKey, promotedFormalThreadId: String? = nil) {
+      let cleanPromoted = promotedFormalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines)
+      mismatchedCreateActionIds.remove(operation.createActionId)
+      creationsByActionId[operation.createActionId] = StoredCreation(
+        operation: operation,
+        target: .dedicatedPlaceholder,
+        promotedFormalThreadId: (cleanPromoted?.isEmpty == false) ? cleanPromoted : nil
+      )
+    }
+
+    func recordCreationMismatch(forCreateActionId actionId: String) {
+      creationsByActionId.removeValue(forKey: actionId)
+      mismatchedCreateActionIds.insert(actionId)
+    }
+
+    func recordSubmission(
+      operation: SubmitOperationKey,
+      formalThreadId: String,
+      userId: String,
+      createActionId: String? = nil
+    ) {
+      let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cleanUid = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cleanAction = createActionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+      mismatchedJobIds.remove(operation.jobId)
+      submissions.removeAll { $0.operation == operation }
+      submissions.append(VerifiedSubmission(
+        operation: operation,
+        formalThreadId: cleanTid,
+        userId: cleanUid,
+        createActionId: (cleanAction?.isEmpty == false) ? cleanAction : nil
+      ))
+      if let act = cleanAction, !act.isEmpty, var cr = creationsByActionId[act] {
+        cr.promotedFormalThreadId = cleanTid
+        creationsByActionId[act] = cr
+      }
+    }
+
+    func recordSubmissionMismatch(forJobId jobId: String) {
+      submissions.removeAll { $0.operation.jobId == jobId }
+      mismatchedJobIds.insert(jobId)
+    }
+
+    func clearSubmissions() {
+      submissions.removeAll()
+      mismatchedJobIds.removeAll()
+    }
+
+    var provider: SiteEvidenceProvider {
+      SiteEvidenceProvider(
+        readCreation: { [weak self] query in
+          guard let self else { return .unknown }
+          let actionId = query.operation.createActionId
+          if self.mismatchedCreateActionIds.contains(actionId) {
+            return .mismatch
+          }
+          guard let stored = self.creationsByActionId[actionId] else {
+            return .unknown
+          }
+          guard stored.operation == query.operation,
+                query.currentSource == stored.operation.source else {
+            return .mismatch
+          }
+          let candidateTid = query.candidateFormalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+          switch stored.target {
+          case .directFormalThread(let expectedTid):
+            guard !candidateTid.isEmpty, candidateTid == expectedTid else {
+              return .mismatch
+            }
+            return .verified(operation: stored.operation, target: .directFormalThread(expectedTid))
+          case .dedicatedPlaceholder:
+            if candidateTid.isEmpty {
+              return .verified(operation: stored.operation, target: .dedicatedPlaceholder)
+            }
+            if let promoted = stored.promotedFormalThreadId, promoted == candidateTid {
+              return .verified(operation: stored.operation, target: .directFormalThread(promoted))
+            }
+            return .mismatch
+          }
+        },
+        readSubmission: { [weak self] query in
+          guard let self else { return .unknown }
+          if self.mismatchedJobIds.contains(query.operation.jobId) {
+            return .mismatch
+          }
+          if let exact = self.submissions.first(where: { $0.operation == query.operation }) {
+            if let expTid = query.expectedFormalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !expTid.isEmpty, exact.formalThreadId != expTid {
+              return .mismatch
+            }
+            if let expAct = query.expectedCreateActionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !expAct.isEmpty, exact.createActionId != expAct {
+              return .mismatch
+            }
+            return .verified(exact)
+          }
+          // Same jobId with a different attemptSeq/sessionGen/slot, OR same slot+attemptSeq with a swapped jobId -> mismatch!
+          let conflicting = self.submissions.contains { rec in
+            rec.operation.jobId == query.operation.jobId ||
+              (rec.operation.accountId == query.operation.accountId &&
+               rec.operation.groupId == query.operation.groupId &&
+               rec.operation.topicEpoch == query.operation.topicEpoch &&
+               rec.operation.sessionGen == query.operation.sessionGen &&
+               rec.operation.attemptSeq == query.operation.attemptSeq &&
+               rec.operation.jobId != query.operation.jobId)
+          }
+          return conflicting ? .mismatch : .unknown
+        }
+      )
+    }
+  }
+
   // MARK: - Unified Thread-Ownership, Confirmed-Boundary & Pending-Turn Ledger (P03 / P04 / P05b)
 
   struct PendingTurnLedger {
@@ -200,13 +424,57 @@ struct GroupSession {
       let topicEpoch: Int
     }
 
+    struct DomRow: Equatable {
+      let id: String
+      let role: String
+      let text: String?
+
+      init(id: String, role: String, text: String? = nil) {
+        self.id = id
+        self.role = role
+        self.text = text
+      }
+    }
+
     struct ConfirmedBoundary: Equatable {
       let jobId: String
       let userId: String
       let firstAssistantId: String?
       let tailId: String
       let tailRole: String
+      let assistantIds: [String]
 
+      init(
+        jobId: String,
+        userId: String,
+        firstAssistantId: String?,
+        tailId: String,
+        tailRole: String,
+        assistantIds: [String]? = nil
+      ) {
+        self.jobId = jobId
+        self.userId = userId
+        self.firstAssistantId = firstAssistantId
+        self.tailId = tailId
+        self.tailRole = tailRole
+        if tailRole == "assistant" {
+          var chain: [String] = []
+          let rawChain = (assistantIds?.isEmpty == false)
+            ? assistantIds!
+            : [firstAssistantId ?? "", tailId]
+          for candidate in [firstAssistantId ?? ""] + rawChain + [tailId] {
+            let clean = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && clean != userId && !chain.contains(clean) {
+              chain.append(clean)
+            }
+          }
+          self.assistantIds = chain
+        } else {
+          self.assistantIds = []
+        }
+      }
+
+      /// `required = [已确认用户行, 首条助手行, 已知尾行]` deduped & non-empty.
       var requiredBaselineIds: [String] {
         var out: [String] = []
         for candidate in [userId, firstAssistantId ?? "", tailId] {
@@ -216,6 +484,24 @@ struct GroupSession {
           }
         }
         return out
+      }
+
+      /// Full ordered chain of confirmed contiguous assistant row IDs for this turn.
+      var assistantChainIds: [String] {
+        if tailRole != "assistant" { return [] }
+        if !assistantIds.isEmpty { return assistantIds }
+        var out: [String] = []
+        for candidate in [firstAssistantId ?? "", tailId] {
+          let clean = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+          if !clean.isEmpty && clean != userId && !out.contains(clean) {
+            out.append(clean)
+          }
+        }
+        return out
+      }
+
+      var allTurnIds: Set<String> {
+        Set([userId] + assistantChainIds + requiredBaselineIds)
       }
     }
 
@@ -237,6 +523,7 @@ struct GroupSession {
 
     struct PlaceholderCreate: Equatable {
       let slot: SlotKey
+      let createActionId: String?
       let jobId: String
       let attemptSeq: Int
       let sessionGen: Int
@@ -245,6 +532,57 @@ struct GroupSession {
       var observedFirstAssistantId: String?
       var observedTailId: String?
       var observedTailRole: String?
+      var observedAssistantIds: [String]
+
+      init(
+        slot: SlotKey,
+        createActionId: String? = nil,
+        jobId: String,
+        attemptSeq: Int,
+        sessionGen: Int,
+        beforeThreadId: String?,
+        observedUserId: String?,
+        observedFirstAssistantId: String?,
+        observedTailId: String?,
+        observedTailRole: String?,
+        observedAssistantIds: [String] = []
+      ) {
+        self.slot = slot
+        self.createActionId = createActionId
+        self.jobId = jobId
+        self.attemptSeq = attemptSeq
+        self.sessionGen = sessionGen
+        self.beforeThreadId = beforeThreadId
+        self.observedUserId = observedUserId
+        self.observedFirstAssistantId = observedFirstAssistantId
+        self.observedTailId = observedTailId
+        self.observedTailRole = observedTailRole
+        if observedTailRole == "assistant" {
+          var chain: [String] = []
+          for candidate in [observedFirstAssistantId ?? ""] + observedAssistantIds + [observedTailId ?? ""] {
+            let clean = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && clean != (observedUserId ?? "") && !chain.contains(clean) {
+              chain.append(clean)
+            }
+          }
+          self.observedAssistantIds = chain
+        } else {
+          self.observedAssistantIds = []
+        }
+      }
+    }
+
+    struct FirstSendPermit: Equatable {
+      let operation: CreateOperationKey
+      let target: CreationTarget
+      let beforeThreadId: String?
+    }
+
+    enum CreationGateDecision: Equatable {
+      case boundDirectFormalThread(threadId: String)
+      case permittedDedicatedPlaceholder(createActionId: String)
+      case waitReadOnly
+      case rejected(reason: String)
     }
 
     private struct RuntimeLease: Equatable {
@@ -256,9 +594,23 @@ struct GroupSession {
       var exclusiveViewUnbroken: Bool
     }
 
+    private struct RuntimeSentPromptEntry: Equatable {
+      let accountId: String
+      let slot: SlotKey
+      let normalizedPrompt: String
+    }
+
     enum PageObservation: Equatable {
       case revokedBeforeSubmit
-      case confirmedUserTurn(userId: String, firstAssistantId: String? = nil, tailRowId: String, tailRowRole: String, threadId: String?)
+      case confirmedUserTurn(
+        userId: String,
+        firstAssistantId: String? = nil,
+        tailRowId: String,
+        tailRowRole: String,
+        threadId: String?,
+        turnAssistantIds: [String]? = nil,
+        observedUserText: String? = nil
+      )
       case unsettled
     }
 
@@ -279,6 +631,21 @@ struct GroupSession {
       return clean.isEmpty || placeholderIds.contains(clean)
     }
 
+    static func isPlaceholderRoutePath(_ rawPathOrUrl: String?) -> Bool {
+      guard let raw = rawPathOrUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return false }
+      let path: String
+      if raw.contains("://"), let u = URL(string: raw) {
+        path = u.path
+      } else {
+        path = raw.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? raw
+      }
+      let parts = path.split(separator: "/").map(String.init)
+      guard parts.count >= 2,
+            ["thread", "c", "chat", "s"].contains(parts[0].lowercased()) else { return false }
+      let decoded = (parts[1].removingPercentEncoding ?? parts[1]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      return ["new", "new-chat", "new_chat", "create", "draft"].contains(decoded)
+    }
+
     static func formalThreadId(fromUrlOrPath raw: String?) -> String? {
       guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
       let path: String
@@ -295,11 +662,161 @@ struct GroupSession {
       return decoded
     }
 
+    /// Collapses runs of whitespace for in-memory prose comparison only (never persisted).
+    static func normalizeComparableProse(_ raw: String?) -> String {
+      guard let raw else { return "" }
+      let parts = raw.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+      return parts.joined(separator: " ")
+    }
+
+    /// True only when text has no Markdown/code formatting tokens that DOM rendering could alter.
+    static func isComparableProse(_ raw: String?) -> Bool {
+      let norm = normalizeComparableProse(raw)
+      guard !norm.isEmpty else { return false }
+      let nonComparable = CharacterSet(charactersIn: "`*_#~>|\\")
+      if norm.rangeOfCharacter(from: nonComparable) != nil { return false }
+      if norm.contains("](") { return false }
+      return true
+    }
+
+    /// Preserves exact page order while trimming whitespace; returns `nil` if duplicate non-empty IDs exist.
+    static func sanitizePageOrderIds(_ ids: [String]) -> [String]? {
+      var out: [String] = []
+      var seen: Set<String> = []
+      for raw in ids {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { continue }
+        if seen.contains(clean) { return nil }
+        seen.insert(clean)
+        out.append(clean)
+      }
+      return out
+    }
+
+    /// Checks whether `required` (after dropping empty/duplicate entries) is a strict ordered subsequence of `baseline`.
+    static func isOrderedSubsequence(_ required: [String], of baseline: [String]) -> Bool {
+      var dedupRequired: [String] = []
+      for raw in required {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty && !dedupRequired.contains(clean) {
+          dedupRequired.append(clean)
+        }
+      }
+      if dedupRequired.isEmpty { return true }
+      let cleanBase = baseline.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+      var prevIdx = -1
+      for req in dedupRequired {
+        guard let idx = cleanBase.firstIndex(of: req), idx > prevIdx else {
+          return false
+        }
+        prevIdx = idx
+      }
+      return true
+    }
+
+    /// Validates pre-send DOM rows against the confirmed boundary:
+    /// - Rejects duplicate row IDs.
+    /// - Requires `required` to be an ordered subsequence of the page's IDs.
+    /// - Enforces that all confirmed assistant rows reside inside the contiguous assistant block
+    ///   immediately after `userId` and strictly BEFORE any subsequent `user` row (`[u1, a1, u2, a2]` -> false).
+    static func validatePreSendDomHistory(
+      rows: [DomRow],
+      requiredBoundary: ConfirmedBoundary?,
+      allowKnownEmpty: Bool
+    ) -> Bool {
+      var seenIds: Set<String> = []
+      var pageIds: [String] = []
+      for r in rows {
+        let cid = r.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cid.isEmpty {
+          if seenIds.contains(cid) { return false }
+          seenIds.insert(cid)
+          pageIds.append(cid)
+        }
+      }
+      if pageIds.isEmpty {
+        return allowKnownEmpty && requiredBoundary == nil
+      }
+      guard let boundary = requiredBoundary else {
+        return true
+      }
+      guard isOrderedSubsequence(boundary.requiredBaselineIds, of: pageIds) else {
+        return false
+      }
+      guard let uPos = rows.firstIndex(where: { $0.id.trimmingCharacters(in: .whitespacesAndNewlines) == boundary.userId }),
+            rows[uPos].role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "user" else {
+        return false
+      }
+      var contiguousAsstIds: [String] = []
+      for idx in (uPos + 1)..<rows.count {
+        let role = rows[idx].role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rid = rows[idx].id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if role == "user" { break }
+        guard role == "assistant", !rid.isEmpty, rid != boundary.userId else {
+          return false
+        }
+        contiguousAsstIds.append(rid)
+      }
+      if boundary.tailRole == "assistant" {
+        let wantChain = boundary.assistantChainIds
+        guard !contiguousAsstIds.isEmpty, !wantChain.isEmpty else { return false }
+        let wantFirst = (boundary.firstAssistantId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+          ? boundary.firstAssistantId!.trimmingCharacters(in: .whitespacesAndNewlines)
+          : boundary.tailId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard contiguousAsstIds[0] == wantFirst,
+              isOrderedSubsequence(wantChain, of: contiguousAsstIds) else {
+          return false
+        }
+      }
+      return true
+    }
+
+    private static func resolveContiguousAssistantChain(
+      userId: String,
+      firstAssistantId: String?,
+      tailRowId: String,
+      tailRowRole: String,
+      turnAssistantIds: [String]?
+    ) -> (isAssistant: Bool, firstId: String?, tailId: String, tailRole: String, chain: [String])? {
+      let cleanUser = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !cleanUser.isEmpty else { return nil }
+      let cleanTail = tailRowId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cleanFirst = (firstAssistantId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let roleNorm = tailRowRole.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+      if let explicitChain = turnAssistantIds {
+        guard let sanitized = sanitizePageOrderIds(explicitChain) else { return nil }
+        if sanitized.contains(cleanUser) { return nil }
+        if sanitized.isEmpty {
+          if roleNorm == "assistant" && !cleanTail.isEmpty && cleanTail != cleanUser {
+            return nil
+          }
+          return (false, nil, cleanUser, "user", [])
+        }
+        let first = sanitized[0]
+        let last = sanitized[sanitized.count - 1]
+        if !cleanFirst.isEmpty && cleanFirst != first { return nil }
+        if !cleanTail.isEmpty && roleNorm == "assistant" && cleanTail != last { return nil }
+        return (true, first, last, "assistant", sanitized)
+      }
+
+      let incomingIsAsst = roleNorm == "assistant" && !cleanTail.isEmpty && cleanTail != cleanUser
+      if !incomingIsAsst {
+        return (false, nil, cleanUser, "user", [])
+      }
+      let effFirst = cleanFirst.isEmpty ? cleanTail : cleanFirst
+      if effFirst == cleanUser { return nil }
+      let chain = effFirst == cleanTail ? [effFirst] : [effFirst, cleanTail]
+      return (true, effFirst, cleanTail, "assistant", chain)
+    }
+
     private var topicEpochsByGroup: [String: Int] = [:]
     private var threadsByKey: [FormalThreadKey: FormalThreadState] = [:]
     private var placeholderBySlot: [SlotKey: PlaceholderCreate] = [:]
-    // Runtime-only execution leases: never persisted to disk, never survive reload/revocation/restart.
+    // Runtime-only state: never persisted to disk, never survives reload/revocation/restart.
     private var runtimeLeases: [String: RuntimeLease] = [:]
+    private var firstSendPermitsBySlot: [SlotKey: FirstSendPermit] = [:]
+    private var runtimeSentPrompts: [String: RuntimeSentPromptEntry] = [:]
     private var jobLockedThread: [String: FormalThreadKey] = [:]
 
     init(restoring snapshot: GroupThreadLedgerSnapshot = .empty(), existingGroups: [GroupChatRecord] = []) {
@@ -313,7 +830,8 @@ struct GroupSession {
             userId: $0.userId,
             firstAssistantId: $0.firstAssistantId,
             tailId: $0.tailId,
-            tailRole: $0.tailRole
+            tailRole: $0.tailRole,
+            assistantIds: $0.assistantIds
           )
         }
         let pending = rec.pendingAttempt.map {
@@ -341,6 +859,7 @@ struct GroupSession {
         let slot = SlotKey(accountId: ph.accountId, groupId: ph.groupId, topicEpoch: ph.topicEpoch)
         placeholderBySlot[slot] = PlaceholderCreate(
           slot: slot,
+          createActionId: ph.createActionId,
           jobId: ph.jobId,
           attemptSeq: ph.attemptSeq,
           sessionGen: ph.sessionGen,
@@ -348,7 +867,8 @@ struct GroupSession {
           observedUserId: ph.observedUserId,
           observedFirstAssistantId: ph.observedFirstAssistantId,
           observedTailId: ph.observedTailId,
-          observedTailRole: ph.observedTailRole
+          observedTailRole: ph.observedTailRole,
+          observedAssistantIds: ph.observedAssistantIds ?? []
         )
       }
       for g in existingGroups {
@@ -386,7 +906,8 @@ struct GroupSession {
                 userId: $0.userId,
                 firstAssistantId: $0.firstAssistantId,
                 tailId: $0.tailId,
-                tailRole: $0.tailRole
+                tailRole: $0.tailRole,
+                assistantIds: $0.assistantChainIds.isEmpty ? nil : $0.assistantChainIds
               )
             },
             pendingAttempt: state.pendingAttempt.map {
@@ -407,6 +928,7 @@ struct GroupSession {
             accountId: ph.slot.accountId,
             groupId: ph.slot.groupId,
             topicEpoch: ph.slot.topicEpoch,
+            createActionId: ph.createActionId,
             jobId: ph.jobId,
             attemptSeq: ph.attemptSeq,
             sessionGen: ph.sessionGen,
@@ -414,7 +936,8 @@ struct GroupSession {
             observedUserId: ph.observedUserId,
             observedFirstAssistantId: ph.observedFirstAssistantId,
             observedTailId: ph.observedTailId,
-            observedTailRole: ph.observedTailRole
+            observedTailRole: ph.observedTailRole,
+            observedAssistantIds: ph.observedAssistantIds.isEmpty ? nil : ph.observedAssistantIds
           )
         }
       return GroupThreadLedgerSnapshot(
@@ -426,17 +949,6 @@ struct GroupSession {
 
     private func leaseKey(_ jobId: String, _ attemptSeq: Int) -> String {
       "\(jobId)#\(attemptSeq)"
-    }
-
-    private static func mergeOrderedIds(_ first: [String], _ second: [String]) -> [String] {
-      var out: [String] = []
-      for raw in first + second {
-        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !clean.isEmpty && !out.contains(clean) {
-          out.append(clean)
-        }
-      }
-      return out
     }
 
     func topicEpoch(forGroup groupId: String) -> Int {
@@ -458,16 +970,17 @@ struct GroupSession {
         threadsByKey[k] = v
       }
       placeholderBySlot = placeholderBySlot.filter { $0.key.groupId != groupId || $0.key.topicEpoch > oldEpoch }
-      for (lk, var lease) in runtimeLeases where lease.slot.groupId == groupId && lease.slot.topicEpoch <= oldEpoch {
-        lease.exclusiveViewUnbroken = false
-        runtimeLeases.removeValue(forKey: lk)
-      }
       guard persist(snapshot()) else {
         topicEpochsByGroup = prevTopics
         threadsByKey = prevThreads
         placeholderBySlot = prevPlaceholders
         return false
       }
+      for (lk, lease) in runtimeLeases where lease.slot.groupId == groupId && lease.slot.topicEpoch <= oldEpoch {
+        runtimeLeases.removeValue(forKey: lk)
+      }
+      firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.groupId != groupId || $0.key.topicEpoch > oldEpoch }
+      runtimeSentPrompts = runtimeSentPrompts.filter { $0.value.slot.groupId != groupId || $0.value.slot.topicEpoch > oldEpoch }
       return true
     }
 
@@ -501,6 +1014,7 @@ struct GroupSession {
 
     func isExclusiveLeaseIntact(jobId: String, attemptSeq: Int, currentSource: Source?, currentAccountGen: Int, expectedSessionGen: Int) -> Bool {
       guard let currentSource,
+            currentSource.generation == currentAccountGen,
             currentAccountGen == expectedSessionGen,
             let lease = runtimeLeases[leaseKey(jobId, attemptSeq)] else { return false }
       return lease.sendSource == currentSource && lease.exclusiveViewUnbroken
@@ -513,6 +1027,9 @@ struct GroupSession {
           runtimeLeases[k] = lease
         }
       }
+      firstSendPermitsBySlot = firstSendPermitsBySlot.filter { key, _ in
+        key.accountId != accountId || (key.groupId == groupId && key.topicEpoch == topicEpoch)
+      }
     }
 
     mutating func noteViewNavigation(accountId: String) {
@@ -520,13 +1037,15 @@ struct GroupSession {
         lease.exclusiveViewUnbroken = false
         runtimeLeases[k] = lease
       }
+      firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.accountId != accountId }
     }
 
-    /// Revokes runtime execution leases when an account generation changes
-    /// (configuration edit, expiry, cookie replacement) WITHOUT discarding
+    /// Revokes runtime execution leases and empty-thread first-send permits when an account
+    /// generation changes (configuration edit, expiry, cookie replacement) WITHOUT discarding
     /// persisted formal-thread ownership, confirmed boundaries, or unsettled pending markers.
     mutating func revokeRuntimeExecution(forAccount accountId: String) {
       runtimeLeases = runtimeLeases.filter { $0.value.accountId != accountId }
+      firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.accountId != accountId }
     }
 
     /// Discards an account's records ONLY when the account itself is deleted.
@@ -534,6 +1053,8 @@ struct GroupSession {
       threadsByKey = threadsByKey.filter { $0.key.accountId != accountId }
       placeholderBySlot = placeholderBySlot.filter { $0.key.accountId != accountId }
       runtimeLeases = runtimeLeases.filter { $0.value.accountId != accountId }
+      firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.accountId != accountId }
+      runtimeSentPrompts = runtimeSentPrompts.filter { $0.value.accountId != accountId }
       jobLockedThread = jobLockedThread.filter { $0.value.accountId != accountId }
     }
 
@@ -543,10 +1064,222 @@ struct GroupSession {
       topicEpochsByGroup.removeValue(forKey: groupId)
       placeholderBySlot = placeholderBySlot.filter { $0.key.groupId != groupId }
       runtimeLeases = runtimeLeases.filter { $0.value.slot.groupId != groupId }
+      firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.groupId != groupId }
+      runtimeSentPrompts = runtimeSentPrompts.filter { $0.value.slot.groupId != groupId }
       for (k, var state) in threadsByKey where state.ownerGroupId == groupId {
         state.retired = true
         state.pendingAttempt = nil
         threadsByKey[k] = state
+      }
+    }
+
+    // MARK: - First-Send Permit & Creation Evidence Gate (Rule 1)
+
+    func hasValidFirstSendPermit(
+      slot: SlotKey,
+      target: CreationTarget,
+      currentSource: Source?,
+      currentAccountGen: Int
+    ) -> Bool {
+      guard let currentSource,
+            currentSource.generation == currentAccountGen,
+            let permit = firstSendPermitsBySlot[slot],
+            permit.operation.accountId == slot.accountId,
+            permit.operation.groupId == slot.groupId,
+            permit.operation.topicEpoch == slot.topicEpoch,
+            permit.operation.sessionGen == currentAccountGen,
+            permit.operation.source == currentSource,
+            permit.target == target else {
+        return false
+      }
+      switch target {
+      case .directFormalThread(let rawTid):
+        let cleanTid = rawTid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let state = threadsByKey[FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)],
+              !state.retired,
+              state.ownerGroupId == slot.groupId,
+              state.ownerTopicEpoch == slot.topicEpoch,
+              state.confirmedBoundary == nil,
+              state.pendingAttempt == nil else {
+          return false
+        }
+        return true
+      case .dedicatedPlaceholder:
+        return activeFormalThreadId(for: slot) == nil && placeholderBySlot[slot] == nil
+      }
+    }
+
+    func validPlaceholderFirstSendPermit(
+      slot: SlotKey,
+      currentSource: Source?,
+      currentAccountGen: Int
+    ) -> FirstSendPermit? {
+      guard hasValidFirstSendPermit(
+        slot: slot,
+        target: .dedicatedPlaceholder,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen
+      ) else {
+        return nil
+      }
+      return firstSendPermitsBySlot[slot]
+    }
+
+    mutating func consumeFirstSendPermit(slot: SlotKey) {
+      firstSendPermitsBySlot.removeValue(forKey: slot)
+    }
+
+    func evaluateCreationEvidence(
+      query: CreationEvidenceQuery,
+      provider: SiteEvidenceProvider
+    ) -> CreationEvidence {
+      guard let curSrc = query.currentSource, curSrc == query.operation.source else {
+        return .mismatch
+      }
+      let raw = provider.readCreation(query)
+      switch raw {
+      case .unknown:
+        return .unknown
+      case .mismatch:
+        return .mismatch
+      case .verified(let op, let target):
+        guard op == query.operation else { return .mismatch }
+        let candidateTid = query.candidateFormalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch target {
+        case .directFormalThread(let tid):
+          let cleanTid = tid.trimmingCharacters(in: .whitespacesAndNewlines)
+          guard !Self.isPlaceholderSegment(cleanTid), candidateTid == cleanTid else {
+            return .mismatch
+          }
+          return .verified(operation: op, target: .directFormalThread(cleanTid))
+        case .dedicatedPlaceholder:
+          guard candidateTid.isEmpty, Self.isPlaceholderRoutePath(query.currentPathname) else {
+            return .mismatch
+          }
+          return .verified(operation: op, target: .dedicatedPlaceholder)
+        }
+      }
+    }
+
+    /// Evaluates the 4-branch creation gate for an unbound slot:
+    /// - Direct formal ID: requires independent creation evidence matching `(operation, source, formalId)`
+    ///   plus main-chat/other-group/old-topic exclusions before binding and granting a 1-shot first-send permit.
+    /// - Placeholder page: requires independent creation evidence matching `(operation, source, .dedicatedPlaceholder)`,
+    ///   granting a 1-shot first-send permit WITHOUT binding yet.
+    /// - `.unknown` / `.mismatch`: 0 bindings, 0 permits.
+    mutating func evaluateCreationGate(
+      slot: SlotKey,
+      operation: CreateOperationKey,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      currentPathname: String,
+      candidateFormalThreadId: String?,
+      beforeThreadId: String?,
+      mainChatThreadIds: Set<String> = [],
+      evidenceProvider: SiteEvidenceProvider = .unknown,
+      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
+    ) -> CreationGateDecision {
+      guard operation.accountId == slot.accountId,
+            operation.groupId == slot.groupId,
+            operation.topicEpoch == slot.topicEpoch,
+            operation.sessionGen == currentAccountGen,
+            !operation.createActionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            let currentSource,
+            currentSource.generation == currentAccountGen,
+            operation.source == currentSource else {
+        return .rejected(reason: "创建操作来源或代次已变化")
+      }
+      if activeFormalThreadId(for: slot) != nil || placeholderBySlot[slot] != nil {
+        return .rejected(reason: "当前槽位已存在正式绑定或未决创建")
+      }
+      let query = CreationEvidenceQuery(
+        operation: operation,
+        currentSource: currentSource,
+        currentPathname: currentPathname,
+        candidateFormalThreadId: candidateFormalThreadId
+      )
+      switch evaluateCreationEvidence(query: query, provider: evidenceProvider) {
+      case .unknown:
+        return .waitReadOnly
+      case .mismatch:
+        return .rejected(reason: "站点创建凭据与当前操作不匹配")
+      case .verified(let verifiedOp, let target):
+        let cleanBefore = beforeThreadId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normBefore = (cleanBefore?.isEmpty == false) ? cleanBefore : nil
+        switch target {
+        case .directFormalThread(let newTid):
+          guard canClaimNewFormalThread(
+            slot: slot,
+            threadId: newTid,
+            beforeThreadId: normBefore,
+            mainChatThreadIds: mainChatThreadIds
+          ) else {
+            return .rejected(reason: "目标会话属于主聊、其他群聊或旧话题")
+          }
+          guard verifyOrBindFormalThread(
+            slot: slot,
+            threadId: newTid,
+            mainChatThreadIds: mainChatThreadIds,
+            persist: persist
+          ) else {
+            return .rejected(reason: "新建正式旁聊落盘或归属校验失败")
+          }
+          firstSendPermitsBySlot[slot] = FirstSendPermit(
+            operation: verifiedOp,
+            target: .directFormalThread(newTid),
+            beforeThreadId: normBefore
+          )
+          return .boundDirectFormalThread(threadId: newTid)
+
+        case .dedicatedPlaceholder:
+          firstSendPermitsBySlot[slot] = FirstSendPermit(
+            operation: verifiedOp,
+            target: .dedicatedPlaceholder,
+            beforeThreadId: normBefore
+          )
+          return .permittedDedicatedPlaceholder(createActionId: verifiedOp.createActionId)
+        }
+      }
+    }
+
+    func evaluateSubmissionEvidence(
+      operation: SubmitOperationKey,
+      expectedFormalThreadId: String?,
+      expectedCreateActionId: String? = nil,
+      provider: SiteEvidenceProvider
+    ) -> SubmissionEvidence {
+      let query = SubmissionEvidenceQuery(
+        operation: operation,
+        expectedFormalThreadId: expectedFormalThreadId,
+        expectedCreateActionId: expectedCreateActionId
+      )
+      switch provider.readSubmission(query) {
+      case .unknown:
+        return .unknown
+      case .mismatch:
+        return .mismatch
+      case .verified(let rec):
+        let cleanTid = rec.formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUid = rec.userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard rec.operation == operation,
+              !Self.isPlaceholderSegment(cleanTid),
+              !cleanUid.isEmpty else {
+          return .mismatch
+        }
+        if let expTid = expectedFormalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expTid.isEmpty, cleanTid != expTid {
+          return .mismatch
+        }
+        if let expAct = expectedCreateActionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expAct.isEmpty, rec.createActionId?.trimmingCharacters(in: .whitespacesAndNewlines) != expAct {
+          return .mismatch
+        }
+        return .verified(VerifiedSubmission(
+          operation: rec.operation,
+          formalThreadId: cleanTid,
+          userId: cleanUid,
+          createActionId: rec.createActionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        ))
       }
     }
 
@@ -651,6 +1384,7 @@ struct GroupSession {
       observation: PageObservation,
       currentSource: Source?,
       currentAccountGen: Int,
+      evidenceProvider: SiteEvidenceProvider = .unknown,
       persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
     ) -> PreSendDecision {
       let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -664,12 +1398,16 @@ struct GroupSession {
         return .blockedUnsettled
       }
       let prevThreads = threadsByKey
+      let lk = leaseKey(pending.jobId, pending.attemptSeq)
       switch observation {
       case .revokedBeforeSubmit:
-        guard let currentSource,
-              pending.sessionGen == currentAccountGen,
-              let lease = runtimeLeases[leaseKey(pending.jobId, pending.attemptSeq)],
-              lease.sendSource == currentSource else {
+        guard isExclusiveLeaseIntact(
+          jobId: pending.jobId,
+          attemptSeq: pending.attemptSeq,
+          currentSource: currentSource,
+          currentAccountGen: currentAccountGen,
+          expectedSessionGen: pending.sessionGen
+        ) else {
           return .blockedUnsettled
         }
         state.pendingAttempt = nil
@@ -678,7 +1416,8 @@ struct GroupSession {
           threadsByKey = prevThreads
           return .blockedUnsettled
         }
-        runtimeLeases.removeValue(forKey: leaseKey(pending.jobId, pending.attemptSeq))
+        runtimeLeases.removeValue(forKey: lk)
+        runtimeSentPrompts.removeValue(forKey: lk)
         return .allow(
           formalThreadId: cleanTid,
           priorRowId: state.confirmedBoundary?.tailId ?? "",
@@ -686,31 +1425,65 @@ struct GroupSession {
           requiredBaselineIds: state.confirmedBoundary?.requiredBaselineIds ?? []
         )
 
-      case .confirmedUserTurn(let userId, let firstAssistantId, let tailRowId, let tailRowRole, let observedTid):
+      case .confirmedUserTurn(let userId, let firstAssistantId, let tailRowId, let tailRowRole, let observedTid, let turnAssistantIds, let observedUserText):
         let cleanObsTid = (observedTid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleanObsTid == cleanTid else {
           return .blockedUnsettled
         }
+        if let prevBoundary = state.confirmedBoundary {
+          guard Self.isOrderedSubsequence(prevBoundary.requiredBaselineIds, of: pending.baselineIds),
+                Self.isOrderedSubsequence(prevBoundary.assistantChainIds, of: pending.baselineIds) else {
+            return .blockedUnsettled
+          }
+        }
+        let expectedOp = SubmitOperationKey(
+          accountId: slot.accountId,
+          groupId: slot.groupId,
+          topicEpoch: slot.topicEpoch,
+          sessionGen: pending.sessionGen,
+          jobId: pending.jobId,
+          attemptSeq: pending.attemptSeq
+        )
         let cleanUser = userId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let forbiddenIds = Set(Self.mergeOrderedIds(pending.baselineIds, state.confirmedBoundary?.requiredBaselineIds ?? []))
-        guard !cleanUser.isEmpty, !forbiddenIds.contains(cleanUser) else {
+        guard case .verified(let verifiedSub) = evaluateSubmissionEvidence(
+          operation: expectedOp,
+          expectedFormalThreadId: cleanTid,
+          expectedCreateActionId: nil,
+          provider: evidenceProvider
+        ), verifiedSub.userId == cleanUser else {
           return .blockedUnsettled
         }
-        let cleanTail = tailRowId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanFirstAsst = (firstAssistantId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let tailIsAsst = tailRowRole == "assistant" && !cleanTail.isEmpty && cleanTail != cleanUser && !forbiddenIds.contains(cleanTail)
-        if !cleanFirstAsst.isEmpty && forbiddenIds.contains(cleanFirstAsst) {
+        // Optional in-memory original-prompt negative exclusion (never required if missing, never proves submission):
+        if let sentEntry = runtimeSentPrompts[lk],
+           Self.isComparableProse(sentEntry.normalizedPrompt),
+           Self.isComparableProse(observedUserText) {
+          let obsNorm = Self.normalizeComparableProse(observedUserText)
+          if obsNorm != sentEntry.normalizedPrompt {
+            return .blockedUnsettled
+          }
+        }
+        var forbiddenIds = Set(pending.baselineIds)
+        if let prevB = state.confirmedBoundary {
+          forbiddenIds.formUnion(prevB.allTurnIds)
+        }
+        guard !cleanUser.isEmpty, !forbiddenIds.contains(cleanUser),
+              let resolved = Self.resolveContiguousAssistantChain(
+                userId: cleanUser,
+                firstAssistantId: firstAssistantId,
+                tailRowId: tailRowId,
+                tailRowRole: tailRowRole,
+                turnAssistantIds: turnAssistantIds
+              ),
+              resolved.chain.allSatisfy({ !forbiddenIds.contains($0) }) else {
           return .blockedUnsettled
         }
-        let effTailId = tailIsAsst ? cleanTail : cleanUser
-        let effTailRole = tailIsAsst ? "assistant" : "user"
-        let effFirstAsst: String? = tailIsAsst ? (cleanFirstAsst.isEmpty ? cleanTail : cleanFirstAsst) : nil
         let boundary = ConfirmedBoundary(
           jobId: pending.jobId,
           userId: cleanUser,
-          firstAssistantId: effFirstAsst,
-          tailId: effTailId,
-          tailRole: effTailRole
+          firstAssistantId: resolved.firstId,
+          tailId: resolved.tailId,
+          tailRole: resolved.tailRole,
+          assistantIds: resolved.chain
         )
         state.confirmedBoundary = boundary
         state.pendingAttempt = nil
@@ -720,7 +1493,10 @@ struct GroupSession {
           return .blockedUnsettled
         }
         jobLockedThread[pending.jobId] = key
-        runtimeLeases.removeValue(forKey: leaseKey(pending.jobId, pending.attemptSeq))
+        // Old task execution, polling, sending, and stopping privileges are permanently cleared:
+        runtimeLeases.removeValue(forKey: lk)
+        runtimeSentPrompts.removeValue(forKey: lk)
+        firstSendPermitsBySlot.removeValue(forKey: slot)
         return .allow(
           formalThreadId: cleanTid,
           priorRowId: boundary.tailId,
@@ -734,38 +1510,142 @@ struct GroupSession {
     }
 
     /// Reconciles an unsettled placeholder (`/c/new`) creation attempt.
-    /// Never adopts a formal thread ID from whatever page is currently open:
-    /// only an unbroken same-document pre-submit revocation can release the marker.
+    /// Allows pre-submit revocation ONLY under an unbroken same-document runtime lease,
+    /// or read-only promotion/settlement ONLY when independent creation + submission records
+    /// match `(createActionId, SubmitOperationKey, formalThreadId, uniqueUserId)` and exclusions pass.
     mutating func applyPlaceholderReconciliation(
       slot: SlotKey,
       jobId: String,
       observation: PageObservation,
       currentSource: Source?,
       currentAccountGen: Int,
+      mainChatThreadIds: Set<String> = [],
+      evidenceProvider: SiteEvidenceProvider = .unknown,
       persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
     ) -> PreSendDecision {
       guard let ph = placeholderBySlot[slot], ph.jobId == jobId else {
         return .blockedUnsettled
       }
-      guard observation == .revokedBeforeSubmit,
-            ph.observedUserId == nil,
-            isExclusiveLeaseIntact(
-              jobId: ph.jobId,
-              attemptSeq: ph.attemptSeq,
-              currentSource: currentSource,
-              currentAccountGen: currentAccountGen,
-              expectedSessionGen: ph.sessionGen
-            ) else {
+      let lk = leaseKey(ph.jobId, ph.attemptSeq)
+      switch observation {
+      case .revokedBeforeSubmit:
+        guard ph.observedUserId == nil,
+              isExclusiveLeaseIntact(
+                jobId: ph.jobId,
+                attemptSeq: ph.attemptSeq,
+                currentSource: currentSource,
+                currentAccountGen: currentAccountGen,
+                expectedSessionGen: ph.sessionGen
+              ) else {
+          return .blockedUnsettled
+        }
+        let prevPlaceholders = placeholderBySlot
+        placeholderBySlot.removeValue(forKey: slot)
+        guard persist(snapshot()) else {
+          placeholderBySlot = prevPlaceholders
+          return .blockedUnsettled
+        }
+        runtimeLeases.removeValue(forKey: lk)
+        runtimeSentPrompts.removeValue(forKey: lk)
+        return .allow(formalThreadId: nil, priorRowId: "", priorRowRole: "", requiredBaselineIds: [])
+
+      case .confirmedUserTurn(let userId, let firstAssistantId, let tailRowId, let tailRowRole, let observedTid, let turnAssistantIds, let observedUserText):
+        let cleanTid = (observedTid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUser = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanActionId = (ph.createActionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !Self.isPlaceholderSegment(cleanTid),
+              !cleanUser.isEmpty,
+              !cleanActionId.isEmpty,
+              canClaimNewFormalThread(
+                slot: slot,
+                threadId: cleanTid,
+                beforeThreadId: ph.beforeThreadId,
+                mainChatThreadIds: mainChatThreadIds
+              ) else {
+          return .blockedUnsettled
+        }
+        if let prevObsUser = ph.observedUserId, prevObsUser != cleanUser {
+          return .blockedUnsettled
+        }
+        let expectedOp = SubmitOperationKey(
+          accountId: slot.accountId,
+          groupId: slot.groupId,
+          topicEpoch: slot.topicEpoch,
+          sessionGen: ph.sessionGen,
+          jobId: ph.jobId,
+          attemptSeq: ph.attemptSeq
+        )
+        guard case .verified(let verifiedSub) = evaluateSubmissionEvidence(
+          operation: expectedOp,
+          expectedFormalThreadId: cleanTid,
+          expectedCreateActionId: cleanActionId,
+          provider: evidenceProvider
+        ), verifiedSub.userId == cleanUser else {
+          return .blockedUnsettled
+        }
+        if let sentEntry = runtimeSentPrompts[lk],
+           Self.isComparableProse(sentEntry.normalizedPrompt),
+           Self.isComparableProse(observedUserText) {
+          let obsNorm = Self.normalizeComparableProse(observedUserText)
+          if obsNorm != sentEntry.normalizedPrompt {
+            return .blockedUnsettled
+          }
+        }
+        guard let resolved = Self.resolveContiguousAssistantChain(
+          userId: cleanUser,
+          firstAssistantId: firstAssistantId,
+          tailRowId: tailRowId,
+          tailRowRole: tailRowRole,
+          turnAssistantIds: turnAssistantIds
+        ) else {
+          return .blockedUnsettled
+        }
+        if ph.observedTailRole == "assistant" {
+          guard resolved.isAssistant,
+                let prevFirst = ph.observedFirstAssistantId,
+                resolved.firstId == prevFirst,
+                Self.isOrderedSubsequence(ph.observedAssistantIds, of: resolved.chain) else {
+            return .blockedUnsettled
+          }
+        }
+        let key = FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)
+        let boundary = ConfirmedBoundary(
+          jobId: ph.jobId,
+          userId: cleanUser,
+          firstAssistantId: resolved.firstId,
+          tailId: resolved.tailId,
+          tailRole: resolved.tailRole,
+          assistantIds: resolved.chain
+        )
+        let prevThreads = threadsByKey
+        let prevPlaceholders = placeholderBySlot
+        threadsByKey[key] = FormalThreadState(
+          ownerGroupId: slot.groupId,
+          ownerTopicEpoch: slot.topicEpoch,
+          retired: false,
+          confirmedBoundary: boundary,
+          pendingAttempt: nil
+        )
+        placeholderBySlot.removeValue(forKey: slot)
+        guard persist(snapshot()) else {
+          threadsByKey = prevThreads
+          placeholderBySlot = prevPlaceholders
+          return .blockedUnsettled
+        }
+        jobLockedThread[ph.jobId] = key
+        runtimeLeases.removeValue(forKey: lk)
+        runtimeSentPrompts.removeValue(forKey: lk)
+        firstSendPermitsBySlot.removeValue(forKey: slot)
+        return .allow(
+          formalThreadId: cleanTid,
+          priorRowId: boundary.tailId,
+          priorRowRole: boundary.tailRole,
+          requiredBaselineIds: boundary.requiredBaselineIds
+        )
+
+      case .unsettled:
         return .blockedUnsettled
       }
-      let prevPlaceholders = placeholderBySlot
-      placeholderBySlot.removeValue(forKey: slot)
-      guard persist(snapshot()) else {
-        placeholderBySlot = prevPlaceholders
-        return .blockedUnsettled
-      }
-      runtimeLeases.removeValue(forKey: leaseKey(ph.jobId, ph.attemptSeq))
-      return .allow(formalThreadId: nil, priorRowId: "", priorRowRole: "", requiredBaselineIds: [])
     }
 
     mutating func beginFormalSendAttempt(
@@ -778,9 +1658,15 @@ struct GroupSession {
       knownEmptyThread: Bool,
       sendSource: Source?,
       mainChatThreadIds: Set<String> = [],
+      inMemorySentPrompt: String? = nil,
       persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> Bool {
       let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard let sendSource,
+            sendSource.generation == sessionGen,
+            let cleanBaseline = Self.sanitizePageOrderIds(baselineIds) else {
+        return false
+      }
       let prevThreads = threadsByKey
       guard verifyOrBindFormalThread(slot: slot, threadId: cleanTid, mainChatThreadIds: mainChatThreadIds) else {
         threadsByKey = prevThreads
@@ -795,49 +1681,77 @@ struct GroupSession {
         threadsByKey = prevThreads
         return false
       }
-      let mergedBase = Self.mergeOrderedIds(state.confirmedBoundary?.requiredBaselineIds ?? [], baselineIds)
+      let permittedEmpty = knownEmptyThread &&
+        cleanBaseline.isEmpty &&
+        state.confirmedBoundary == nil &&
+        hasValidFirstSendPermit(
+          slot: slot,
+          target: .directFormalThread(cleanTid),
+          currentSource: sendSource,
+          currentAccountGen: sessionGen
+        )
+      // Preserve actual page order strictly; never prepend requiredBaselineIds onto baselineIds!
       state.pendingAttempt = PendingAttempt(
         jobId: jobId,
         attemptSeq: attemptSeq,
         sessionGen: sessionGen,
-        baselineIds: mergedBase,
-        knownEmptyThread: knownEmptyThread && mergedBase.isEmpty && state.confirmedBoundary == nil
+        baselineIds: cleanBaseline,
+        knownEmptyThread: permittedEmpty
       )
       threadsByKey[key] = state
       guard persist(snapshot()) else {
         threadsByKey = prevThreads
         return false
       }
-      if let sendSource {
-        runtimeLeases[leaseKey(jobId, attemptSeq)] = RuntimeLease(
-          accountId: slot.accountId,
-          slot: slot,
-          jobId: jobId,
-          attemptSeq: attemptSeq,
-          sendSource: sendSource,
-          exclusiveViewUnbroken: true
-        )
+      let lk = leaseKey(jobId, attemptSeq)
+      runtimeLeases[lk] = RuntimeLease(
+        accountId: slot.accountId,
+        slot: slot,
+        jobId: jobId,
+        attemptSeq: attemptSeq,
+        sendSource: sendSource,
+        exclusiveViewUnbroken: true
+      )
+      let normPrompt = Self.normalizeComparableProse(inMemorySentPrompt)
+      if !normPrompt.isEmpty {
+        runtimeSentPrompts[lk] = RuntimeSentPromptEntry(accountId: slot.accountId, slot: slot, normalizedPrompt: normPrompt)
       }
       return true
     }
 
     mutating func beginPlaceholderSendAttempt(
       slot: SlotKey,
+      createActionId: String? = nil,
       jobId: String,
       attemptSeq: Int,
       sessionGen: Int,
       beforeThreadId: String?,
       sendSource: Source?,
+      inMemorySentPrompt: String? = nil,
       persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> Bool {
-      guard activeFormalThreadId(for: slot) == nil else { return false }
+      guard activeFormalThreadId(for: slot) == nil,
+            let sendSource,
+            sendSource.generation == sessionGen,
+            let permit = validPlaceholderFirstSendPermit(
+              slot: slot,
+              currentSource: sendSource,
+              currentAccountGen: sessionGen
+            ) else {
+        return false
+      }
+      let cleanAction = (createActionId ?? permit.operation.createActionId).trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !cleanAction.isEmpty, cleanAction == permit.operation.createActionId else {
+        return false
+      }
       if let existing = placeholderBySlot[slot], (existing.jobId != jobId || existing.observedUserId != nil) {
         return false
       }
       let prevPlaceholders = placeholderBySlot
-      let cleanBefore = beforeThreadId?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cleanBefore = (beforeThreadId ?? permit.beforeThreadId)?.trimmingCharacters(in: .whitespacesAndNewlines)
       placeholderBySlot[slot] = PlaceholderCreate(
         slot: slot,
+        createActionId: cleanAction,
         jobId: jobId,
         attemptSeq: attemptSeq,
         sessionGen: sessionGen,
@@ -845,21 +1759,25 @@ struct GroupSession {
         observedUserId: nil,
         observedFirstAssistantId: nil,
         observedTailId: nil,
-        observedTailRole: nil
+        observedTailRole: nil,
+        observedAssistantIds: []
       )
       guard persist(snapshot()) else {
         placeholderBySlot = prevPlaceholders
         return false
       }
-      if let sendSource {
-        runtimeLeases[leaseKey(jobId, attemptSeq)] = RuntimeLease(
-          accountId: slot.accountId,
-          slot: slot,
-          jobId: jobId,
-          attemptSeq: attemptSeq,
-          sendSource: sendSource,
-          exclusiveViewUnbroken: true
-        )
+      let lk = leaseKey(jobId, attemptSeq)
+      runtimeLeases[lk] = RuntimeLease(
+        accountId: slot.accountId,
+        slot: slot,
+        jobId: jobId,
+        attemptSeq: attemptSeq,
+        sendSource: sendSource,
+        exclusiveViewUnbroken: true
+      )
+      let normPrompt = Self.normalizeComparableProse(inMemorySentPrompt)
+      if !normPrompt.isEmpty {
+        runtimeSentPrompts[lk] = RuntimeSentPromptEntry(accountId: slot.accountId, slot: slot, normalizedPrompt: normPrompt)
       }
       return true
     }
@@ -872,7 +1790,11 @@ struct GroupSession {
       attemptSeq: Int,
       persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
     ) -> Bool {
-      runtimeLeases.removeValue(forKey: leaseKey(jobId, attemptSeq))
+      let lk = leaseKey(jobId, attemptSeq)
+      runtimeLeases.removeValue(forKey: lk)
+      runtimeSentPrompts.removeValue(forKey: lk)
+      // Deliberately preserves any unconsumed same-source FirstSendPermit for explicit pre-submit
+      // failures (`no_composer` / `retry_soon` / pre-call abort) so user retry can first-send once.
       let cleanTid = formalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       if !cleanTid.isEmpty {
         let key = FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)
@@ -909,6 +1831,17 @@ struct GroupSession {
       return true
     }
 
+    /// Consumes any 1-shot first-send permit and drops the pre-submit revocation lease on `delivery_unknown`
+    /// (or post-submit receipt save failure), preserving the pending record for independent evidence verification.
+    mutating func markAttemptDeliveryUnknown(
+      slot: SlotKey,
+      jobId: String,
+      attemptSeq: Int
+    ) {
+      consumeFirstSendPermit(slot: slot)
+      runtimeLeases.removeValue(forKey: leaseKey(jobId, attemptSeq))
+    }
+
     @discardableResult
     mutating func updateFormalSubmittedBaseline(
       slot: SlotKey,
@@ -918,6 +1851,7 @@ struct GroupSession {
       baselineIds: [String],
       persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
     ) -> Bool {
+      consumeFirstSendPermit(slot: slot)
       let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
       let key = FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)
       guard var state = threadsByKey[key],
@@ -929,14 +1863,21 @@ struct GroupSession {
             pending.attemptSeq == attemptSeq else {
         return false
       }
+      guard let cleanIncoming = Self.sanitizePageOrderIds(baselineIds) else {
+        return false
+      }
       let prevThreads = threadsByKey
-      pending.baselineIds = Self.mergeOrderedIds(state.confirmedBoundary?.requiredBaselineIds ?? [], Self.mergeOrderedIds(pending.baselineIds, baselineIds))
+      // Keep exact page order from submission receipt; if receipt carried no IDs, keep pre-send snapshot.
+      if !cleanIncoming.isEmpty {
+        pending.baselineIds = cleanIncoming
+      }
       if !pending.baselineIds.isEmpty {
         pending.knownEmptyThread = false
       }
       state.pendingAttempt = pending
       threadsByKey[key] = state
       guard persist(snapshot()) else {
+        // Post-submit receipt save failure keeps the pre-send pendingAttempt unsettled on memory & disk.
         threadsByKey = prevThreads
         return false
       }
@@ -944,8 +1885,8 @@ struct GroupSession {
     }
 
     /// Records user/assistant row IDs observed while a live creation turn is still
-    /// on a placeholder path (`/c/new`), enforcing strict monotonicity while keeping
-    /// the placeholder creation association pending until a formal thread ID is proven.
+    /// on a placeholder path (`/c/new`), requiring independent submission evidence
+    /// and enforcing multi-row contiguous assistant monotonicity without premature binding.
     @discardableResult
     mutating func notePlaceholderPollObserved(
       slot: SlotKey,
@@ -956,12 +1897,15 @@ struct GroupSession {
       firstAssistantId: String? = nil,
       tailRowId: String,
       tailRowRole: String,
+      turnAssistantIds: [String]? = nil,
+      evidenceProvider: SiteEvidenceProvider = .unknown,
       persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
     ) -> Bool {
       let cleanUser = pinnedUserId.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !cleanUser.isEmpty,
             var ph = placeholderBySlot[slot],
             ph.jobId == jobId,
+            let cleanActionId = ph.createActionId, !cleanActionId.isEmpty,
             isExclusiveLeaseIntact(
               jobId: ph.jobId,
               attemptSeq: ph.attemptSeq,
@@ -971,29 +1915,56 @@ struct GroupSession {
             ) else {
         return false
       }
+      let expectedOp = SubmitOperationKey(
+        accountId: slot.accountId,
+        groupId: slot.groupId,
+        topicEpoch: slot.topicEpoch,
+        sessionGen: ph.sessionGen,
+        jobId: ph.jobId,
+        attemptSeq: ph.attemptSeq
+      )
+      guard case .verified(let verifiedSub) = evaluateSubmissionEvidence(
+        operation: expectedOp,
+        expectedFormalThreadId: nil,
+        expectedCreateActionId: cleanActionId,
+        provider: evidenceProvider
+      ), verifiedSub.userId == cleanUser else {
+        return false
+      }
       if let prevUser = ph.observedUserId, prevUser != cleanUser {
         return false
       }
-      let cleanTail = tailRowId.trimmingCharacters(in: .whitespacesAndNewlines)
-      let cleanFirstAsst = (firstAssistantId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      let incomingIsAsst = tailRowRole == "assistant" && !cleanTail.isEmpty && cleanTail != cleanUser
-      if ph.observedTailRole == "assistant" && !incomingIsAsst {
+      guard let resolved = Self.resolveContiguousAssistantChain(
+        userId: cleanUser,
+        firstAssistantId: firstAssistantId,
+        tailRowId: tailRowId,
+        tailRowRole: tailRowRole,
+        turnAssistantIds: turnAssistantIds
+      ) else {
         return false
       }
-      let effFirstAsst: String? = incomingIsAsst ? (cleanFirstAsst.isEmpty ? cleanTail : cleanFirstAsst) : nil
-      if let prevFirst = ph.observedFirstAssistantId, effFirstAsst != prevFirst {
-        return false
+      if ph.observedTailRole == "assistant" {
+        guard resolved.isAssistant,
+              let prevFirst = ph.observedFirstAssistantId,
+              resolved.firstId == prevFirst,
+              let prevTail = ph.observedTailId,
+              resolved.chain.contains(prevTail),
+              Self.isOrderedSubsequence(ph.observedAssistantIds, of: resolved.chain) else {
+          return false
+        }
       }
       let nextPh = PlaceholderCreate(
         slot: slot,
+        createActionId: ph.createActionId,
         jobId: ph.jobId,
         attemptSeq: ph.attemptSeq,
         sessionGen: ph.sessionGen,
         beforeThreadId: ph.beforeThreadId,
         observedUserId: cleanUser,
-        observedFirstAssistantId: effFirstAsst ?? ph.observedFirstAssistantId,
-        observedTailId: incomingIsAsst ? cleanTail : cleanUser,
-        observedTailRole: incomingIsAsst ? "assistant" : "user"
+        observedFirstAssistantId: resolved.firstId ?? ph.observedFirstAssistantId,
+        observedTailId: resolved.tailId,
+        observedTailRole: resolved.tailRole,
+        observedAssistantIds: resolved.chain
       )
       if nextPh == ph { return true }
       let prevPlaceholders = placeholderBySlot
@@ -1007,8 +1978,9 @@ struct GroupSession {
     }
 
     /// Promotes an active placeholder creation (`/c/new`) to a formal thread binding
-    /// ONLY when the live creation lease in the exact same document is unbroken and
-    /// the formal thread ID is unclaimed and excluded from main chat & other groups.
+    /// ONLY when the live creation lease in the exact same document is unbroken,
+    /// independent site records link `(createActionId, SubmitOperationKey)` to `(formalThreadId, pinnedUserId)`,
+    /// and main-chat / other-group / old-topic exclusions pass.
     @discardableResult
     mutating func claimFormalThreadFromPlaceholder(
       slot: SlotKey,
@@ -1021,6 +1993,8 @@ struct GroupSession {
       firstAssistantId: String? = nil,
       tailRowId: String,
       tailRowRole: String,
+      turnAssistantIds: [String]? = nil,
+      evidenceProvider: SiteEvidenceProvider = .unknown,
       persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
     ) -> Bool {
       let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1028,6 +2002,7 @@ struct GroupSession {
       guard !cleanUser.isEmpty,
             let ph = placeholderBySlot[slot],
             ph.jobId == jobId,
+            let cleanActionId = ph.createActionId, !cleanActionId.isEmpty,
             isExclusiveLeaseIntact(
               jobId: ph.jobId,
               attemptSeq: ph.attemptSeq,
@@ -1043,26 +2018,70 @@ struct GroupSession {
             ) else {
         return false
       }
+      let expectedOp = SubmitOperationKey(
+        accountId: slot.accountId,
+        groupId: slot.groupId,
+        topicEpoch: slot.topicEpoch,
+        sessionGen: ph.sessionGen,
+        jobId: ph.jobId,
+        attemptSeq: ph.attemptSeq
+      )
+      guard case .verified(let verifiedSub) = evaluateSubmissionEvidence(
+        operation: expectedOp,
+        expectedFormalThreadId: cleanTid,
+        expectedCreateActionId: cleanActionId,
+        provider: evidenceProvider
+      ), verifiedSub.userId == cleanUser else {
+        return false
+      }
+      if let currentSource {
+        let createCheck = CreationEvidenceQuery(
+          operation: CreateOperationKey(
+            accountId: slot.accountId,
+            groupId: slot.groupId,
+            topicEpoch: slot.topicEpoch,
+            sessionGen: ph.sessionGen,
+            createActionId: cleanActionId,
+            source: currentSource
+          ),
+          currentSource: currentSource,
+          currentPathname: "/thread/\(cleanTid)",
+          candidateFormalThreadId: cleanTid
+        )
+        if case .mismatch = evidenceProvider.readCreation(createCheck) {
+          return false
+        }
+      }
       if let prevUser = ph.observedUserId, prevUser != cleanUser {
         return false
       }
-      let cleanTail = tailRowId.trimmingCharacters(in: .whitespacesAndNewlines)
-      let cleanFirstAsst = (firstAssistantId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      let incomingIsAsst = tailRowRole == "assistant" && !cleanTail.isEmpty && cleanTail != cleanUser
-      if ph.observedTailRole == "assistant" && !incomingIsAsst {
+      guard let resolved = Self.resolveContiguousAssistantChain(
+        userId: cleanUser,
+        firstAssistantId: firstAssistantId,
+        tailRowId: tailRowId,
+        tailRowRole: tailRowRole,
+        turnAssistantIds: turnAssistantIds
+      ) else {
         return false
       }
-      let effFirstAsst: String? = incomingIsAsst ? (cleanFirstAsst.isEmpty ? cleanTail : cleanFirstAsst) : nil
-      if let prevFirst = ph.observedFirstAssistantId, effFirstAsst != prevFirst {
-        return false
+      if ph.observedTailRole == "assistant" {
+        guard resolved.isAssistant,
+              let prevFirst = ph.observedFirstAssistantId,
+              resolved.firstId == prevFirst,
+              let prevTail = ph.observedTailId,
+              resolved.chain.contains(prevTail),
+              Self.isOrderedSubsequence(ph.observedAssistantIds, of: resolved.chain) else {
+          return false
+        }
       }
       let key = FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)
       let boundary = ConfirmedBoundary(
         jobId: jobId,
         userId: cleanUser,
-        firstAssistantId: effFirstAsst ?? ph.observedFirstAssistantId,
-        tailId: incomingIsAsst ? cleanTail : cleanUser,
-        tailRole: incomingIsAsst ? "assistant" : "user"
+        firstAssistantId: resolved.firstId ?? ph.observedFirstAssistantId,
+        tailId: resolved.tailId,
+        tailRole: resolved.tailRole,
+        assistantIds: resolved.chain
       )
       let prevThreads = threadsByKey
       let prevPlaceholders = placeholderBySlot
@@ -1079,27 +2098,46 @@ struct GroupSession {
         placeholderBySlot = prevPlaceholders
         return false
       }
+      let lk = leaseKey(ph.jobId, ph.attemptSeq)
       jobLockedThread[jobId] = key
-      runtimeLeases.removeValue(forKey: leaseKey(ph.jobId, ph.attemptSeq))
+      runtimeLeases.removeValue(forKey: lk)
+      runtimeSentPrompts.removeValue(forKey: lk)
+      firstSendPermitsBySlot.removeValue(forKey: slot)
       return true
     }
 
-    /// Settles and monotonically updates the confirmed turn boundary on a formal thread.
-    /// Rejects any user-row swap, assistant-row swap, thread swap, or assistant -> user tail regression.
+    /// Settles and monotonically updates the confirmed turn boundary on a formal thread
+    /// (shared by live polling and `recoverOnly`).
+    /// Enforces `可执行` (source/generation/ownership match), `已独立确认本轮` (independent
+    /// `SubmissionEvidence` matching `SubmitOperationKey + formalThreadId + pinnedUserId`),
+    /// ordered `required` subsequence in `baselineIds`, and multi-row contiguous assistant tail locking.
     @discardableResult
     mutating func notePollConfirmed(
       slot: SlotKey,
       formalThreadId: String,
-      jobId: String,
+      operation: SubmitOperationKey,
+      currentSource: Source?,
+      currentAccountGen: Int,
       pinnedUserId: String,
       firstAssistantId: String? = nil,
       tailRowId: String,
       tailRowRole: String,
+      turnAssistantIds: [String]? = nil,
+      evidenceProvider: SiteEvidenceProvider = .unknown,
       persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
     ) -> Bool {
       let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
       let cleanUser = pinnedUserId.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !Self.isPlaceholderSegment(cleanTid), !cleanUser.isEmpty, !jobId.isEmpty else {
+      let jobId = operation.jobId
+      guard !Self.isPlaceholderSegment(cleanTid),
+            !cleanUser.isEmpty,
+            !jobId.isEmpty,
+            let currentSource,
+            currentSource.generation == currentAccountGen,
+            operation.accountId == slot.accountId,
+            operation.groupId == slot.groupId,
+            operation.topicEpoch == slot.topicEpoch,
+            operation.sessionGen == currentAccountGen else {
         return false
       }
       let key = FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)
@@ -1112,35 +2150,60 @@ struct GroupSession {
             state.ownerTopicEpoch == slot.topicEpoch else {
         return false
       }
-      let cleanTail = tailRowId.trimmingCharacters(in: .whitespacesAndNewlines)
-      let cleanFirstAsst = (firstAssistantId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      let incomingIsAsst = tailRowRole == "assistant" && !cleanTail.isEmpty && cleanTail != cleanUser
-      let effFirstAsst: String? = incomingIsAsst ? (cleanFirstAsst.isEmpty ? cleanTail : cleanFirstAsst) : nil
-      let effTailId = incomingIsAsst ? cleanTail : cleanUser
-      let effTailRole = incomingIsAsst ? "assistant" : "user"
+      guard case .verified(let verifiedSub) = evaluateSubmissionEvidence(
+        operation: operation,
+        expectedFormalThreadId: cleanTid,
+        expectedCreateActionId: nil,
+        provider: evidenceProvider
+      ), verifiedSub.userId == cleanUser else {
+        return false
+      }
+      guard let resolved = Self.resolveContiguousAssistantChain(
+        userId: cleanUser,
+        firstAssistantId: firstAssistantId,
+        tailRowId: tailRowId,
+        tailRowRole: tailRowRole,
+        turnAssistantIds: turnAssistantIds
+      ) else {
+        return false
+      }
 
       if let pending = state.pendingAttempt {
-        guard pending.jobId == jobId else { return false }
-        let baseSet = Set(pending.baselineIds)
-        if baseSet.contains(cleanUser) { return false }
-        if incomingIsAsst && (baseSet.contains(effTailId) || (effFirstAsst != nil && baseSet.contains(effFirstAsst!))) {
+        guard pending.jobId == jobId,
+              pending.attemptSeq == operation.attemptSeq,
+              pending.sessionGen == operation.sessionGen else {
           return false
         }
+        if let prevB = state.confirmedBoundary {
+          guard Self.isOrderedSubsequence(prevB.requiredBaselineIds, of: pending.baselineIds),
+                Self.isOrderedSubsequence(prevB.assistantChainIds, of: pending.baselineIds) else {
+            return false
+          }
+        }
+        let baseSet = Set(pending.baselineIds)
+        if baseSet.contains(cleanUser) || resolved.chain.contains(where: { baseSet.contains($0) }) {
+          return false
+        }
+      } else if state.confirmedBoundary?.jobId != jobId {
+        // Cannot overwrite or confirm a new turn without a matching pendingAttempt for this jobId.
+        return false
       }
 
       if let prev = state.confirmedBoundary {
         if prev.jobId == jobId {
           guard cleanUser == prev.userId else { return false }
-          if prev.tailRole == "assistant" && !incomingIsAsst {
-            return false
-          }
-          if let lockedFirst = prev.firstAssistantId, effFirstAsst != lockedFirst {
-            return false
+          if prev.tailRole == "assistant" {
+            guard resolved.isAssistant,
+                  let lockedFirst = prev.firstAssistantId,
+                  resolved.firstId == lockedFirst,
+                  resolved.chain.contains(prev.tailId),
+                  Self.isOrderedSubsequence(prev.assistantChainIds, of: resolved.chain) else {
+              return false
+            }
           }
         } else {
-          let prevIds = Set(prev.requiredBaselineIds)
-          if prevIds.contains(cleanUser) { return false }
-          if incomingIsAsst && (prevIds.contains(effTailId) || (effFirstAsst != nil && prevIds.contains(effFirstAsst!))) {
+          let prevIds = prev.allTurnIds
+          if prevIds.contains(cleanUser) || resolved.chain.contains(where: { prevIds.contains($0) }) {
             return false
           }
         }
@@ -1149,9 +2212,10 @@ struct GroupSession {
       let nextBoundary = ConfirmedBoundary(
         jobId: jobId,
         userId: cleanUser,
-        firstAssistantId: effFirstAsst,
-        tailId: effTailId,
-        tailRole: effTailRole
+        firstAssistantId: resolved.firstId,
+        tailId: resolved.tailId,
+        tailRole: resolved.tailRole,
+        assistantIds: resolved.chain
       )
       if state.pendingAttempt == nil && state.confirmedBoundary == nextBoundary {
         jobLockedThread[jobId] = key
@@ -1167,8 +2231,51 @@ struct GroupSession {
         return false
       }
       jobLockedThread[jobId] = key
+      firstSendPermitsBySlot.removeValue(forKey: slot)
       if let clearedPending {
-        runtimeLeases.removeValue(forKey: leaseKey(clearedPending.jobId, clearedPending.attemptSeq))
+        let lk = leaseKey(clearedPending.jobId, clearedPending.attemptSeq)
+        runtimeLeases.removeValue(forKey: lk)
+        runtimeSentPrompts.removeValue(forKey: lk)
+      }
+      return true
+    }
+
+    /// Evaluates `可定向停止 = 可执行且已独立确认本轮` (DOM unique-target check is performed by `buildStopGroupWebViewJs`).
+    func canExecuteTargetedStop(
+      slot: SlotKey,
+      formalThreadId: String,
+      operation: SubmitOperationKey,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      evidenceProvider: SiteEvidenceProvider = .unknown
+    ) -> Bool {
+      let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !Self.isPlaceholderSegment(cleanTid),
+            let currentSource,
+            currentSource.generation == currentAccountGen,
+            operation.accountId == slot.accountId,
+            operation.groupId == slot.groupId,
+            operation.topicEpoch == slot.topicEpoch,
+            operation.sessionGen == currentAccountGen else {
+        return false
+      }
+      let key = FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)
+      guard let state = threadsByKey[key],
+            !state.retired,
+            state.ownerGroupId == slot.groupId,
+            state.ownerTopicEpoch == slot.topicEpoch,
+            state.pendingAttempt == nil,
+            let confirmed = state.confirmedBoundary,
+            confirmed.jobId == operation.jobId else {
+        return false
+      }
+      guard case .verified(let verifiedSub) = evaluateSubmissionEvidence(
+        operation: operation,
+        expectedFormalThreadId: cleanTid,
+        expectedCreateActionId: nil,
+        provider: evidenceProvider
+      ), verifiedSub.userId == confirmed.userId else {
+        return false
       }
       return true
     }
