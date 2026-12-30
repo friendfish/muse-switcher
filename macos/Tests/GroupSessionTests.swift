@@ -1715,6 +1715,203 @@ enum GroupSessionTests {
       try check(ledger.confirmedTurn(forSlot: slot, formalThreadId: "side_chain", jobId: "job_c1")?.assistantChainIds == ["a1", "a2", "a3"])
     }
 
+    test("Review #6556286925 Item 3: requiredBaselineIds unifies [userId] + assistantChainIds and rejects missing middle segment [u1, a1, a3] across pre-send validation and settlement") {
+      var ledger = GroupSession.PendingTurnLedger()
+      let session = GroupSession()
+      let evidenceBook = GroupSession.MockSiteEvidenceBook()
+      let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gMid", topicEpoch: 0)
+      let src = session.source(view: view, document: UUID())
+
+      let op1 = GroupSession.SubmitOperationKey(
+        accountId: "acc1", groupId: "gMid", topicEpoch: 0,
+        sessionGen: session.generation, jobId: "job_m1", attemptSeq: 0
+      )
+      evidenceBook.recordSubmission(operation: op1, formalThreadId: "side_mid", userId: "u1")
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "side_mid", jobId: "job_m1", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: [], knownEmptyThread: false,
+        sendSource: src, persist: { _ in true }
+      ))
+      try check(ledger.notePollConfirmed(
+        slot: slot, formalThreadId: "side_mid", operation: op1,
+        currentSource: src, currentAccountGen: session.generation,
+        pinnedUserId: "u1", firstAssistantId: "a1", tailRowId: "a3", tailRowRole: "assistant",
+        turnAssistantIds: ["a1", "a2", "a3"], evidenceProvider: evidenceBook.provider
+      ))
+      guard let boundary = ledger.confirmedBoundary(forSlot: slot, formalThreadId: "side_mid") else {
+        throw Failure(line: #line)
+      }
+      try check(boundary.requiredBaselineIds == ["u1", "a1", "a2", "a3"])
+
+      if case .allow(_, _, _, let reqIds) = ledger.checkBeforeSend(slot: slot, boundFormalThreadId: "side_mid") {
+        try check(reqIds == ["u1", "a1", "a2", "a3"])
+      } else {
+        throw Failure(line: #line)
+      }
+
+      typealias Row = GroupSession.PendingTurnLedger.DomRow
+      // Missing middle `a2` ([u1, a1, a3]) or unhydrated role MUST fail pre-send DOM history validation:
+      try check(!GroupSession.PendingTurnLedger.validatePreSendDomHistory(
+        rows: [Row(id: "u1", role: "user"), Row(id: "a1", role: "assistant"), Row(id: "a3", role: "assistant")],
+        requiredBoundary: boundary,
+        allowKnownEmpty: false
+      ))
+      try check(!GroupSession.PendingTurnLedger.validatePreSendDomHistory(
+        rows: [Row(id: "u1", role: "user"), Row(id: "a1", role: ""), Row(id: "a2", role: "assistant"), Row(id: "a3", role: "assistant")],
+        requiredBoundary: boundary,
+        allowKnownEmpty: false
+      ))
+      // Restored [u1, a1, a2, a3] passes pre-send validation and settles Turn 2 via independent evidence even if script return dropped:
+      try check(GroupSession.PendingTurnLedger.validatePreSendDomHistory(
+        rows: [Row(id: "u1", role: "user"), Row(id: "a1", role: "assistant"), Row(id: "a2", role: "assistant"), Row(id: "a3", role: "assistant")],
+        requiredBoundary: boundary,
+        allowKnownEmpty: false
+      ))
+      let op2 = GroupSession.SubmitOperationKey(
+        accountId: "acc1", groupId: "gMid", topicEpoch: 0,
+        sessionGen: session.generation, jobId: "job_m2", attemptSeq: 0
+      )
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "side_mid", jobId: "job_m2", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: ["u1", "a1", "a2", "a3"], knownEmptyThread: false,
+        sendSource: src, persist: { _ in true }
+      ))
+      ledger.markAttemptDeliveryUnknown(slot: slot, jobId: "job_m2", attemptSeq: 0)
+      evidenceBook.recordSubmission(operation: op2, formalThreadId: "side_mid", userId: "u2")
+      let reconcileDecision = ledger.applyFormalReconciliation(
+        slot: slot, formalThreadId: "side_mid", jobId: "job_m2",
+        observation: .confirmedInDom(
+          currentThreadId: "side_mid", confirmedUserId: "u2", observedUserText: "第二问",
+          firstAssistantId: "b1", tailRowId: "b1", tailRowRole: "assistant", turnAssistantIds: ["b1"]
+        ),
+        currentSource: src, currentAccountGen: session.generation,
+        evidenceProvider: evidenceBook.provider
+      )
+      if case .allow(let tid, let pId, _, let req2) = reconcileDecision {
+        try check(tid == "side_mid" && pId == "b1" && req2 == ["u2", "b1"])
+      } else {
+        throw Failure(line: #line)
+      }
+    }
+
+    test("Review #6556286925 Item 4: beginCreateAction pre-registers action & initial source before click, waits read-only on delayed route/evidence, and aborts on source change or mismatch") {
+      var ledger = GroupSession.PendingTurnLedger()
+      let session = GroupSession()
+      let evidenceBook = GroupSession.MockSiteEvidenceBook()
+      let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gPreClick", topicEpoch: 0)
+      let src1 = session.source(view: view, document: UUID())
+
+      let op = GroupSession.CreateOperationKey(
+        accountId: "acc1", groupId: "gPreClick", topicEpoch: 0,
+        sessionGen: session.generation, createActionId: "act_pre_1", source: src1
+      )
+      try check(ledger.beginCreateAction(slot: slot, operation: op, currentAccountGen: session.generation))
+      try check(ledger.activeCreateAction(for: slot) == op)
+      // Duplicate create registration on same slot while pending or bound is rejected:
+      let opDup = GroupSession.CreateOperationKey(
+        accountId: "acc1", groupId: "gPreClick", topicEpoch: 0,
+        sessionGen: session.generation, createActionId: "act_pre_2", source: src1
+      )
+      try check(!ledger.beginCreateAction(slot: slot, operation: opDup, currentAccountGen: session.generation))
+
+      // Delayed route transition (candidateFormalThreadId still nil after recordDirectCreation) stays .waitReadOnly instead of mismatch:
+      evidenceBook.recordDirectCreation(operation: op, formalThreadId: "side_delayed")
+      try check(ledger.evaluateCreationGate(
+        slot: slot, operation: op, currentSource: src1, currentAccountGen: session.generation,
+        currentPathname: "/thread/main_1", candidateFormalThreadId: nil,
+        beforeThreadId: "main_1", mainChatThreadIds: ["main_1"], evidenceProvider: evidenceBook.provider
+      ) == .waitReadOnly)
+
+      // Once SPA route arrives on /thread/side_delayed on the same source, gate binds once and clears pending create action:
+      try check(ledger.evaluateCreationGate(
+        slot: slot, operation: op, currentSource: src1, currentAccountGen: session.generation,
+        currentPathname: "/thread/side_delayed", candidateFormalThreadId: "side_delayed",
+        beforeThreadId: "main_1", mainChatThreadIds: ["main_1"], evidenceProvider: evidenceBook.provider
+      ) == .boundDirectFormalThread(threadId: "side_delayed"))
+      try check(ledger.activeCreateAction(for: slot) == nil)
+
+      // Source change mid-wait on another slot immediately rejects and clears pending create action:
+      let slotNav = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gPreNav", topicEpoch: 0)
+      let opNav = GroupSession.CreateOperationKey(
+        accountId: "acc1", groupId: "gPreNav", topicEpoch: 0,
+        sessionGen: session.generation, createActionId: "act_nav", source: src1
+      )
+      try check(ledger.beginCreateAction(slot: slotNav, operation: opNav, currentAccountGen: session.generation))
+      let src2 = session.source(view: view, document: UUID())
+      if case .rejected = ledger.evaluateCreationGate(
+        slot: slotNav, operation: opNav, currentSource: src2, currentAccountGen: session.generation,
+        currentPathname: "/thread/new_after_nav", candidateFormalThreadId: "new_after_nav",
+        beforeThreadId: nil, evidenceProvider: evidenceBook.provider
+      ) {
+        try check(ledger.activeCreateAction(for: slotNav) == nil)
+      } else {
+        throw Failure(line: #line)
+      }
+    }
+
+    test("Review #6556286925 Item 5: revokeExplicitlyUnsubmitted latches awaitingUnsubmittedCleanup on disk failure, blocks new attempts until saved, and preserves same-source FirstSendPermit") {
+      var ledger = GroupSession.PendingTurnLedger()
+      let session = GroupSession()
+      let evidenceBook = GroupSession.MockSiteEvidenceBook()
+      let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gLatch", topicEpoch: 0)
+      let src1 = session.source(view: view, document: UUID())
+
+      let createOp = GroupSession.CreateOperationKey(
+        accountId: "acc1", groupId: "gLatch", topicEpoch: 0,
+        sessionGen: session.generation, createActionId: "act_latch", source: src1
+      )
+      evidenceBook.recordDirectCreation(operation: createOp, formalThreadId: "side_latch")
+      try check(ledger.evaluateCreationGate(
+        slot: slot, operation: createOp, currentSource: src1, currentAccountGen: session.generation,
+        currentPathname: "/thread/side_latch", candidateFormalThreadId: "side_latch",
+        beforeThreadId: nil, evidenceProvider: evidenceBook.provider
+      ) == .boundDirectFormalThread(threadId: "side_latch"))
+
+      // Attempt 0 writes pendingAttempt to disk, then hits explicit pre-submit `no_composer` while cleanup save fails:
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "side_latch", jobId: "job_nc_0", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: [], knownEmptyThread: true,
+        sendSource: src1, persist: { _ in true }
+      ))
+      try check(!ledger.revokeExplicitlyUnsubmitted(
+        slot: slot, formalThreadId: "side_latch", jobId: "job_nc_0", attemptSeq: 0,
+        persist: { _ in false }
+      ))
+      try check(ledger.hasPendingUnsubmittedCleanup(slot: slot, formalThreadId: "side_latch"))
+
+      // While disk save still fails, new send attempts and reconciliation are strictly blocked:
+      try check(!ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "side_latch", jobId: "job_nc_1", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: [], knownEmptyThread: true,
+        sendSource: src1, persist: { _ in true }
+      ))
+      try check(ledger.applyFormalReconciliation(
+        slot: slot, formalThreadId: "side_latch", jobId: "job_nc_0",
+        observation: .unsettled, currentSource: src1, currentAccountGen: session.generation,
+        persist: { _ in false }
+      ) == .blockedUnsettled)
+
+      // Once storage recovers, reconciliation cleans up the unsubmitted record without waiting for any user row,
+      // and same-source `src1` retains its 1-shot FirstSendPermit while different-source `src2` cannot use it:
+      if case .allow = ledger.applyFormalReconciliation(
+        slot: slot, formalThreadId: "side_latch", jobId: "job_nc_0",
+        observation: .unsettled, currentSource: src1, currentAccountGen: session.generation,
+        persist: { _ in true }
+      ) {
+        try check(!ledger.hasPendingUnsubmittedCleanup(slot: slot, formalThreadId: "side_latch"))
+      } else {
+        throw Failure(line: #line)
+      }
+      let src2 = session.source(view: view, document: UUID())
+      try check(!ledger.hasValidFirstSendPermit(slot: slot, target: .directFormalThread("side_latch"), currentSource: src2, currentAccountGen: session.generation))
+      try check(ledger.hasValidFirstSendPermit(slot: slot, target: .directFormalThread("side_latch"), currentSource: src1, currentAccountGen: session.generation))
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "side_latch", jobId: "job_nc_recovered", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: [], knownEmptyThread: true,
+        sendSource: src1, persist: { _ in true }
+      ))
+    }
+
     print("GroupSession: \(total - failed)/\(total) passed")
     if failed > 0 { exit(1) }
   }

@@ -2440,6 +2440,41 @@ enum MuseScripts {
           visibleButtonLabels.push(label);
           if (visibleButtonLabels.length >= 12) break;
         }
+        const resolveStrictChatColumn = (comp) => {
+          const winH = window.innerHeight || document.documentElement.clientHeight || 800;
+          if (comp && comp.isConnected) {
+            let cur = comp.parentElement;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+              const r = cur.getBoundingClientRect();
+              if (r.height >= winH * 0.5 && r.width >= 220) return cur;
+              cur = cur.parentElement;
+            }
+          }
+          return document.querySelector('main, [role="main"]') || document.body || document;
+        };
+        const strictChatCol = resolveStrictChatColumn(composer);
+        const strictSearchRoot = (() => {
+          for (const sel of (adapter.messageListSelectors || [])) {
+            if (!sel || sel === 'main') continue;
+            try {
+              const el = strictChatCol.querySelector(sel);
+              if (el && el.getBoundingClientRect().height > 10) return el;
+            } catch (_) {}
+          }
+          return strictChatCol.querySelector('[data-testid="message-list"], [data-testid*="chat-messages" i], [data-testid*="message-feed" i]') || strictChatCol;
+        })();
+        const messageRows = [];
+        const strictSeenIds = new Set();
+        let hasDuplicateMessageIds = false;
+        for (const el of Array.from(strictSearchRoot.querySelectorAll('[data-message-id], [data-message-role]'))) {
+          const id = (el.getAttribute('data-message-id') || '').trim();
+          const role = (el.getAttribute('data-message-role') || '').trim().toLowerCase();
+          if (id) {
+            if (strictSeenIds.has(id)) hasDuplicateMessageIds = true;
+            else strictSeenIds.add(id);
+          }
+          messageRows.push({ id, role });
+        }
         return JSON.stringify({
           ok: true,
           url: location.href,
@@ -2462,7 +2497,41 @@ enum MuseScripts {
           chatColumnTextLength,
           fallbackTextLength,
           visibleButtonLabels,
-          messageIds: Array.from((mainEl || chatColumnEl || document).querySelectorAll('[data-message-id]')).map((el) => el.getAttribute('data-message-id')).filter(Boolean),
+          messageIds: messageRows.map((r) => r.id).filter(Boolean),
+          messageRows,
+          hasDuplicateMessageIds,
+        });
+      } catch (err) {
+        return JSON.stringify({ ok: false, error: String(err && (err.message || err)) });
+      }
+    })();
+"""#.replacingOccurrences(of: "__PAYLOAD__", with: payloadJson)
+  }
+
+  /// Read-only liveness & auth check used while PoC `SubmissionEvidence` is `.unknown`:
+  /// never learns user rows, never updates `lastText` or DOM job caches, and never deletes/cleans up jobs.
+  static func buildGroupUnknownEvidenceCheckJs(jobId: String, sessionGen: Int) -> String {
+    let payloadJson = "{\"jobId\":\(jsonString(jobId)),\"sessionGen\":\(sessionGen)}"
+    return #"""
+    (() => {
+      try {
+        const __args = __PAYLOAD__;
+        const authInvalid = Boolean(
+          (window.__museGroupSession && window.__museGroupSession.blocked) ||
+          (window.__museAuthCheck && window.__museAuthCheck.status === 'invalid' && (window.__museAuthCheck.failCount || 0) >= 2)
+        );
+        const sessionInvalidated = Boolean(
+          window.__museInvalidatedThroughGen !== undefined &&
+          (__args.sessionGen || 0) <= (window.__museInvalidatedThroughGen || 0)
+        );
+        const jobPresent = Boolean(window.__museGroupJobs && window.__museGroupJobs[__args.jobId]);
+        return JSON.stringify({
+          ok: true,
+          authInvalid,
+          sessionInvalidated,
+          jobPresent,
+          pathname: location.pathname || '/',
+          url: location.href || '',
         });
       } catch (err) {
         return JSON.stringify({ ok: false, error: String(err && (err.message || err)) });
@@ -2591,8 +2660,8 @@ enum MuseScripts {
 """#.replacingOccurrences(of: "__PAYLOAD__", with: payloadJson)
   }
 
-  static func buildGroupSendJs(adapter: SiteAdapterConfig, jobId: String, promptText: String, attachments: [GroupChatAttachment] = [], recoverOnly: Bool = false, recoverLastText: String = "", strictGuard: Bool = false, expectedPath: String = "", sessionGen: Int = 0, baselineMessageIdsOverride: [String]? = nil, confirmedNewThreadPath: String = "", priorRowId: String = "", priorRowRole: String = "", requiredBaselineIds: [String] = [], recoverPinnedUserId: String = "", recoverFirstAssistantId: String = "", recoverTailRowId: String = "", recoverTailRowRole: String = "", recoverAssistantIds: [String] = []) -> String {
-    let payloadJson = "{\"adapter\":\(jsonString(adapter)),\"jobId\":\(jsonString(jobId)),\"promptText\":\(jsonString(promptText)),\"attachments\":\(jsonString(attachments)),\"recoverOnly\":\(recoverOnly ? "true" : "false"),\"recoverLastText\":\(jsonString(recoverLastText)),\"strictGuard\":\(strictGuard ? "true" : "false"),\"expectedPath\":\(jsonString(expectedPath)),\"sessionGen\":\(sessionGen),\"baselineMessageIdsOverride\":\(baselineMessageIdsOverride.map { jsonString($0) } ?? "null"),\"confirmedNewThreadPath\":\(jsonString(confirmedNewThreadPath)),\"priorRow\":{\"id\":\(jsonString(priorRowId)),\"role\":\(jsonString(priorRowRole))},\"requiredBaselineIds\":\(jsonString(requiredBaselineIds)),\"recoverTurn\":{\"userId\":\(jsonString(recoverPinnedUserId)),\"firstAssistantId\":\(jsonString(recoverFirstAssistantId)),\"tailId\":\(jsonString(recoverTailRowId)),\"tailRole\":\(jsonString(recoverTailRowRole)),\"assistantIds\":\(jsonString(recoverAssistantIds))}}"
+  static func buildGroupSendJs(adapter: SiteAdapterConfig, jobId: String, promptText: String, attachments: [GroupChatAttachment] = [], recoverOnly: Bool = false, recoverLastText: String = "", strictGuard: Bool = false, expectedPath: String = "", sessionGen: Int = 0, baselineMessageIdsOverride: [String]? = nil, expectedBaselineRows: [[String: String]]? = nil, confirmedNewThreadPath: String = "", priorRowId: String = "", priorRowRole: String = "", requiredBaselineIds: [String] = [], recoverPinnedUserId: String = "", recoverFirstAssistantId: String = "", recoverTailRowId: String = "", recoverTailRowRole: String = "", recoverAssistantIds: [String] = []) -> String {
+    let payloadJson = "{\"adapter\":\(jsonString(adapter)),\"jobId\":\(jsonString(jobId)),\"promptText\":\(jsonString(promptText)),\"attachments\":\(jsonString(attachments)),\"recoverOnly\":\(recoverOnly ? "true" : "false"),\"recoverLastText\":\(jsonString(recoverLastText)),\"strictGuard\":\(strictGuard ? "true" : "false"),\"expectedPath\":\(jsonString(expectedPath)),\"sessionGen\":\(sessionGen),\"baselineMessageIdsOverride\":\(baselineMessageIdsOverride.map { jsonString($0) } ?? "null"),\"expectedBaselineRows\":\(expectedBaselineRows.map { jsonString($0) } ?? "null"),\"confirmedNewThreadPath\":\(jsonString(confirmedNewThreadPath)),\"priorRow\":{\"id\":\(jsonString(priorRowId)),\"role\":\(jsonString(priorRowRole))},\"requiredBaselineIds\":\(jsonString(requiredBaselineIds)),\"recoverTurn\":{\"userId\":\(jsonString(recoverPinnedUserId)),\"firstAssistantId\":\(jsonString(recoverFirstAssistantId)),\"tailId\":\(jsonString(recoverTailRowId)),\"tailRole\":\(jsonString(recoverTailRowRole)),\"assistantIds\":\(jsonString(recoverAssistantIds))}}"
     return #"""
     (() => {
       let mayHaveTouchedPage = false;
@@ -2896,6 +2965,7 @@ enum MuseScripts {
         const baselineStatusBusyCount = countStatusBusyWords();
         let baselineTailEl = null;
         let baselineHasDuplicateIds = false;
+        const baselineMessageRows = [];
         const baselineMessageIds = (() => {
           const ids = []; const seen = new Set();
           try {
@@ -2903,6 +2973,8 @@ enum MuseScripts {
             for (const el of getSearchRoot().querySelectorAll(sel)) {
               if (strictGuard && !recoverOnly) baselineTailEl = el;
               const id = (el.getAttribute('data-message-id') || '').trim();
+              const role = (el.getAttribute('data-message-role') || '').trim().toLowerCase();
+              baselineMessageRows.push({ id, role });
               if (!id) continue;
               if (seen.has(id)) { baselineHasDuplicateIds = true; continue; }
               seen.add(id); ids.push(id);
@@ -3187,6 +3259,26 @@ enum MuseScripts {
           try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
           delete window.__museGroupJobs[jobId];
           return JSON.stringify({ ok: false, status: 'retry_soon', error: '会话历史存在重复消息 ID，等待页面稳定后再发送' });
+        }
+        if (strictGuard && Array.isArray(__args.expectedBaselineRows)) {
+          const expRows = __args.expectedBaselineRows;
+          let seqMatches = baselineMessageRows.length === expRows.length;
+          if (seqMatches) {
+            for (let ri = 0; ri < expRows.length; ri++) {
+              const curRow = baselineMessageRows[ri];
+              const expId = String((expRows[ri] && expRows[ri].id) || '').trim();
+              const expRole = String((expRows[ri] && expRows[ri].role) || '').trim().toLowerCase();
+              if (!curRow.id || (curRow.role !== 'user' && curRow.role !== 'assistant') || curRow.id !== expId || curRow.role !== expRole) {
+                seqMatches = false;
+                break;
+              }
+            }
+          }
+          if (!seqMatches) {
+            try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
+            delete window.__museGroupJobs[jobId];
+            return JSON.stringify({ ok: false, status: 'retry_soon', error: '发送前两次读取的消息序列不一致，等待重新探测后再发送' });
+          }
         }
         if (strictGuard && threadIdOf(expectedPath || '') && baselineMessageIds.length === 0 && !(__args.confirmedNewThreadPath && routeMatches(__args.confirmedNewThreadPath, expectedPath) && routeMatches(__args.confirmedNewThreadPath, location.pathname || ''))) {
           try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
@@ -4898,55 +4990,20 @@ enum MuseScripts {
             if (pos < 0) return null;
             start = pos + 1;
           }
-          const wantVerifiedUid = (typeof verifiedUserId === 'string' && verifiedUserId)
-            ? verifiedUserId
-            : (job.verifiedUserId || '');
-          if (wantVerifiedUid) {
-            if (job.pinnedUserId && job.pinnedUserId !== wantVerifiedUid) return null;
-            const pinnedIdx = messageRows.findIndex(r => r.id === wantVerifiedUid);
-            const pinned = pinnedIdx >= start ? messageRows[pinnedIdx] : null;
-            if (!pinned || pinned.role !== 'user' || base.includes(pinned.id) || isBaselineNode(pinned.el)) return null;
-            const pinParas = Array.from(pinned.el.querySelectorAll('p'));
-            const pinBody = pinParas.length ? pinParas.map(getNodeText).join(' ') : getNodeText(pinned.el);
-            const pinBodyNorm = normWs(pinBody);
-            const plainComparable = (s) => Boolean(s) && !/[`*_#~>|\\]|\][(]/.test(s);
-            if (plainComparable(promptNormWs) && plainComparable(pinBodyNorm) && pinBodyNorm !== promptNormWs) return null;
-            job.verifiedUserId = wantVerifiedUid;
-            job.pinnedUserId = pinned.id;
-            job.pinnedUserEl = pinned.el;
-            return pinned;
-          }
-          if (job.pinnedUserId) {
-            const pinnedIdx = messageRows.findIndex(r => r.id === job.pinnedUserId);
-            const pinned = pinnedIdx >= start ? messageRows[pinnedIdx] : null;
-            if (!pinned || pinned.role !== 'user' || base.includes(pinned.id) || isBaselineNode(pinned.el)) return null;
-            const pinParas = Array.from(pinned.el.querySelectorAll('p'));
-            const pinBody = pinParas.length ? pinParas.map(getNodeText).join(' ') : getNodeText(pinned.el);
-            if (!(promptNormWs && normWs(pinBody) === promptNormWs)) return null;
-            job.pinnedUserEl = pinned.el;
-            return pinned;
-          }
-          if (job.pinnedUserEl) {
-            const pinnedIdx = messageRows.findIndex(r => r.el === job.pinnedUserEl);
-            const pinned = pinnedIdx >= start ? messageRows[pinnedIdx] : null;
-            if (!pinned || pinned.role !== 'user') return null;
-            const pinParas = Array.from(pinned.el.querySelectorAll('p'));
-            const pinBody = pinParas.length ? pinParas.map(getNodeText).join(' ') : getNodeText(pinned.el);
-            if (!(promptNormWs && normWs(pinBody) === promptNormWs)) return null;
-            if (pinned.id) job.pinnedUserId = pinned.id;
-            return pinned;
-          }
-          for (let i = start; i < messageRows.length; i++) {
-            const row = messageRows[i];
-            if (row.role === 'assistant') continue;
-            if (row.role !== 'user' || !row.id || base.includes(row.id) || isBaselineNode(row.el)) return null;
-            const paragraphs = Array.from(row.el.querySelectorAll('p'));
-            const body = paragraphs.length ? paragraphs.map(getNodeText).join(' ') : getNodeText(row.el);
-            if (!(promptNormWs && normWs(body) === promptNormWs)) return null;
-            job.pinnedUserEl = row.el; job.pinnedUserId = row.id;
-            return row;
-          }
-          return null;
+          const wantVerifiedUid = (typeof verifiedUserId === 'string') ? verifiedUserId.trim() : '';
+          if (!wantVerifiedUid) return null;
+          if (job.pinnedUserId && job.pinnedUserId !== wantVerifiedUid) return null;
+          const pinnedIdx = messageRows.findIndex(r => r.id === wantVerifiedUid);
+          const pinned = pinnedIdx >= start ? messageRows[pinnedIdx] : null;
+          if (!pinned || pinned.role !== 'user' || base.includes(pinned.id) || isBaselineNode(pinned.el)) return null;
+          const pinParas = Array.from(pinned.el.querySelectorAll('p'));
+          const pinBody = pinParas.length ? pinParas.map(getNodeText).join(' ') : getNodeText(pinned.el);
+          const pinBodyNorm = normWs(pinBody);
+          const plainComparable = (s) => Boolean(s) && !/[`*_#~>|\\]|\][(]/.test(s);
+          if (plainComparable(promptNormWs) && plainComparable(pinBodyNorm) && pinBodyNorm !== promptNormWs) return null;
+          job.pinnedUserId = pinned.id;
+          job.pinnedUserEl = pinned.el;
+          return pinned;
         };
         const newUserRow = job.strictGuard ? resolveStrictTurn() : null;
         const strictNewTurn = Boolean(newUserRow);

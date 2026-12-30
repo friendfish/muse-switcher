@@ -708,51 +708,137 @@ describe("Offline Functional Regression [53/53] (原页面 18 + 原调度 10 + �
       assert.deepEqual(d.externalTransportCalls, ["extRejoin"]);
     });
 
-    it("[调度对照-05] 显式手动改派（rerouteGroupMessage）至群内有效成员：不受原行失败影响，正常执行 1 次", async () => {
+    it("[调度对照-05] 原任务待发（queued）时手动改派到合格群外 Muse：旧待发任务唤醒后零执行零覆盖，自动备用仍仅选群内合格成员", async () => {
       const d = createDispatchLifecycleHarness();
-      d.addExternalAgent("extRemoved");
-      d.addExternalAgent("extHealthy");
-      const kRemoved = { kind: "api" as const, id: "extRemoved" };
-      const kHealthy = { kind: "api" as const, id: "extHealthy" };
-      d.createGroup("g1", [kRemoved, kHealthy]);
+      d.addExternalAgent("extPrimaryOutBackup", "extBackupOut");
+      d.addExternalAgent("extBackupOut"); // Out-of-group backup: must NOT be picked by automatic failover!
+      d.addExternalAgent("extPrimaryInBackup", "extBackupIn");
+      d.addExternalAgent("extBackupIn"); // In-group backup: MUST be picked by automatic failover!
+      d.addMuseAccount("museOutQualified"); // Out-of-group qualified Muse account
+      d.addMuseAccount("museOutExpired");
+      d.revokeMuseAccount("museOutExpired", "expiry");
 
-      d.enqueueAssistantRow("g1", "msg_reroute", kRemoved);
-      d.removeMemberFromGroup("g1", kRemoved);
-      assert.equal(d.getPersistedDiskRows("g1")[0].status, "error");
+      const kPrimaryPending = { kind: "api" as const, id: "extPrimaryOutBackup" };
+      const kPrimaryAuto = { kind: "api" as const, id: "extPrimaryInBackup" };
+      const kBackupIn = { kind: "api" as const, id: "extBackupIn" };
+      const kMuseOutOk = { kind: "muse" as const, id: "museOutQualified" };
+      const kMuseOutExpired = { kind: "muse" as const, id: "museOutExpired" };
 
-      const rerouted = await d.explicitRerouteMessage({
+      d.createGroup("g1", [kPrimaryPending, kPrimaryAuto, kBackupIn]);
+
+      // 1. Expired out-of-group Muse and non-Muse targets are rejected by manual reroute:
+      const snap0 = d.captureDispatchSnapshot("g1");
+      const gen0 = d.enqueueAssistantRow("g1", "msg_pending_reroute", kPrimaryPending);
+      const rejectExpired = await d.explicitRerouteMessage({
         groupId: "g1",
-        msgId: "msg_reroute",
-        newTarget: kHealthy,
-        replyText: "手动改派成功",
+        msgId: "msg_pending_reroute",
+        newTarget: kMuseOutExpired,
       });
-      assert.equal(rerouted.ok, true);
-      assert.deepEqual(d.externalTransportCalls, ["extHealthy"]);
+      assert.equal(rejectExpired.ok, false);
+      assert.equal(rejectExpired.reason, "target_session_ineligible");
+
+      // 2. While original task is pending (`queued`), manually reroute to qualified OUT-OF-GROUP Muse;
+      //    when old pending task wakes up, it aborts with 0 transport calls and 0 overwrite:
+      const oldPendingRes = await d.executeScheduledTurn({
+        groupId: "g1",
+        msgId: "msg_pending_reroute",
+        expectedMsgGen: gen0,
+        member: kPrimaryPending,
+        snap: snap0,
+        duringQueueWait: async () => {
+          const rerouted = await d.explicitRerouteMessage({
+            groupId: "g1",
+            msgId: "msg_pending_reroute",
+            newTarget: kMuseOutOk,
+            replyText: "群外合格Muse接手成功",
+          });
+          assert.equal(rerouted.ok, true);
+        },
+        replyText: "旧待发任务最终答（绝不可覆盖）",
+      });
+      assert.equal(oldPendingRes.outcome, "aborted_disqualified");
+      assert.deepEqual(d.externalTransportCalls, []);
+      assert.equal(d.getMuseSendCalls(), 1);
       assert.equal(d.getPersistedDiskRows("g1")[0].status, "done");
-      assert.equal(d.getPersistedDiskRows("g1")[0].content, "手动改派成功");
+      assert.deepEqual(d.getPersistedDiskRows("g1")[0].sender, kMuseOutOk);
+      assert.equal(d.getPersistedDiskRows("g1")[0].content, "群外合格Muse接手成功");
+
+      // 3. Automatic backup failover still strictly requires IN-GROUP qualified members:
+      const snapAuto = d.captureDispatchSnapshot("g1");
+      const genOutFail = d.enqueueAssistantRow("g1", "msg_auto_out_backup", kPrimaryPending);
+      const autoOutRes = await d.executeScheduledTurn({
+        groupId: "g1",
+        msgId: "msg_auto_out_backup",
+        expectedMsgGen: genOutFail,
+        member: kPrimaryPending,
+        snap: snapAuto,
+        duringStreamingBeforeComplete: () => ({ failPrimary: true }),
+      });
+      assert.equal(autoOutRes.outcome, "failed_no_failover");
+      assert.equal((d.externalTransportCalls as string[]).includes("extBackupOut"), false);
+
+      const genInOk = d.enqueueAssistantRow("g1", "msg_auto_in_backup", kPrimaryAuto);
+      const autoInRes = await d.executeScheduledTurn({
+        groupId: "g1",
+        msgId: "msg_auto_in_backup",
+        expectedMsgGen: genInOk,
+        member: kPrimaryAuto,
+        snap: snapAuto,
+        duringStreamingBeforeComplete: () => ({ failPrimary: true }),
+        replyText: "群内备用自动接管回复",
+      });
+      assert.equal(autoInRes.outcome, "failover_done");
+      assert.equal(d.getPersistedDiskRows("g1")[2].status, "done");
+      assert.deepEqual(d.getPersistedDiskRows("g1")[2].sender, kBackupIn);
+      assert.equal(d.getPersistedDiskRows("g1")[2].content, "群内备用自动接管回复");
     });
 
-    it("[调度对照-06] 显式手动改派目标已移出群或会话已失效：安全拒绝（0 发送 / 0 传输）", async () => {
+    it("[调度对照-06] 原任务输出中（streaming）手动改派到合格群外 Muse：旧任务迟到流式进度与最终答均不能覆盖新任务", async () => {
       const d = createDispatchLifecycleHarness();
-      d.addMuseAccount("mExpired");
-      d.addExternalAgent("extOut");
-      const kMuse = { kind: "muse" as const, id: "mExpired" };
-      const kOut = { kind: "api" as const, id: "extOut" };
-      d.createGroup("g1", [kMuse, kOut]);
+      d.addMuseAccount("museInStreaming");
+      d.addMuseAccount("museOutTarget"); // Out-of-group qualified Muse account
+      const kInMuse = { kind: "muse" as const, id: "museInStreaming" };
+      const kOutMuse = { kind: "muse" as const, id: "museOutTarget" };
+      d.createGroup("g1", [kInMuse]);
 
-      d.enqueueAssistantRow("g1", "msg_1", kOut);
-      d.removeMemberFromGroup("g1", kOut);
-      d.revokeMuseAccount("mExpired", "expiry");
+      const snap0 = d.captureDispatchSnapshot("g1");
+      const gen0 = d.enqueueAssistantRow("g1", "msg_stream_reroute", kInMuse);
 
-      const toRemoved = await d.explicitRerouteMessage({ groupId: "g1", msgId: "msg_1", newTarget: kOut });
-      assert.equal(toRemoved.ok, false);
-      assert.equal(toRemoved.reason, "target_not_in_group");
+      const oldStreamRes = await d.executeScheduledTurn({
+        groupId: "g1",
+        msgId: "msg_stream_reroute",
+        expectedMsgGen: gen0,
+        member: kInMuse,
+        snap: snap0,
+        duringStreamingBeforeComplete: async (emitProgress) => {
+          // Original task starts streaming partial output:
+          assert.equal(emitProgress("旧任务部分流式输出..."), true);
+          assert.equal(d.getPersistedDiskRows("g1")[0].status, "streaming");
+          assert.equal(d.getPersistedDiskRows("g1")[0].content, "旧任务部分流式输出...");
 
-      const toExpired = await d.explicitRerouteMessage({ groupId: "g1", msgId: "msg_1", newTarget: kMuse });
-      assert.equal(toExpired.ok, false);
-      assert.equal(toExpired.reason, "target_session_ineligible");
-      assert.equal(d.getMuseSendCalls(), 0);
-      assert.deepEqual(d.externalTransportCalls, []);
+          // Mid-stream manual reroute to qualified out-of-group Muse account:
+          const rerouted = await d.explicitRerouteMessage({
+            groupId: "g1",
+            msgId: "msg_stream_reroute",
+            newTarget: kOutMuse,
+            replyText: "群外Muse完整新答",
+          });
+          assert.equal(rerouted.ok, true);
+
+          // Late streaming progress from old task MUST be rejected:
+          assert.equal(emitProgress("旧任务迟到进度（不可覆盖）"), false);
+          assert.equal(d.getPersistedDiskRows("g1")[0].content, "群外Muse完整新答");
+        },
+        replyText: "旧任务最终答（不可覆盖）",
+      });
+
+      assert.equal(oldStreamRes.outcome, "aborted_disqualified");
+      assert.equal(d.getMuseSendCalls(), 2);
+      const finalRow = d.getPersistedDiskRows("g1")[0];
+      assert.equal(finalRow.status, "done");
+      assert.equal(finalRow.error, null);
+      assert.deepEqual(finalRow.sender, kOutMuse);
+      assert.equal(finalRow.content, "群外Muse完整新答");
     });
   });
 

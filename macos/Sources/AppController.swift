@@ -101,16 +101,28 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
   private var activeDownloads: [ObjectIdentifier: (id: String, url: URL)] = [:]
   weak var controller: AppController?
 
-  init(accountId: String, account: MuseAccountRecord, frame: NSRect, controller: AppController, role: WarmMuseViewRole = .main) {
+  init(
+    accountId: String,
+    account: MuseAccountRecord,
+    frame: NSRect,
+    controller: AppController,
+    role: WarmMuseViewRole = .main,
+    websiteDataStoreOverride: WKWebsiteDataStore? = nil
+  ) {
     self.accountId = accountId
     self.role = role
     self.controller = controller
-    let uuid = deterministicDataStoreUUID(for: accountId)
-    let store = WKWebsiteDataStore(forIdentifier: uuid)
-    if let proxyUrl = account.proxyUrl, let proxyCfg = makeProxyConfiguration(from: proxyUrl) {
-      store.proxyConfigurations = [proxyCfg]
+    let store: WKWebsiteDataStore
+    if let overrideStore = websiteDataStoreOverride {
+      store = overrideStore
     } else {
-      store.proxyConfigurations = []
+      let uuid = deterministicDataStoreUUID(for: accountId)
+      store = WKWebsiteDataStore(forIdentifier: uuid)
+      if let proxyUrl = account.proxyUrl, let proxyCfg = makeProxyConfiguration(from: proxyUrl) {
+        store.proxyConfigurations = [proxyCfg]
+      } else {
+        store.proxyConfigurations = []
+      }
     }
     self.dataStore = store
 
@@ -675,10 +687,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let expectedPath: String
     let sessionGen: Int
     let msgGen: Int
+    var lastFrameLedgerConfirmed: Bool = false
   }
   private var activeGroupJobByMsg: [String: GroupJobInfo] = [:]
   private var pendingTurnLedger = GroupSession.PendingTurnLedger()
   var siteEvidenceProvider: GroupSession.SiteEvidenceProvider = .unknown
+  var groupWakeSettleDelayNs: UInt64 = 380_000_000
+  var groupSendRetryDelayNs: UInt64 = 500_000_000
+  var groupPollIntervalNs: UInt64 = 450_000_000
+  var groupCreatePollIntervalNs: UInt64 = 350_000_000
+  var persistThreadLedgerOverrideForTesting: ((GroupThreadLedgerSnapshot) -> Bool)?
   private var observedMainChatThreadIds: [String: Set<String>] = [:]
   private var externalAgentGenerations: [String: Int] = [:]
   private var groupMemberEpochs: [String: Int] = [:]
@@ -732,9 +750,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private var lastWindowMouseDown: NSEvent?
   private var isQuitting = false
 
-  override init() {
+  convenience override init() {
     let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-    self.userDataDir = appSupport.appendingPathComponent("MuseSwitcher", isDirectory: true)
+    self.init(userDataDir: appSupport.appendingPathComponent("MuseSwitcher", isDirectory: true))
+  }
+
+  init(userDataDir: URL) {
+    self.userDataDir = userDataDir
     self.storeUrl = userDataDir.appendingPathComponent("muse-switcher-store.json")
     self.skillsDir = userDataDir.appendingPathComponent("skills", isDirectory: true)
     try? FileManager.default.createDirectory(at: skillsDir, withIntermediateDirectories: true)
@@ -770,6 +792,100 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       self.activeAccountId = store.accounts.first?.id
     }
     self.activeGroupId = store.groupChats.first?.id
+  }
+
+  // MARK: - Offline Local-HTML WebKit Verification Helpers
+
+  var currentStoreForTesting: MuseStoreFile { store }
+  var ledgerSnapshotForTesting: GroupThreadLedgerSnapshot { pendingTurnLedger.snapshot() }
+
+  func configureOfflineTestEnvironment(
+    account: MuseAccountRecord,
+    group: GroupChatRecord,
+    dedicatedView: WarmMuseView
+  ) {
+    store.accounts = [account]
+    store.groupChats = [group]
+    groupSessions[account.id] = GroupSession()
+    groupPool[account.id] = dedicatedView
+    pendingTurnLedger = GroupSession.PendingTurnLedger(
+      restoring: store.groupThreadLedger,
+      existingGroups: store.groupChats
+    )
+    _ = StorePersistence.saveAtomic(store, to: storeUrl)
+  }
+
+  func prepareOfflineTurnRowForTesting(groupId: String, message: GroupChatMessage) {
+    guard let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }) else { return }
+    if let mIdx = store.groupChats[gIdx].messages.firstIndex(where: { $0.id == message.id }) {
+      store.groupChats[gIdx].messages[mIdx] = message
+    } else {
+      store.groupChats[gIdx].messages.append(message)
+    }
+    _ = StorePersistence.saveAtomic(store, to: storeUrl)
+  }
+
+  func activeSubmitOperationForTesting(messageId: String) -> GroupSession.SubmitOperationKey? {
+    guard let info = activeGroupJobByMsg[messageId] else { return nil }
+    return GroupSession.SubmitOperationKey(
+      accountId: info.accountId,
+      groupId: info.groupId,
+      topicEpoch: info.topicEpoch,
+      sessionGen: info.sessionGen,
+      jobId: info.jobId,
+      attemptSeq: info.attemptSeq
+    )
+  }
+
+  func activeCreateOperationForTesting(accountId: String, groupId: String) -> GroupSession.CreateOperationKey? {
+    let slot = GroupSession.PendingTurnLedger.SlotKey(
+      accountId: accountId,
+      groupId: groupId,
+      topicEpoch: pendingTurnLedger.topicEpoch(forGroup: groupId)
+    )
+    return pendingTurnLedger.activeCreateAction(for: slot)
+  }
+
+  func sessionSourceForTesting(accountId: String, webView: WKWebView) -> GroupSession.Source? {
+    sessionSource(accountId, for: webView)
+  }
+
+  func accountGenerationForTesting(_ accountId: String) -> Int {
+    generation(accountId)
+  }
+
+  func stopOfflineMessageForTesting(groupId: String, messageId: String) {
+    guard let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }),
+          let mIdx = store.groupChats[gIdx].messages.firstIndex(where: { $0.id == messageId }) else { return }
+    store.groupChats[gIdx].messages[mIdx].status = "stopped"
+    messageTurnGen[messageId, default: 0] += 1
+    activeGroupJobByMsg.removeValue(forKey: messageId)
+    _ = StorePersistence.saveAtomic(store, to: storeUrl)
+  }
+
+  func runOfflineSingleMemberTurnForTesting(
+    groupId: String,
+    member: EligibleMember,
+    msgId: String,
+    rawContent: String,
+    expectedGen: Int = 0,
+    expectedMsgGen: Int = 0
+  ) async -> String? {
+    let accGen = generation(member.key.id)
+    return await runSingleMemberTurn(
+      groupId: groupId,
+      member: member,
+      msgId: msgId,
+      rawContent: rawContent,
+      stageInstr: nil,
+      hopDepth: 0,
+      attachments: [],
+      expectedGen: expectedGen,
+      expectedMsgGen: expectedMsgGen,
+      expectedAccountGen: accGen,
+      dispatchAccountGens: [member.key.id: accGen],
+      requireGroupMembership: true
+    )
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1724,6 +1840,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   private func persistThreadLedger(_ snapshot: GroupThreadLedgerSnapshot) -> Bool {
+    if let overridePersist = persistThreadLedgerOverrideForTesting {
+      let previous = store.groupThreadLedger
+      store.groupThreadLedger = snapshot
+      if overridePersist(snapshot) && StorePersistence.saveAtomic(store, to: storeUrl) {
+        return true
+      }
+      store.groupThreadLedger = previous
+      return false
+    }
     let previous = store.groupThreadLedger
     store.groupThreadLedger = snapshot
     if StorePersistence.saveAtomic(store, to: storeUrl) {
@@ -1954,7 +2079,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       jobId: info.jobId,
       attemptSeq: info.attemptSeq
     )
-    let turnIndependentlyConfirmed = !formalTid.isEmpty && pendingTurnLedger.canExecuteTargetedStop(
+    let turnIndependentlyConfirmed = info.lastFrameLedgerConfirmed && !formalTid.isEmpty && pendingTurnLedger.canExecuteTargetedStop(
       slot: stopSlot,
       formalThreadId: formalTid,
       operation: stopOp,
@@ -6191,11 +6316,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       return (obj["connecting"] as? Bool) == true
     }
     let connecting = await evalWake()
-    try? await Task.sleep(nanoseconds: 380_000_000)
+    try? await Task.sleep(nanoseconds: groupWakeSettleDelayNs)
     if connecting {
       for _ in 0..<7 {
         if Task.isCancelled { return }
-        try? await Task.sleep(nanoseconds: 450_000_000)
+        try? await Task.sleep(nanoseconds: groupPollIntervalNs)
         if !(await evalWake()) { break }
       }
     }
@@ -6476,6 +6601,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         let curSrc = sessionSource(member.key.id, for: entry.webView)
         let curGen = generation(member.key.id)
         let mainIds = knownMainChatThreadIds(for: member.key.id)
+        if ph.awaitingUnsubmittedCleanup {
+          return pendingTurnLedger.applyPlaceholderReconciliation(
+            slot: turnSlot,
+            jobId: ph.jobId,
+            observation: .unsettled,
+            currentSource: curSrc,
+            currentAccountGen: curGen,
+            mainChatThreadIds: mainIds,
+            evidenceProvider: siteEvidenceProvider,
+            persist: persistThreadLedger
+          )
+        }
         let leaseIntact = pendingTurnLedger.isExclusiveLeaseIntact(
           jobId: ph.jobId,
           attemptSeq: ph.attemptSeq,
@@ -6558,6 +6695,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         pending: GroupSession.PendingTurnLedger.PendingAttempt,
         expectedPath: String
       ) async -> GroupSession.PendingTurnLedger.PreSendDecision {
+        if pending.awaitingUnsubmittedCleanup {
+          return pendingTurnLedger.applyFormalReconciliation(
+            slot: turnSlot,
+            formalThreadId: formalThreadId,
+            jobId: pending.jobId,
+            observation: .unsettled,
+            currentSource: sessionSource(member.key.id, for: entry.webView),
+            currentAccountGen: generation(member.key.id),
+            evidenceProvider: siteEvidenceProvider,
+            persist: persistThreadLedger
+          )
+        }
         let pendingOp = GroupSession.SubmitOperationKey(
           accountId: turnSlot.accountId,
           groupId: turnSlot.groupId,
@@ -6687,7 +6836,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           let resolved = await reconcilePlaceholderIfNeeded(ph)
           if abortIfCancelledOrDisqualified(nil) { return nil }
           guard case .allow(let promotedTid, _, _, _) = resolved else {
-            updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .some("上一轮新建旁聊归属与回执尚未独立确认（PoC），已阻止跨群绑定或再次提交，请检查专属旁聊"), persist: true, expectedMsgGen: expectedMsgGen)
+            let phErr = pendingTurnLedger.hasPendingUnsubmittedCleanup(slot: turnSlot, formalThreadId: nil)
+              ? "上一轮明确未发送记录清理写盘失败（PoC），写盘恢复前已阻止新发送尝试"
+              : "上一轮新建旁聊归属与回执尚未独立确认（PoC），已阻止跨群绑定或再次提交，请检查专属旁聊"
+            updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .some(phErr), persist: true, expectedMsgGen: expectedMsgGen)
             return nil
           }
           if let tid = promotedTid, !tid.isEmpty {
@@ -6806,7 +6958,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           if (probe["hasComposer"] as? Bool) == true {
             break
           }
-          try? await Task.sleep(nanoseconds: 500_000_000)
+          try? await Task.sleep(nanoseconds: groupSendRetryDelayNs)
         }
         if abortIfCancelledOrDisqualified(nil) { return nil }
         if sideChatFailReason.isEmpty {
@@ -6837,81 +6989,186 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
               ?? GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: entry.webView.url?.absoluteString)
             confirmedNewThreadPath = ""
             let newClickJs = MuseScripts.buildGroupNewThreadClickJs(adapter: adapter)
-            for attempt in 0..<4 {
-              if abortIfCancelledOrDisqualified(nil) { return nil }
-              if pocMuseMember { pendingTurnLedger.noteViewNavigation(accountId: member.key.id) }
-              if attempt > 0 {
-                _ = await evalJsonObj(MuseScripts.relayOpenSideChatsJs)
-                try? await Task.sleep(nanoseconds: 650_000_000)
-              }
-              var clickRes = (await evalJsonObj(newClickJs)) ?? [:]
-              if (clickRes["clicked"] as? Bool) != true {
-                _ = await evalJsonObj(MuseScripts.relayOpenSideChatsJs)
-                try? await Task.sleep(nanoseconds: 550_000_000)
-                clickRes = (await evalJsonObj(newClickJs)) ?? [:]
-              }
-              if (clickRes["clicked"] as? Bool) == true {
-                expectedNewThread = true
-                let createActionId = "create_\(UUID().uuidString.prefix(8))"
-                for _ in 0..<10 {
-                  if abortIfCancelledOrDisqualified(nil) { return nil }
-                  try? await Task.sleep(nanoseconds: 350_000_000)
-                  let p2 = (await evalJsonObj(probeJs)) ?? [:]
-                  let afterFormal = GroupThreadHelper.probeThreadUrl(probe: p2, patterns: adapter.threadUrlPatterns)
-                  let hasComp = (p2["hasComposer"] as? Bool) ?? false
-                  let curPath = ((p2["pathname"] as? String) ?? "").lowercased()
-                  let isPlaceholderPath = curPath.range(of: #"^/(thread|c|chat|s)/(new|new-chat|new_chat|create|draft)(/|$)"#, options: .regularExpression) != nil
-                  let candidateTid = afterFormal.flatMap { GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: $0) }
-                  let beforeWasFormal = beforeFormalTid != nil
 
-                  if pocMuseMember {
-                    // Rule 1: blank first frames, `/c/new`, clicks, delays, and local IDs NEVER prove creation.
-                    // Require independent site creation evidence matching `(createActionId, currentSource, target)`.
-                    guard let curSrc = sessionSource(member.key.id, for: entry.webView),
-                          curSrc.generation == sessionGenAtStart else {
-                      continue
+            if pocMuseMember {
+              // Pre-register creation action and initial document source BEFORE clicking new-chat.
+              if let initialCreateSrc = sessionSource(member.key.id, for: entry.webView),
+                 initialCreateSrc.generation == sessionGenAtStart {
+                let createActionId = "create_\(UUID().uuidString.prefix(8))"
+                let createOp = GroupSession.CreateOperationKey(
+                  accountId: member.key.id,
+                  groupId: groupId,
+                  topicEpoch: topicEpochAtStart,
+                  sessionGen: sessionGenAtStart,
+                  createActionId: createActionId,
+                  source: initialCreateSrc
+                )
+                if !pendingTurnLedger.beginCreateAction(
+                  slot: turnSlot,
+                  operation: createOp,
+                  currentAccountGen: generation(member.key.id)
+                ) {
+                  sideChatFailReason = "当前槽位已存在绑定或未决创建（PoC），已阻止重复点击新建"
+                }
+
+                if sideChatFailReason.isEmpty {
+                  var clickTriggered = false
+                  for attempt in 0..<4 {
+                    if abortIfCancelledOrDisqualified(nil) {
+                      pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                      return nil
                     }
-                    let createOp = GroupSession.CreateOperationKey(
-                      accountId: member.key.id,
-                      groupId: groupId,
-                      topicEpoch: topicEpochAtStart,
-                      sessionGen: sessionGenAtStart,
-                      createActionId: createActionId,
-                      source: curSrc
-                    )
-                    let gateDecision = pendingTurnLedger.evaluateCreationGate(
-                      slot: turnSlot,
-                      operation: createOp,
-                      currentSource: curSrc,
-                      currentAccountGen: generation(member.key.id),
-                      currentPathname: curPath,
-                      candidateFormalThreadId: candidateTid,
-                      beforeThreadId: beforeFormalTid,
-                      mainChatThreadIds: knownMainChatThreadIds(for: member.key.id),
-                      evidenceProvider: siteEvidenceProvider,
-                      persist: persistThreadLedger
-                    )
-                    switch gateDecision {
-                    case .boundDirectFormalThread(let tid):
-                      let newU = afterFormal ?? "https://muse.ai/thread/\(tid)"
-                      boundThreadUrl = newU
-                      boundFormalTid = tid
-                      activeCreateActionId = createActionId
-                      confirmedNewThreadPath = URL(string: newU)?.path ?? "/thread/\(tid)"
-                      saveThreadBinding(newU)
-                      sideChatConfirmed = true
-                    case .permittedDedicatedPlaceholder(let actionId):
-                      if isPlaceholderPath {
+                    guard sessionSource(member.key.id, for: entry.webView) == initialCreateSrc,
+                          generation(member.key.id) == sessionGenAtStart else {
+                      pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                      sideChatFailReason = "点击新建前页面文档来源或代次已变化（PoC），已停止新建"
+                      break
+                    }
+                    if attempt > 0 {
+                      _ = await evalJsonObj(MuseScripts.relayOpenSideChatsJs)
+                      try? await Task.sleep(nanoseconds: 650_000_000)
+                      if abortIfCancelledOrDisqualified(nil) {
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        return nil
+                      }
+                      guard sessionSource(member.key.id, for: entry.webView) == initialCreateSrc,
+                            generation(member.key.id) == sessionGenAtStart else {
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        sideChatFailReason = "展开侧栏期间页面文档来源或代次已变化（PoC），已停止新建"
+                        break
+                      }
+                    }
+
+                    var clickRes = await evalJsonObj(newClickJs)
+                    var explicitlyUntriggered = (clickRes?["ok"] as? Bool) == true && (clickRes?["clicked"] as? Bool) == false
+                    if explicitlyUntriggered {
+                      _ = await evalJsonObj(MuseScripts.relayOpenSideChatsJs)
+                      try? await Task.sleep(nanoseconds: 550_000_000)
+                      if abortIfCancelledOrDisqualified(nil) {
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        return nil
+                      }
+                      guard sessionSource(member.key.id, for: entry.webView) == initialCreateSrc,
+                            generation(member.key.id) == sessionGenAtStart else {
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        sideChatFailReason = "展开侧栏期间页面文档来源或代次已变化（PoC），已停止新建"
+                        break
+                      }
+                      clickRes = await evalJsonObj(newClickJs)
+                      explicitlyUntriggered = (clickRes?["ok"] as? Bool) == true && (clickRes?["clicked"] as? Bool) == false
+                    }
+
+                    if !explicitlyUntriggered {
+                      // Once triggered (or indeterminate return), NEVER re-click new-chat; only wait read-only on this single action.
+                      clickTriggered = true
+                      expectedNewThread = true
+                      break
+                    }
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                  }
+
+                  if clickTriggered {
+                    for _ in 0..<12 {
+                      if abortIfCancelledOrDisqualified(nil) {
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        return nil
+                      }
+                      try? await Task.sleep(nanoseconds: groupCreatePollIntervalNs)
+                      if abortIfCancelledOrDisqualified(nil) {
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        return nil
+                      }
+                      let curGen = generation(member.key.id)
+                      guard let curSrc = sessionSource(member.key.id, for: entry.webView),
+                            curSrc == initialCreateSrc,
+                            curGen == sessionGenAtStart else {
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        sideChatFailReason = "等待新建旁聊凭据期间页面文档来源或会话代次已变化（PoC），已停止绑定与发送"
+                        break
+                      }
+                      guard let p2 = await evalJsonObj(probeJs), (p2["ok"] as? Bool) == true else {
+                        if sessionSource(member.key.id, for: entry.webView) != initialCreateSrc ||
+                           generation(member.key.id) != sessionGenAtStart {
+                          pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                          sideChatFailReason = "探测新建旁聊期间页面文档来源或会话代次已变化（PoC），已停止绑定与发送"
+                          break
+                        }
+                        continue
+                      }
+                      let afterFormal = GroupThreadHelper.probeThreadUrl(probe: p2, patterns: adapter.threadUrlPatterns)
+                      let curPath = ((p2["pathname"] as? String) ?? "").lowercased()
+                      let rawCandidateTid = afterFormal.flatMap { GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: $0) }
+                        ?? GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: curPath)
+                      // Ignore pre-transition `beforeFormalTid` while SPA route is still updating.
+                      let candidateTid = (rawCandidateTid != nil && rawCandidateTid == beforeFormalTid) ? nil : rawCandidateTid
+
+                      let gateDecision = pendingTurnLedger.evaluateCreationGate(
+                        slot: turnSlot,
+                        operation: createOp,
+                        currentSource: curSrc,
+                        currentAccountGen: curGen,
+                        currentPathname: curPath,
+                        candidateFormalThreadId: candidateTid,
+                        beforeThreadId: beforeFormalTid,
+                        mainChatThreadIds: knownMainChatThreadIds(for: member.key.id),
+                        evidenceProvider: siteEvidenceProvider,
+                        persist: persistThreadLedger
+                      )
+                      var abortedCreationWait = false
+                      switch gateDecision {
+                      case .boundDirectFormalThread(let tid):
+                        let newU = afterFormal ?? "https://muse.ai/thread/\(tid)"
+                        boundThreadUrl = newU
+                        boundFormalTid = tid
+                        activeCreateActionId = createActionId
+                        confirmedNewThreadPath = URL(string: newU)?.path ?? "/thread/\(tid)"
+                        saveThreadBinding(newU)
+                        sideChatConfirmed = true
+                      case .permittedDedicatedPlaceholder(let actionId):
                         activeCreateActionId = actionId
                         sideChatConfirmed = true
+                      case .waitReadOnly:
+                        break
+                      case .rejected(let reason):
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        sideChatFailReason = reason
+                        abortedCreationWait = true
                       }
-                    case .waitReadOnly:
-                      break
-                    case .rejected:
-                      break
+                      if sideChatConfirmed || abortedCreationWait { break }
                     }
-                    if sideChatConfirmed { break }
-                  } else {
+                  }
+                  if !sideChatConfirmed {
+                    pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                  }
+                }
+              } else {
+                sideChatFailReason = "专用视图初始会话来源未绑定或代次已变化（PoC），已阻止新建旁聊"
+              }
+            } else {
+              for attempt in 0..<4 {
+                if abortIfCancelledOrDisqualified(nil) { return nil }
+                if attempt > 0 {
+                  _ = await evalJsonObj(MuseScripts.relayOpenSideChatsJs)
+                  try? await Task.sleep(nanoseconds: 650_000_000)
+                }
+                var clickRes = (await evalJsonObj(newClickJs)) ?? [:]
+                if (clickRes["clicked"] as? Bool) != true {
+                  _ = await evalJsonObj(MuseScripts.relayOpenSideChatsJs)
+                  try? await Task.sleep(nanoseconds: 550_000_000)
+                  clickRes = (await evalJsonObj(newClickJs)) ?? [:]
+                }
+                if (clickRes["clicked"] as? Bool) == true {
+                  expectedNewThread = true
+                  for _ in 0..<10 {
+                    if abortIfCancelledOrDisqualified(nil) { return nil }
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    let p2 = (await evalJsonObj(probeJs)) ?? [:]
+                    let afterFormal = GroupThreadHelper.probeThreadUrl(probe: p2, patterns: adapter.threadUrlPatterns)
+                    let hasComp = (p2["hasComposer"] as? Bool) ?? false
+                    let curPath = ((p2["pathname"] as? String) ?? "").lowercased()
+                    let isPlaceholderPath = curPath.range(of: #"^/(thread|c|chat|s)/(new|new-chat|new_chat|create|draft)(/|$)"#, options: .regularExpression) != nil
+                    let candidateTid = afterFormal.flatMap { GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: $0) }
+                    let beforeWasFormal = beforeFormalTid != nil
                     if let newU = afterFormal,
                        let newTid = candidateTid,
                        (!beforeWasFormal || newTid != beforeFormalTid) {
@@ -6928,11 +7185,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                     }
                   }
                 }
+                if sideChatConfirmed { break }
+                try? await Task.sleep(nanoseconds: 700_000_000)
               }
-              if sideChatConfirmed { break }
-              try? await Task.sleep(nanoseconds: 700_000_000)
             }
-            if !sideChatConfirmed {
+            if !sideChatConfirmed && sideChatFailReason.isEmpty {
               sideChatFailReason = "专属副聊天室创建凭据未确认（PoC 需独立创建证据，空白首帧或占位路径不放行），已阻止绑定与发送以免污染主聊天"
             }
           }
@@ -6984,7 +7241,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .some(reason), persist: true, expectedMsgGen: expectedMsgGen)
           return nil
         case .needsFormalReconciliation, .needsPlaceholderReconciliation, .blockedUnsettled:
-          updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .some("上一轮发送回执未确认（PoC），已阻止再次注入或自动补发，请待专属旁聊加载确认后手动重试"), persist: true, expectedMsgGen: expectedMsgGen)
+          let unsettledReason = pendingTurnLedger.hasPendingUnsubmittedCleanup(slot: turnSlot, formalThreadId: boundFormalTid)
+            ? "上一轮明确未发送记录清理写盘失败（PoC），写盘恢复前已阻止新发送尝试"
+            : "上一轮发送回执未确认（PoC），已阻止再次注入或自动补发，请待专属旁聊加载确认后手动重试"
+          updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .some(unsettledReason), persist: true, expectedMsgGen: expectedMsgGen)
           return nil
         }
       }
@@ -7005,23 +7265,85 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       var submittedAttemptSeq = 0
       for attempt in 0..<20 {
         // Checkpoint 2 (发送前 - 每次尝试前): re-verify qualification, unconditionally re-probe current source,
-        // atomically persist exact page-order snapshot before touching DOM, stop immediately if save fails.
+        // mutually verify ordered `(id, role)` sequence, and persist exact page-order snapshot before touching DOM.
         if abortIfCancelledOrDisqualified(nil) { return nil }
         if pocMuseMember {
+          // If a previous attempt in this turn was explicitly unsubmitted (`no_composer` / `retry_soon`)
+          // and its cleanup disk write failed, ONLY retry cleanup persistence and forbid new attempts until saved.
+          if pendingTurnLedger.hasPendingUnsubmittedCleanup(slot: turnSlot, formalThreadId: boundFormalTid) {
+            let cleaned = pendingTurnLedger.retryPendingUnsubmittedCleanup(
+              slot: turnSlot,
+              formalThreadId: boundFormalTid,
+              persist: persistThreadLedger
+            )
+            if !cleaned {
+              sendObj = ["ok": false, "status": "cleanup_persist_failed", "error": "明确未发送记录清理写盘失败（PoC），写盘恢复前已阻止新发送尝试"]
+              if attempt == 19 { break }
+              try? await Task.sleep(nanoseconds: groupSendRetryDelayNs)
+              continue
+            }
+          }
+
           guard let sendSrc = sessionSource(member.key.id, for: entry.webView),
                 sendSrc.generation == sessionGenAtStart else {
             updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .some("专用视图会话来源未绑定或代次已变化（PoC），已停止发送"), persist: true, expectedMsgGen: expectedMsgGen)
             return nil
           }
-          // Rule 3: re-probe the current page on EVERY actual attempt even when previous snapshot was non-empty!
-          let attemptProbe = (await evalJsonObj(probeJs)) ?? [:]
+          // Rule 3: re-probe the current page on EVERY actual attempt; strictly distinguish probe failure from verified empty thread.
+          let attemptProbeOpt = await evalJsonObj(probeJs)
           if abortIfCancelledOrDisqualified(nil) { return nil }
           guard sessionSource(member.key.id, for: entry.webView) == sendSrc else {
             updateMsg(groupId: groupId, msgId: msgId, status: "error", content: "", error: .some("发送前页面文档来源已变化（PoC），已停止发送"), persist: true, expectedMsgGen: expectedMsgGen)
             return nil
           }
-          preSendProbedMessageIds = (attemptProbe["messageIds"] as? [String]) ?? []
+          guard let attemptProbe = attemptProbeOpt,
+                (attemptProbe["ok"] as? Bool) == true,
+                let rawRows = attemptProbe["messageRows"] as? [[String: Any]] else {
+            sendObj = ["ok": false, "status": "retry_soon", "error": "发送前页面消息探测未成功（PoC），等待重新读取后再发送"]
+            if attempt == 19 { break }
+            try? await Task.sleep(nanoseconds: groupSendRetryDelayNs)
+            continue
+          }
+          if (attemptProbe["loggedOut"] as? Bool) == true {
+            sendObj = ["ok": false, "status": "logged_out", "error": "该账号登录态已失效，请前往重新登录"]
+            break
+          }
+          let probePath = (attemptProbe["pathname"] as? String) ?? ""
+          let probeUrl = (attemptProbe["url"] as? String) ?? ""
           if let formalTid = boundFormalTid {
+            let probedTid = GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: probePath)
+              ?? GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: probeUrl)
+            if probedTid != formalTid {
+              sendObj = ["ok": false, "status": "retry_soon", "error": "发送前页面路由尚未对齐专属旁聊（PoC），等待重新读取后再发送"]
+              if attempt == 19 { break }
+              try? await Task.sleep(nanoseconds: groupSendRetryDelayNs)
+              continue
+            }
+          } else if !GroupSession.PendingTurnLedger.isPlaceholderRoutePath(probePath) {
+            sendObj = ["ok": false, "status": "retry_soon", "error": "新建旁聊发送前路由不在占位页（PoC），等待重新读取后再发送"]
+            if attempt == 19 { break }
+            try? await Task.sleep(nanoseconds: groupSendRetryDelayNs)
+            continue
+          }
+
+          var probedDomRows: [GroupSession.PendingTurnLedger.DomRow] = []
+          var expectedBaselineRowsPayload: [[String: String]] = []
+          var malformedRow = (attemptProbe["hasDuplicateMessageIds"] as? Bool) == true
+          for item in rawRows {
+            let rid = ((item["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rrole = ((item["role"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if rid.isEmpty || (rrole != "user" && rrole != "assistant") {
+              malformedRow = true
+              break
+            }
+            probedDomRows.append(GroupSession.PendingTurnLedger.DomRow(id: rid, role: rrole))
+            expectedBaselineRowsPayload.append(["id": rid, "role": rrole])
+          }
+
+          let preSendHistoryValid: Bool
+          if malformedRow {
+            preSendHistoryValid = false
+          } else if let formalTid = boundFormalTid {
             let permitValid = pendingTurnLedger.hasValidFirstSendPermit(
               slot: turnSlot,
               target: .directFormalThread(formalTid),
@@ -7031,14 +7353,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             confirmedNewThreadPath = permitValid
               ? (expectedSendPath.isEmpty ? "/thread/\(formalTid)" : expectedSendPath)
               : ""
+            let reqBoundary = pendingTurnLedger.confirmedBoundary(forSlot: turnSlot, formalThreadId: formalTid)
+            preSendHistoryValid = GroupSession.PendingTurnLedger.validatePreSendDomHistory(
+              rows: probedDomRows,
+              requiredBoundary: reqBoundary,
+              allowKnownEmpty: permitValid
+            )
           } else {
             confirmedNewThreadPath = ""
+            let phPermitValid = pendingTurnLedger.validPlaceholderFirstSendPermit(
+              slot: turnSlot,
+              currentSource: sendSrc,
+              currentAccountGen: sessionGenAtStart
+            ) != nil
+            preSendHistoryValid = phPermitValid && probedDomRows.isEmpty
           }
+
+          guard preSendHistoryValid else {
+            sendObj = ["ok": false, "status": "retry_soon", "error": "上次已确认消息链尚未完整就绪或存在重复行（PoC），等待完整恢复后再发送"]
+            if attempt == 19 { break }
+            try? await Task.sleep(nanoseconds: groupSendRetryDelayNs)
+            continue
+          }
+
+          preSendProbedMessageIds = probedDomRows.map(\.id)
           sendJs = MuseScripts.buildGroupSendJs(
             adapter: adapter, jobId: jobId, promptText: prompts.combinedWebPrompt, attachments: attachments,
             strictGuard: pocMuseMember,
             expectedPath: expectedSendPath,
             sessionGen: sessionGenAtStart,
+            expectedBaselineRows: expectedBaselineRowsPayload,
             confirmedNewThreadPath: confirmedNewThreadPath,
             priorRowId: priorRowId,
             priorRowRole: priorRowRole,
@@ -7088,7 +7432,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           topicEpoch: topicEpochAtStart,
           expectedPath: expectedSendPath,
           sessionGen: sessionGenAtStart,
-          msgGen: expectedMsgGen
+          msgGen: expectedMsgGen,
+          lastFrameLedgerConfirmed: false
         )
 
         let (calledPage, parsedReceipt) = await evalSendAttemptJs(sendJs)
@@ -7133,21 +7478,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             break
           }
           if st != "delivery_unknown" {
-            // Explicitly unsubmitted: immediately revoke (jobId, attempt) BEFORE cancellation check, 500ms sleep, or return.
+            // Explicitly unsubmitted: immediately revoke (jobId, attempt); if disk write fails, latch cleanup-pending and forbid new attempts.
+            var cleanupPersisted = true
             if pocMuseMember {
-              _ = pendingTurnLedger.revokeExplicitlyUnsubmitted(
+              if st != "no_composer" && st != "retry_soon" {
+                pendingTurnLedger.consumeFirstSendPermit(slot: turnSlot)
+              }
+              cleanupPersisted = pendingTurnLedger.revokeExplicitlyUnsubmitted(
                 slot: turnSlot,
                 formalThreadId: boundFormalTid,
                 jobId: jobId,
                 attemptSeq: attempt,
                 persist: persistThreadLedger
               )
-              if st != "no_composer" && st != "retry_soon" {
-                pendingTurnLedger.consumeFirstSendPermit(slot: turnSlot)
-              }
               activeGroupJobByMsg.removeValue(forKey: msgId)
+              if !cleanupPersisted {
+                sendObj = ["ok": false, "status": "cleanup_persist_failed", "error": "明确未发送记录清理写盘失败（PoC），写盘恢复前已阻止新发送尝试"]
+              }
             }
             if abortIfCancelledOrDisqualified(nil) { return nil }
+            if !cleanupPersisted {
+              if attempt == 19 { break }
+              try? await Task.sleep(nanoseconds: groupSendRetryDelayNs)
+              continue
+            }
             if (st != "no_composer" && st != "retry_soon") || attempt == 19 {
               break
             }
@@ -7168,7 +7522,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           sendObj = ["ok": false, "status": "delivery_unknown", "error": "发送回执不明（PoC），已停止自动重试以免重复发送，请检查专属旁聊后手动重试"]
           break
         }
-        try? await Task.sleep(nanoseconds: 500_000_000)
+        try? await Task.sleep(nanoseconds: groupSendRetryDelayNs)
       }
 
       if abortIfCancelledOrDisqualified(nil) { return nil }
@@ -7316,9 +7670,57 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
 
       for _ in 0..<700 {
-        try? await Task.sleep(nanoseconds: 450_000_000)
+        try? await Task.sleep(nanoseconds: groupPollIntervalNs)
         if abortIfCancelledOrDisqualified(flushStoppedSampleIfNeeded) {
           return nil
+        }
+
+        if pocMuseMember {
+          if var info = activeGroupJobByMsg[msgId], info.jobId == jobId {
+            info.lastFrameLedgerConfirmed = false
+            activeGroupJobByMsg[msgId] = info
+          }
+          // Verify session validity & bound source before any page-side script evaluation.
+          guard let prePollSrc = sessionSource(member.key.id, for: entry.webView),
+                prePollSrc.generation == sessionGenAtStart,
+                generation(member.key.id) == sessionGenAtStart else {
+            _ = abortIfCancelledOrDisqualified(flushStoppedSampleIfNeeded)
+            return nil
+          }
+          // Rule 2: check SubmissionEvidence BEFORE running buildGroupPollJs so `.unknown` / `.mismatch`
+          // can NEVER learn or pin an old same-text user row, cache old prose, or clean up page jobs.
+          let prePollEvidence = pendingTurnLedger.evaluateSubmissionEvidence(
+            operation: currentSubmitOp,
+            expectedFormalThreadId: boundFormalTid,
+            expectedCreateActionId: boundFormalTid == nil ? activeCreateActionId : nil,
+            provider: siteEvidenceProvider
+          )
+          switch prePollEvidence {
+          case .mismatch:
+            activeGroupJobByMsg.removeValue(forKey: msgId)
+            updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("站点提交凭据与当前操作不匹配（PoC），保留未决并停止采集以免串写或误停"), persist: true, expectedMsgGen: expectedMsgGen)
+            return nil
+          case .unknown:
+            let livenessJs = MuseScripts.buildGroupUnknownEvidenceCheckJs(jobId: jobId, sessionGen: sessionGenAtStart)
+            let liveness = await evalJsonObj(livenessJs)
+            if abortIfCancelledOrDisqualified(flushStoppedSampleIfNeeded) { return nil }
+            if sessionSource(member.key.id, for: entry.webView) != prePollSrc {
+              pendingTurnLedger.noteViewNavigation(accountId: member.key.id)
+              awaitingReloadRecovery = true
+              continue
+            }
+            if (liveness?["authInvalid"] as? Bool) == true {
+              invalidateAccountSession(member.key.id, change: .expiry)
+              return nil
+            }
+            if (liveness?["ok"] as? Bool) == true && (liveness?["jobPresent"] as? Bool) == false {
+              pendingTurnLedger.noteViewNavigation(accountId: member.key.id)
+              awaitingReloadRecovery = true
+            }
+            continue
+          case .verified:
+            break
+          }
         }
 
         if awaitingReloadRecovery {
@@ -7350,6 +7752,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           if case .verified(let rec) = pollSubEvidence { return rec.userId }
           return ""
         }()
+        if pocMuseMember && pollVerifiedUid.isEmpty {
+          continue
+        }
 
         let pollJs = MuseScripts.buildGroupPollJs(
           adapter: adapter,
@@ -7408,16 +7813,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         let tailRole = (diag?["tailRowRole"] as? String) ?? "user"
         let turnAssistantIds = diag?["turnAssistantIds"] as? [String]
         let wvUrlStr = entry.webView.url?.absoluteString ?? ""
+        var currentFrameLedgerConfirmed = !pocMuseMember
 
         if pocMuseMember {
           switch pollSubEvidence {
           case .mismatch:
-            // Rule 2: mismatched site submission evidence keeps pending unsettled, 0 writeback, 0 remote stop, and ends local wait cleanly.
             activeGroupJobByMsg.removeValue(forKey: msgId)
             updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("站点提交凭据与当前操作不匹配（PoC），保留未决并停止采集以免串写或误停"), persist: true, expectedMsgGen: expectedMsgGen)
             return nil
           case .unknown:
-            // Rule 2: missing site submission evidence keeps pending unsettled with 0 answer writeback and 0 remote stop.
             continue
           case .verified:
             break
@@ -7446,6 +7850,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                   // Swift ledger rejected user-row swap, assistant-row swap, or multi-row assistant tail regression: stop consuming this frame.
                   continue
                 }
+                currentFrameLedgerConfirmed = true
               } else if pendingTurnLedger.confirmedTurn(forSlot: turnSlot, formalThreadId: formalTid, jobId: jobId) != nil {
                 // Previously confirmed user row is missing or replaced in DOM: wait without consuming stale text.
                 continue
@@ -7476,6 +7881,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                   updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("未能证明新旁聊创建与提交归属（目标线程不匹配或属于主聊/其他群聊/旧话题），已停止采集以免串绑"), persist: true, expectedMsgGen: expectedMsgGen)
                   return nil
                 }
+                currentFrameLedgerConfirmed = true
                 let capturedUrl = GroupThreadHelper.captureThreadUrl(
                   wvUrl: wvUrlStr,
                   jsLocationHref: jsLocationHref,
@@ -7495,7 +7901,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                     topicEpoch: info.topicEpoch,
                     expectedPath: expectedSendPath,
                     sessionGen: info.sessionGen,
-                    msgGen: info.msgGen
+                    msgGen: info.msgGen,
+                    lastFrameLedgerConfirmed: true
                   )
                 }
               } else {
@@ -7539,9 +7946,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
               if !accepted {
                 continue
               }
+              currentFrameLedgerConfirmed = true
             } else if pendingTurnLedger.placeholder(for: turnSlot)?.observedUserId != nil {
               continue
             }
+          }
+          if var info = activeGroupJobByMsg[msgId], info.jobId == jobId, info.sessionGen == sessionGenAtStart, info.msgGen == expectedMsgGen {
+            info.lastFrameLedgerConfirmed = currentFrameLedgerConfirmed
+            activeGroupJobByMsg[msgId] = info
           }
         }
 
@@ -7609,7 +8021,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           let nowTs = nowMs()
           if mismatchSinceMs == nil { mismatchSinceMs = nowTs }
           let mismatchMs = Int(max(0, nowTs - (mismatchSinceMs ?? nowTs)))
-          if GroupThreadHelper.mismatchPreservedDone(mismatchMs: mismatchMs, candidateLen: lastRealText.count) {
+          if !pocMuseMember && GroupThreadHelper.mismatchPreservedDone(mismatchMs: mismatchMs, candidateLen: lastRealText.count) {
             if abortIfCancelledOrDisqualified(flushStoppedSampleIfNeeded) { return nil }
             usageTracker.recordMuseTurn(accountId: member.key.id, alias: member.alias, inputText: prompts.combinedWebPrompt, outputText: lastRealText)
             updateMsg(groupId: groupId, msgId: msgId, status: "done", content: lastRealText, error: .some(nil), persist: true, expectedMsgGen: expectedMsgGen)
@@ -7744,8 +8156,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           }
           continue
         } else if state == "streaming" {
-          // Checkpoint 3 (回调写入): re-verify qualification right before writing streaming samples.
+          // Checkpoint 3 (回调写入): re-verify qualification and current-frame ledger confirmation before any transient or real display.
           if abortIfCancelledOrDisqualified(flushStoppedSampleIfNeeded) { return nil }
+          if pocMuseMember && !currentFrameLedgerConfirmed {
+            continue
+          }
           if !isTransient && !txt.isEmpty {
             boundLockedOrSampled = true
             lastRealText = txt
@@ -7759,6 +8174,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           }
         } else if state == "done" {
           if abortIfCancelledOrDisqualified(flushStoppedSampleIfNeeded) { return nil }
+          if pocMuseMember && !currentFrameLedgerConfirmed {
+            continue
+          }
           let finalReply = !txt.isEmpty ? txt : lastRealText
           usageTracker.recordMuseTurn(accountId: member.key.id, alias: member.alias, inputText: prompts.combinedWebPrompt, outputText: finalReply)
           updateMsg(groupId: groupId, msgId: msgId, status: "done", content: finalReply, error: .some(nil), persist: true, expectedMsgGen: expectedMsgGen)

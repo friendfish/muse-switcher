@@ -14,11 +14,49 @@ swiftc -parse-as-library \
 
 # Opt in on a Mac with a GUI session. The state tests above also run on Linux.
 if [[ "${1:-}" == "--webkit" ]]; then
+  ARCH="$(uname -m)"
+  if [ "$ARCH" = "x86_64" ]; then
+    SWIFT_TARGET="x86_64-apple-macosx14.0"
+  else
+    SWIFT_TARGET="arm64-apple-macosx14.0"
+  fi
+
   swiftc -parse-as-library \
+    -target "$SWIFT_TARGET" \
     "$ROOT_DIR/macos/Sources/Models.swift" \
     "$ROOT_DIR/macos/Sources/GroupSession.swift" \
     "$ROOT_DIR/macos/Sources/GroupSessionObserver.swift" \
     "$ROOT_DIR/macos/Tests/GroupDocumentTests.swift" \
     -o "$BUILD_DIR/GroupDocumentTests"
   "$BUILD_DIR/GroupDocumentTests"
+
+  swiftc -parse-as-library \
+    -target "$SWIFT_TARGET" \
+    -framework AppKit \
+    -framework WebKit \
+    -framework Network \
+    -framework CryptoKit \
+    -framework UniformTypeIdentifiers \
+    -framework UserNotifications \
+    "$ROOT_DIR/macos/Sources/Models.swift" \
+    "$ROOT_DIR/macos/Sources/CookieAndCrypto.swift" \
+    "$ROOT_DIR/macos/Sources/MuseScripts.swift" \
+    "$ROOT_DIR/macos/Sources/ExternalTransport.swift" \
+    "$ROOT_DIR/macos/Sources/GroupEngine.swift" \
+    "$ROOT_DIR/macos/Sources/GroupThreadHelper.swift" \
+    "$ROOT_DIR/macos/Sources/GroupSession.swift" \
+    "$ROOT_DIR/macos/Sources/GroupSessionObserver.swift" \
+    "$ROOT_DIR/macos/Sources/Updater.swift" \
+    "$ROOT_DIR/macos/Sources/NativeHudToast.swift" \
+    "$ROOT_DIR/macos/Sources/RelayService.swift" \
+    "$ROOT_DIR/macos/Sources/RelayVaultService.swift" \
+    "$ROOT_DIR/macos/Sources/UsageTracker.swift" \
+    "$ROOT_DIR/macos/Sources/MuseCodeManager.swift" \
+    "$ROOT_DIR/macos/Sources/MuseCodeProxy.swift" \
+    "$ROOT_DIR/macos/Sources/McpGatewayService.swift" \
+    "$ROOT_DIR/macos/Sources/LocalBridgeService.swift" \
+    "$ROOT_DIR/macos/Sources/AppController.swift" \
+    "$ROOT_DIR/macos/Tests/GroupControllerWebKitTests.swift" \
+    -o "$BUILD_DIR/GroupControllerWebKitTests"
+  MUSE_SWITCHER_POC_GROUP_WEBVIEW=1 "$BUILD_DIR/GroupControllerWebKitTests"
 fi

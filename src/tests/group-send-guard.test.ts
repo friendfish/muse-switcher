@@ -299,12 +299,14 @@ describe("PoC poll new-turn gate (retry attribution)", () => {
       querySelectorAll: (selector: string) => selector === "p" ? [{ text }] : [] };
   }
   type Row = ReturnType<typeof row>;
-  function selected(rows: Row[], base: string[], oldTail?: Row) {
+  function selected(rows: Row[], base: string[], oldTail?: Row, verifiedUserId = "u1", existingJob?: Record<string, unknown>) {
     const start = poll.indexOf("const messageRows = [];");
     const end = poll.indexOf("const strictNewTurn =", start);
     assert.ok(start >= 0 && end > start, "poll turn resolver found");
+    const job = existingJob ?? { strictGuard: true, baselineMessageIds: base, baselineTailEl: oldTail };
     return vm.runInNewContext(poll.slice(start, end) + "\nnewUserRow?.id ?? null", {
-      job: { strictGuard: true, baselineMessageIds: base, baselineTailEl: oldTail },
+      job,
+      verifiedUserId,
       searchRoot: { querySelectorAll: () => rows },
       getNodeText: (el: { text: string }) => el.text,
       normWs: (x: string) => x.trim().replace(/\s+/g, " "),
@@ -315,17 +317,21 @@ describe("PoC poll new-turn gate (retry attribution)", () => {
   it("does not reinterpret a renamed old user as a retry", () => {
     const old = row("u1", "user", "Swift");
     const late = row("a1", "assistant", "first response");
-    assert.equal(selected([old, late], ["temp"], old), null);
-    assert.equal(selected([old, late], ["temp"]), null);
-    assert.equal(selected([old, late, row("u2", "user", "Swift")], ["temp"], old), "u2");
+    assert.equal(selected([old, late], ["temp"], old, "u1"), null);
+    assert.equal(selected([old, late], ["temp"], undefined, "u2"), null);
+    assert.equal(selected([old, late, row("u2", "user", "Swift")], ["temp"], old, "u2"), "u2");
   });
-  it("keeps the first new user and rejects a different prompt containing the same word", () => {
+  it("keeps the verified user and rejects a different prompt or missing current-frame verifiedUserId", () => {
     const first = row("u1", "user", "Swift");
     const other = row("u2", "user", "Swift More details please.");
-    assert.equal(selected([first, other], []), "u1");
-    assert.equal(selected([other], []), null);
-    assert.equal(selected([first, other], ["u1"]), null);
-    assert.equal(selected([row("a1", "assistant", "Swift")], []), null);
+    assert.equal(selected([first, other], [], undefined, "u1"), "u1");
+    assert.equal(selected([other], [], undefined, "u2"), null);
+    assert.equal(selected([first, other], ["u1"], undefined, "u1"), null);
+    assert.equal(selected([row("a1", "assistant", "Swift")], [], undefined, "a1"), null);
+    // Strict PoC poll never falls back to same-text selection or cached pinnedUserId without current-frame verifiedUserId:
+    assert.equal(selected([first], [], undefined, ""), null);
+    const cachedJob = { strictGuard: true, baselineMessageIds: [] as string[], pinnedUserId: "u1", verifiedUserId: "u1" };
+    assert.equal(selected([first], [], undefined, "", cachedJob), null);
   });
   it("assistant quoting the prompt is excluded from anchor search", () => {
     assert.ok(poll.includes("if (job.strictGuard && isAssistantNode(el)) continue;"));
@@ -351,6 +357,31 @@ describe("strict send history gate", () => {
       if (scenario !== "created") assert.equal(res.status, "retry_soon");
     });
   }
+  it("rejects probe-vs-send expectedBaselineRows mismatch with zero input and zero submit", async () => {
+    const w = makeWorld();
+    const mkRow = (id: string, role: string) => {
+      const r = makeEl("div", { width: 450, height: 40 });
+      r.attrs["data-message-id"] = id;
+      r.attrs["data-message-role"] = role;
+      return r;
+    };
+    const domRows = [mkRow("u1", "user"), mkRow("a1", "assistant")];
+    w.sandbox.document.querySelector("main").querySelectorAll = (sel: string) =>
+      sel.includes("data-message-id") ? domRows : [];
+    const mismatchRes = w.runSend({
+      expectedBaselineRows: [
+        { id: "u1", role: "user" },
+        { id: "a1", role: "assistant" },
+        { id: "a2", role: "assistant" },
+      ],
+    });
+    await w.flush();
+    w.advance(1500);
+    assert.equal(mismatchRes.ok, false);
+    assert.equal(mismatchRes.status, "retry_soon");
+    assert.equal(w.composer.value, "");
+    assert.equal(w.sendBtn.clicks, 0);
+  });
   it("cross-frame boundary and pinned identity", () => {
     const poll = swift.slice(swift.indexOf("static func buildGroupPollJs"));
     const pick = poll.slice(poll.indexOf("const messageRows = [];"), poll.indexOf("const strictNewTurn ="));
@@ -365,6 +396,7 @@ describe("strict send history gate", () => {
       const job: any = { strictGuard: true, baselineMessageIds: ["h"] };
       for (const rows of frames) {
         const [id, text] = run.runInNewContext({ job, window: {}, currentThreadId: "t", candidateAllowed: true,
+          verifiedUserId: "u",
           promptNormWs: "Swift", getNodeText: (e: any) => e.text, normWs: (t: string) => t, cleanChrome: (t: string) => t,
           isBaselineNode: (e: any) => e === h,
           searchRoot: { querySelectorAll: (sel: string) => rows.filter((e: any) => e.id || sel.includes("data-message-role")) } });
@@ -396,9 +428,9 @@ describe("confirmed tail cross-frame", () => {
     const a = row("a1", "assistant", "FIRST"), v = row("v", "user", "Swift"), other = row("other", "assistant", "OTHER");
     const collision = row("u1", "user", "different");
     const newJob = () => ({ strictGuard: true, baselineMessageIds: ["notice"] });
-    function report(rows: Row[], urlMatch: boolean | null, job = newJob()) {
+    function report(rows: Row[], urlMatch: boolean | null, job = newJob(), verifiedUserId = "u1") {
       const [id, role] = run.runInNewContext({ job, currentThreadId: "t", urlMatch,
-        candidateAllowed: true, promptNormWs: "Swift", diagState: {},
+        candidateAllowed: true, verifiedUserId, promptNormWs: "Swift", diagState: {},
         getNodeText: (e: Row) => e.text, normWs: (t: string) => t,
         isBaselineNode: (e: Row) => e === notice, searchRoot: { querySelectorAll: () => rows } });
       return id ? id + "/" + role : undefined;
@@ -419,6 +451,7 @@ describe("confirmed tail cross-frame", () => {
       }
     }
     assert.equal(frame([notice, u]), "u1/user");
+    assert.equal(report([notice, u, a], true, job, ""), undefined);
     assert.equal(frame([notice, u, v, other]), "u1/user");
     checkInvalidFrames("u1/user");
     assert.equal(frame([notice, u, a]), "a1/assistant");

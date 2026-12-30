@@ -21,6 +21,16 @@ export const probeTemplate = swiftScriptsSource
   .split('return #"""')[1]
   .split('"""#')[0];
 
+export const unknownEvidenceCheckTemplate = swiftScriptsSource
+  .split("static func buildGroupUnknownEvidenceCheckJs(")[1]
+  .split('return #"""')[1]
+  .split('"""#')[0];
+
+export const newThreadClickTemplate = swiftScriptsSource
+  .split("static func buildGroupNewThreadClickJs(")[1]
+  .split('return #"""')[1]
+  .split('"""#')[0];
+
 export const sendTemplate = swiftScriptsSource
   .split("static func buildGroupSendJs(")[1]
   .split('return #"""')[1]
@@ -40,6 +50,7 @@ export const DEFAULT_ADAPTER = {
   composerSelectors: ["#prompt-textarea"],
   sendButtonSelectors: ['button[data-testid="send-button"]'],
   stopButtonSelectors: ["button"],
+  newChatSelectors: ['button[data-testid="new-side-chat"]'],
   assistantMessageSelectors: ['[data-message-role="assistant"]'],
   messageListSelectors: ["main"],
   threadUrlPatterns: ["/thread/", "/c/", "/chat/", "/s/"],
@@ -52,6 +63,14 @@ export function renderProbeJs(): string {
   return probeTemplate.replace("__PAYLOAD__", JSON.stringify({ adapter: DEFAULT_ADAPTER }));
 }
 
+export function renderUnknownEvidenceCheckJs(args: { jobId: string; sessionGen: number }): string {
+  return unknownEvidenceCheckTemplate.replace("__PAYLOAD__", JSON.stringify(args));
+}
+
+export function renderNewThreadClickJs(): string {
+  return newThreadClickTemplate.replace("__PAYLOAD__", JSON.stringify({ adapter: DEFAULT_ADAPTER }));
+}
+
 export function renderSendJs(args: {
   jobId: string;
   promptText: string;
@@ -60,6 +79,7 @@ export function renderSendJs(args: {
   priorRowId?: string;
   priorRowRole?: string;
   requiredBaselineIds?: string[];
+  expectedBaselineRows?: Array<{ id: string; role: string }> | null;
   confirmedNewThreadPath?: string;
   recoverOnly?: boolean;
   recoverLastText?: string;
@@ -83,6 +103,7 @@ export function renderSendJs(args: {
     expectedPath: args.expectedPath,
     sessionGen: args.sessionGen,
     baselineMessageIdsOverride: args.baselineMessageIdsOverride ?? null,
+    expectedBaselineRows: args.expectedBaselineRows ?? null,
     confirmedNewThreadPath: args.confirmedNewThreadPath ?? "",
     priorRow: { id: args.priorRowId ?? "", role: args.priorRowRole ?? "" },
     requiredBaselineIds: args.requiredBaselineIds ?? [],
@@ -454,11 +475,12 @@ export class MockSiteEvidenceBook {
     }
     const candidateTid = (query.candidateFormalThreadId ?? "").trim();
     if (stored.target.kind === "direct_formal") {
-      if (!candidateTid || candidateTid !== stored.target.threadId) return { kind: "mismatch" };
+      if (!candidateTid) return { kind: "unknown" };
+      if (candidateTid !== stored.target.threadId) return { kind: "mismatch" };
       return { kind: "verified", operation: stored.operation, target: stored.target };
     }
     if (!candidateTid) {
-      if (!isPlaceholderRoutePath(query.currentPathname)) return { kind: "mismatch" };
+      if (!isPlaceholderRoutePath(query.currentPathname)) return { kind: "unknown" };
       return { kind: "verified", operation: stored.operation, target: { kind: "dedicated_placeholder" } };
     }
     if (stored.promotedFormalThreadId && stored.promotedFormalThreadId === candidateTid) {
@@ -521,6 +543,7 @@ export type PersistedFormalThreadJson = {
     sessionGen: number;
     baselineIds: string[];
     knownEmptyThread: boolean;
+    awaitingUnsubmittedCleanup?: boolean;
   } | null;
 };
 
@@ -537,6 +560,7 @@ export type PersistedPlaceholderJson = {
   observedTailId: string | null;
   observedTailRole: string | null;
   observedAssistantIds?: string[];
+  awaitingUnsubmittedCleanup?: boolean;
 };
 
 export type LedgerDiskSnapshot = {
@@ -934,6 +958,64 @@ export function createEndToEndFlowHarness(opts?: {
     };
   }
 
+  function removeMessageRow(id: string): boolean {
+    const target = feed.children.find((c) => c.getAttribute("data-message-id") === id);
+    if (!target) return false;
+    feed.removeChild(target);
+    return true;
+  }
+
+  function insertAssistantRowBefore(id: string, text: string, beforeId: string): MiniEl {
+    const r = new MiniEl("ARTICLE", { "data-message-id": id, "data-message-role": "assistant" });
+    const prose = r.appendChild(new MiniEl("DIV", { class: "prose" }));
+    prose.textValue = text;
+    r.parentElement = feed;
+    r.isConnected = true;
+    const idx = feed.children.findIndex((c) => c.getAttribute("data-message-id") === beforeId);
+    if (idx >= 0) feed.children.splice(idx, 0, r);
+    else feed.children.push(r);
+    return r;
+  }
+
+  function mountNewChatButton(optsBtn?: {
+    label?: string;
+    visible?: boolean;
+    onClick?: () => void;
+  }): {
+    btnEl: MiniEl;
+    getClicks: () => number;
+    setVisible: (v: boolean) => void;
+  } {
+    const rect =
+      optsBtn?.visible === false
+        ? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
+        : { left: 20, top: 8, right: 160, bottom: 40, width: 140, height: 32 };
+    const btn = new MiniEl(
+      "BUTTON",
+      {
+        "data-testid": "new-side-chat",
+        "aria-label": optsBtn?.label ?? "+ 副聊天室",
+      },
+      rect
+    );
+    btn.textValue = optsBtn?.label ?? "+ 副聊天室";
+    let clicks = 0;
+    btn.onNativeClick = () => {
+      clicks++;
+      optsBtn?.onClick?.();
+    };
+    body.appendChild(btn);
+    return {
+      btnEl: btn,
+      getClicks: () => clicks,
+      setVisible: (v: boolean) => {
+        btn.rect = v
+          ? { left: 20, top: 8, right: 160, bottom: 40, width: 140, height: 32 }
+          : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      },
+    };
+  }
+
   function mountUnscopedStopButton(spec?: StopButtonCustomSpec): { btnEl: MiniEl; stopClicks: () => number; remove: () => void } {
     const created = createStopButtonEl(spec);
     form.appendChild(created.btn);
@@ -996,6 +1078,7 @@ export function createEndToEndFlowHarness(opts?: {
   let viewId = 1;
   let docRevision = 1;
   let currentAccountGen = 1;
+  let clockOffsetMs = 0;
 
   function currentSource(): SourceRef {
     return { viewId, docRevision, generation: currentAccountGen };
@@ -1027,6 +1110,10 @@ export function createEndToEndFlowHarness(opts?: {
         if (init) Object.assign(this, init);
       }
     }
+    const FakeDate: any = function (...args: any[]) {
+      return args.length === 0 ? new Date(Date.now() + clockOffsetMs) : new (Date as any)(...args);
+    };
+    FakeDate.now = () => Date.now() + clockOffsetMs;
     const textareaProto = {};
     Object.defineProperty(textareaProto, "value", {
       set: origSetDesc.set,
@@ -1037,6 +1124,7 @@ export function createEndToEndFlowHarness(opts?: {
       document,
       location,
       URL,
+      Date: FakeDate,
       AbortController,
       getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
       HTMLTextAreaElement: { prototype: textareaProto },
@@ -1083,6 +1171,7 @@ export function createEndToEndFlowHarness(opts?: {
       beforeThreadId: string | null;
     }
   >();
+  const pendingCreateBySlot = new Map<string, CreateOperationKey>();
   const runtimeSentPrompts = new Map<string, string>();
   const groupContextSynced = new Map<string, string>();
 
@@ -1112,11 +1201,20 @@ export function createEndToEndFlowHarness(opts?: {
   function snapshotLedger(): LedgerDiskSnapshot {
     const epochsObj: Record<string, number> = {};
     for (const [g, ep] of topicEpochsByGroup.entries()) epochsObj[g] = ep;
+    const diskThreads = Array.from(threadsById.values()).map((t) => {
+      if (!t.pendingAttempt) return t;
+      const { awaitingUnsubmittedCleanup: _runtimeOnly, ...persistedPending } = t.pendingAttempt;
+      return { ...t, pendingAttempt: persistedPending };
+    });
+    const diskPlaceholders = Array.from(placeholdersBySlot.values()).map((p) => {
+      const { awaitingUnsubmittedCleanup: _runtimeOnly, ...persistedPh } = p;
+      return persistedPh;
+    });
     return JSON.parse(
       JSON.stringify({
         topicEpochs: epochsObj,
-        threads: Array.from(threadsById.values()),
-        placeholders: Array.from(placeholdersBySlot.values()),
+        threads: diskThreads,
+        placeholders: diskPlaceholders,
       })
     );
   }
@@ -1138,6 +1236,7 @@ export function createEndToEndFlowHarness(opts?: {
         lease.exclusiveViewUnbroken = false;
       }
       firstSendPermitsBySlot.clear();
+      pendingCreateBySlot.clear();
     } else if (siteEvidenceMode === "auto_on_submit" && pendingAutoServerSubmission?.assignedUserId) {
       maybeAutoAssignServerSubmission(pendingAutoServerSubmission.assignedUserId);
     }
@@ -1186,22 +1285,13 @@ export function createEndToEndFlowHarness(opts?: {
       lease.exclusiveViewUnbroken = false;
     }
     firstSendPermitsBySlot.clear();
+    pendingCreateBySlot.clear();
     delete window.__museGroupJobs;
     delete window.__museCancelGroupJobs;
     delete window.__museGroupStreams;
     window.fetch = baseFetch;
     window.__museGroupSession = { epoch: docRevision, blocked: false };
     vm.runInNewContext(streamTrackerInitScript, makeVmGlobals());
-  }
-
-  function boundaryRequiredIds(b: PersistedBoundaryJson | null): string[] {
-    if (!b) return [];
-    const out: string[] = [];
-    for (const id of [b.userId, b.firstAssistantId ?? "", b.tailId]) {
-      const c = id.trim();
-      if (c && !out.includes(c)) out.push(c);
-    }
-    return out;
   }
 
   function boundaryAssistantChain(b: PersistedBoundaryJson | null): string[] {
@@ -1211,6 +1301,18 @@ export function createEndToEndFlowHarness(opts?: {
     for (const id of [b.firstAssistantId ?? "", ...raw, b.tailId]) {
       const c = id.trim();
       if (c && c !== b.userId && !out.includes(c)) out.push(c);
+    }
+    return out;
+  }
+
+  function boundaryRequiredIds(b: PersistedBoundaryJson | null): string[] {
+    if (!b) return [];
+    const out: string[] = [];
+    const chain = boundaryAssistantChain(b);
+    const fallbackTail = b.tailRole === "assistant" && chain.length === 0 ? [b.firstAssistantId ?? "", b.tailId] : [];
+    for (const id of [b.userId, ...chain, ...fallbackTail]) {
+      const c = id.trim();
+      if (c && !out.includes(c)) out.push(c);
     }
     return out;
   }
@@ -1271,11 +1373,13 @@ export function createEndToEndFlowHarness(opts?: {
     sessionGen: number;
     awaitingReloadRecovery: boolean;
     lastRealText: string;
+    lastFrameLedgerConfirmed: boolean;
   };
 
   let activeTask: ActiveTaskState | null = null;
   let nextJobSeq = 1;
   let nextCreateSeq = 1;
+  let probeShouldFail = false;
   const displayedAnswers: string[] = [];
   const persistedAnswers: string[] = [];
 
@@ -1286,6 +1390,9 @@ export function createEndToEndFlowHarness(opts?: {
     }
     for (const sk of [...firstSendPermitsBySlot.keys()]) {
       if (sk !== slotKey(groupId, ep)) firstSendPermitsBySlot.delete(sk);
+    }
+    for (const sk of [...pendingCreateBySlot.keys()]) {
+      if (sk !== slotKey(groupId, ep)) pendingCreateBySlot.delete(sk);
     }
     pendingAutoServerSubmission = null;
     setRoutePath(targetPathname, true);
@@ -1332,6 +1439,9 @@ export function createEndToEndFlowHarness(opts?: {
     for (const sk of [...firstSendPermitsBySlot.keys()]) {
       if (sk.startsWith(`${accountId}::${groupId}::`)) firstSendPermitsBySlot.delete(sk);
     }
+    for (const sk of [...pendingCreateBySlot.keys()]) {
+      if (sk.startsWith(`${accountId}::${groupId}::`)) pendingCreateBySlot.delete(sk);
+    }
     if (activeTask?.groupId === groupId) activeTask = null;
     return true;
   }
@@ -1354,6 +1464,7 @@ export function createEndToEndFlowHarness(opts?: {
     window.__museInvalidatedThroughGen = currentAccountGen - 1;
     runtimeLeases.clear();
     firstSendPermitsBySlot.clear();
+    pendingCreateBySlot.clear();
     activeTask = null;
     simulatePageReload();
     window.__museInvalidatedThroughGen = currentAccountGen - 1;
@@ -1364,19 +1475,52 @@ export function createEndToEndFlowHarness(opts?: {
     restoreFromSnapshotObj(parsed);
     runtimeLeases.clear();
     firstSendPermitsBySlot.clear();
+    pendingCreateBySlot.clear();
     runtimeSentPrompts.clear();
     viewId++;
     activeTask = null;
     simulatePageReload();
   }
 
-  function probeCurrentPage(): { messageIds: string[]; pathname: string; hasComposer: boolean } {
+  function probeCurrentPage(): {
+    ok: boolean;
+    messageIds: string[];
+    messageRows: Array<{ id: string; role: string }>;
+    hasDuplicateMessageIds: boolean;
+    pathname: string;
+    url: string;
+    hasComposer: boolean;
+    loggedOut: boolean;
+  } {
+    if (probeShouldFail) {
+      return {
+        ok: false,
+        messageIds: [],
+        messageRows: [],
+        hasDuplicateMessageIds: false,
+        pathname: location.pathname,
+        url: location.href,
+        hasComposer: false,
+        loggedOut: false,
+      };
+    }
     const raw = vm.runInNewContext(renderProbeJs(), makeVmGlobals());
     const obj = JSON.parse(raw);
+    const messageRows: Array<{ id: string; role: string }> = Array.isArray(obj.messageRows)
+      ? obj.messageRows.map((r: any) => ({
+          id: String(r?.id ?? "").trim(),
+          role: String(r?.role ?? "").trim().toLowerCase(),
+        }))
+      : [];
     return {
+      ok: Boolean(obj.ok),
       messageIds: Array.isArray(obj.messageIds) ? obj.messageIds : [],
+      messageRows,
+      hasDuplicateMessageIds: Boolean(obj.hasDuplicateMessageIds),
       pathname: String(obj.pathname || location.pathname),
+      url: String(obj.url || location.href),
       hasComposer: Boolean(obj.hasComposer),
+      loggedOut: Boolean(obj.loggedOut),
     };
   }
 
@@ -1440,41 +1584,98 @@ export function createEndToEndFlowHarness(opts?: {
     );
   }
 
+  function validatePreSendDomHistory(params: {
+    rows: Array<{ id: string; role: string }>;
+    requiredBoundary: PersistedBoundaryJson | null;
+    allowKnownEmpty: boolean;
+  }): boolean {
+    const seen = new Set<string>();
+    const pageIds: string[] = [];
+    for (const r of params.rows) {
+      const cid = String(r.id ?? "").trim();
+      const role = String(r.role ?? "").trim().toLowerCase();
+      if (!cid || (role !== "user" && role !== "assistant")) return false;
+      if (seen.has(cid)) return false;
+      seen.add(cid);
+      pageIds.push(cid);
+    }
+    if (pageIds.length === 0) {
+      return params.allowKnownEmpty && params.requiredBoundary === null;
+    }
+    if (!params.requiredBoundary) return true;
+    const b = params.requiredBoundary;
+    const reqIds = boundaryRequiredIds(b);
+    if (!isOrderedSubsequence(reqIds, pageIds)) return false;
+    const uIdx = pageIds.indexOf(b.userId);
+    if (uIdx < 0) return false;
+    if (b.tailRole === "assistant") {
+      const chain = boundaryAssistantChain(b);
+      if (chain.length === 0) return false;
+      for (let offset = 0; offset < chain.length; offset++) {
+        const expectedIdx = uIdx + 1 + offset;
+        if (expectedIdx >= pageIds.length || pageIds[expectedIdx] !== chain[offset]) return false;
+        if (params.rows[expectedIdx].role !== "assistant") return false;
+      }
+      return params.rows[uIdx].role === "user";
+    }
+    return b.tailId === b.userId && params.rows[uIdx].role === "user";
+  }
+
   function evaluateCreationGate(params: {
     groupId: string;
     topicEpoch: number;
     createActionId: string;
     beforeThreadId: string | null;
+    initialSource?: SourceRef;
   }):
     | { decision: "bound_direct"; threadId: string }
     | { decision: "permitted_placeholder"; createActionId: string }
     | { decision: "wait_read_only" }
     | { decision: "rejected"; reason: string } {
-    const src = currentSource();
+    const curSrc = currentSource();
+    const initSrc = params.initialSource ?? curSrc;
     const sk = slotKey(params.groupId, params.topicEpoch);
-    if (activeFormalThreadIdForSlot(params.groupId, params.topicEpoch) !== null || placeholdersBySlot.has(sk)) {
-      return { decision: "rejected", reason: "slot_already_bound_or_pending" };
+    if (!sameSource(curSrc, initSrc)) {
+      pendingCreateBySlot.delete(sk);
+      return { decision: "rejected", reason: "creation_source_changed" };
     }
-    const candidateTid = extractFormalTid(location.pathname);
+    const existingPendingCreate = pendingCreateBySlot.get(sk);
     const op: CreateOperationKey = {
       accountId,
       groupId: params.groupId,
       topicEpoch: params.topicEpoch,
       sessionGen: currentAccountGen,
       createActionId: params.createActionId,
-      source: src,
+      source: initSrc,
     };
+    if (existingPendingCreate && !sameCreateOp(existingPendingCreate, op)) {
+      pendingCreateBySlot.delete(sk);
+      return { decision: "rejected", reason: "creation_action_conflict" };
+    }
+    if (activeFormalThreadIdForSlot(params.groupId, params.topicEpoch) !== null || placeholdersBySlot.has(sk)) {
+      pendingCreateBySlot.delete(sk);
+      return { decision: "rejected", reason: "slot_already_bound_or_pending" };
+    }
+    const rawCandidateTid = extractFormalTid(location.pathname);
+    const candidateTid =
+      rawCandidateTid && params.beforeThreadId && rawCandidateTid === params.beforeThreadId.trim()
+        ? null
+        : rawCandidateTid;
     const ev = evidenceBook.readCreation({
       operation: op,
-      currentSource: src,
+      currentSource: curSrc,
       currentPathname: location.pathname,
       candidateFormalThreadId: candidateTid,
     });
     if (ev.kind === "unknown") return { decision: "wait_read_only" };
-    if (ev.kind === "mismatch") return { decision: "rejected", reason: "creation_evidence_mismatch" };
+    if (ev.kind === "mismatch") {
+      pendingCreateBySlot.delete(sk);
+      return { decision: "rejected", reason: "creation_evidence_mismatch" };
+    }
     if (ev.target.kind === "direct_formal") {
       const newTid = ev.target.threadId;
       if (!canClaimNewFormalThread(params.groupId, params.topicEpoch, newTid, params.beforeThreadId)) {
+        pendingCreateBySlot.delete(sk);
         return { decision: "rejected", reason: "creation_target_excluded" };
       }
       const prevSnap = snapshotLedger();
@@ -1490,7 +1691,8 @@ export function createEndToEndFlowHarness(opts?: {
         restoreFromSnapshotObj(prevSnap);
         return { decision: "rejected", reason: "ledger_save_failed" };
       }
-      const boundUrl = `https://muse.ai${location.pathname}`;
+      pendingCreateBySlot.delete(sk);
+      const boundUrl = `https://muse.ai/thread/${newTid}`;
       groupBoundUrls.set(params.groupId, boundUrl);
       firstSendPermitsBySlot.set(sk, {
         operation: op,
@@ -1500,14 +1702,159 @@ export function createEndToEndFlowHarness(opts?: {
       return { decision: "bound_direct", threadId: newTid };
     }
     if (!isPlaceholderRoutePath(location.pathname)) {
-      return { decision: "rejected", reason: "not_on_placeholder_route" };
+      return { decision: "wait_read_only" };
     }
+    pendingCreateBySlot.delete(sk);
     firstSendPermitsBySlot.set(sk, {
       operation: op,
       target: { kind: "dedicated_placeholder" },
       beforeThreadId: params.beforeThreadId,
     });
     return { decision: "permitted_placeholder", createActionId: op.createActionId };
+  }
+
+  /**
+   * Mirrors `AppController.runSingleMemberTurn` pre-click creation flow:
+   * 1. Pre-registers `(createActionId, initialSource)` BEFORE clicking new-chat.
+   * 2. Retries clicking ONLY when explicitly un-triggered (`ok === true && clicked === false`).
+   * 3. Once triggered, waits read-only on that single action; aborts immediately on source change or `mismatch`.
+   */
+  async function runPreClickCreationFlow(params?: {
+    groupId?: string;
+    createActionId?: string;
+    maxClickAttempts?: number;
+    maxWaitPolls?: number;
+    onWaitPoll?: (pollIndex: number, operation: CreateOperationKey) => void | Promise<void>;
+  }): Promise<{
+    confirmed: boolean;
+    createActionId: string;
+    operation: CreateOperationKey;
+    boundThreadId: string | null;
+    failReason?: string;
+  }> {
+    const groupId = params?.groupId ?? defaultGroupId;
+    const topicEpoch = topicEpochOf(groupId);
+    const sk = slotKey(groupId, topicEpoch);
+    const initialSrc = currentSource();
+    const beforeThreadId = extractFormalTid(location.pathname);
+    const createActionId = params?.createActionId ?? `create_${nextCreateSeq++}`;
+    const operation: CreateOperationKey = {
+      accountId,
+      groupId,
+      topicEpoch,
+      sessionGen: currentAccountGen,
+      createActionId,
+      source: initialSrc,
+    };
+
+    if (
+      activeFormalThreadIdForSlot(groupId, topicEpoch) !== null ||
+      placeholdersBySlot.has(sk) ||
+      pendingCreateBySlot.has(sk)
+    ) {
+      return {
+        confirmed: false,
+        createActionId,
+        operation,
+        boundThreadId: null,
+        failReason: "slot_already_bound_or_pending",
+      };
+    }
+    pendingCreateBySlot.set(sk, operation);
+
+    const maxClicks = Math.max(1, Math.min(4, params?.maxClickAttempts ?? 4));
+    let clickTriggered = false;
+    for (let clickAttempt = 0; clickAttempt < maxClicks; clickAttempt++) {
+      if (!sameSource(currentSource(), initialSrc)) {
+        pendingCreateBySlot.delete(sk);
+        return {
+          confirmed: false,
+          createActionId,
+          operation,
+          boundThreadId: null,
+          failReason: "source_changed_before_click",
+        };
+      }
+      const clickRaw = vm.runInNewContext(renderNewThreadClickJs(), makeVmGlobals());
+      const clickObj = JSON.parse(clickRaw);
+      const explicitlyUntriggered = clickObj.ok === true && clickObj.clicked === false;
+      if (!explicitlyUntriggered) {
+        clickTriggered = true;
+        break;
+      }
+    }
+
+    if (!clickTriggered) {
+      pendingCreateBySlot.delete(sk);
+      return {
+        confirmed: false,
+        createActionId,
+        operation,
+        boundThreadId: null,
+        failReason: "new_chat_button_not_found",
+      };
+    }
+
+    const maxPolls = Math.max(1, Math.min(12, params?.maxWaitPolls ?? 6));
+    for (let pollIdx = 0; pollIdx < maxPolls; pollIdx++) {
+      if (params?.onWaitPoll) {
+        await params.onWaitPoll(pollIdx, operation);
+      }
+      if (!sameSource(currentSource(), initialSrc)) {
+        pendingCreateBySlot.delete(sk);
+        return {
+          confirmed: false,
+          createActionId,
+          operation,
+          boundThreadId: null,
+          failReason: "creation_source_changed",
+        };
+      }
+      const p = probeCurrentPage();
+      if (!p.ok) continue;
+      const gate = evaluateCreationGate({
+        groupId,
+        topicEpoch,
+        createActionId,
+        beforeThreadId,
+        initialSource: initialSrc,
+      });
+      if (gate.decision === "bound_direct") {
+        return {
+          confirmed: true,
+          createActionId,
+          operation,
+          boundThreadId: gate.threadId,
+        };
+      }
+      if (gate.decision === "permitted_placeholder") {
+        return {
+          confirmed: true,
+          createActionId,
+          operation,
+          boundThreadId: null,
+        };
+      }
+      if (gate.decision === "rejected") {
+        pendingCreateBySlot.delete(sk);
+        return {
+          confirmed: false,
+          createActionId,
+          operation,
+          boundThreadId: null,
+          failReason: gate.reason,
+        };
+      }
+    }
+
+    pendingCreateBySlot.delete(sk);
+    return {
+      confirmed: false,
+      createActionId,
+      operation,
+      boundThreadId: null,
+      failReason: "creation_evidence_unknown",
+    };
   }
 
   async function attemptSend(
@@ -1520,8 +1867,10 @@ export function createEndToEndFlowHarness(opts?: {
       stopDuringRetryWait?: boolean;
       maxAttempts?: number;
       onBeforeAttempt?: (attemptSeq: number) => void | Promise<void>;
+      onBetweenProbeAndSend?: (attemptSeq: number) => void | Promise<void>;
       dropScriptReturnOnAttempt?: number;
       failPostSubmitSaveOnAttempt?: number;
+      failUnsubmittedCleanupSaveOnAttempt?: number;
       sharedContext?: string;
       useContextSyncAssembly?: boolean;
     }
@@ -1535,6 +1884,9 @@ export function createEndToEndFlowHarness(opts?: {
     for (const key of [...firstSendPermitsBySlot.keys()]) {
       if (key !== sk) firstSendPermitsBySlot.delete(key);
     }
+    for (const key of [...pendingCreateBySlot.keys()]) {
+      if (key !== sk) pendingCreateBySlot.delete(key);
+    }
 
     let boundUrl = groupBoundUrls.get(groupId) ?? null;
     let boundTid = extractFormalTid(boundUrl);
@@ -1543,113 +1895,123 @@ export function createEndToEndFlowHarness(opts?: {
     const existingPh = placeholdersBySlot.get(sk);
     if (existingPh) {
       const lk = `${existingPh.jobId}#${existingPh.attemptSeq}`;
-      const lease = runtimeLeases.get(lk);
-      const src = currentSource();
-      const leaseIntact = Boolean(
-        lease &&
-          sameSource(lease.source, src) &&
-          existingPh.sessionGen === currentAccountGen &&
-          lease.exclusiveViewUnbroken &&
-          existingPh.observedUserId === null
-      );
-      const curTid = extractFormalTid(location.pathname);
-      const phOp: SubmitOperationKey = {
-        accountId,
-        groupId,
-        topicEpoch,
-        sessionGen: existingPh.sessionGen,
-        jobId: existingPh.jobId,
-        attemptSeq: existingPh.attemptSeq,
-      };
-      let verifiedPhUserId = "";
-      if (curTid && existingPh.createActionId) {
-        const subEv = evidenceBook.readSubmission({
-          operation: phOp,
-          expectedFormalThreadId: curTid,
-          expectedCreateActionId: existingPh.createActionId,
-        });
-        if (subEv.kind === "verified") verifiedPhUserId = subEv.record.userId;
-      }
-      const recObj = JSON.parse(
-        vm.runInNewContext(
-          renderReconcileJs({
-            jobId: existingPh.jobId,
-            expectedPath: curTid ? location.pathname : "",
-            sessionGen: currentAccountGen,
-            baselineMessageIds: [],
-            knownEmptyThread: true,
-            sameDocumentSource: leaseIntact,
-            exclusiveLeaseIntact: leaseIntact,
-            verifiedUserId: verifiedPhUserId,
-          }),
-          makeVmGlobals()
-        )
-      );
-      if (recObj.status === "revoked_before_submit" && leaseIntact) {
+      if (existingPh.awaitingUnsubmittedCleanup) {
         placeholdersBySlot.delete(sk);
-        runtimeLeases.delete(lk);
-        runtimeSentPrompts.delete(lk);
         if (!persistLedger()) {
           placeholdersBySlot.set(sk, existingPh);
-          return { sent: false, blockedReason: "ledger_save_failed" };
-        }
-      } else if (
-        recObj.status === "confirmed_in_dom" &&
-        curTid &&
-        recObj.currentThreadId === curTid &&
-        recObj.confirmedUserId &&
-        recObj.confirmedUserId === verifiedPhUserId &&
-        existingPh.createActionId &&
-        canClaimNewFormalThread(groupId, topicEpoch, curTid, existingPh.beforeThreadId)
-      ) {
-        if (existingPh.observedUserId && existingPh.observedUserId !== recObj.confirmedUserId) {
-          return { sent: false, blockedReason: "placeholder_ownership_unsettled" };
-        }
-        const origPrompt = runtimeSentPrompts.get(lk);
-        if (origPrompt && isComparableProse(origPrompt) && isComparableProse(recObj.observedUserText)) {
-          if (normalizeComparableProse(recObj.observedUserText) !== origPrompt) {
-            return { sent: false, blockedReason: "placeholder_ownership_unsettled" };
-          }
-        }
-        const resolved = resolveContiguousChain(
-          recObj.confirmedUserId,
-          recObj.firstAssistantId,
-          recObj.tailRowId,
-          recObj.tailRowRole,
-          recObj.turnAssistantIds
-        );
-        if (!resolved) {
-          return { sent: false, blockedReason: "placeholder_ownership_unsettled" };
-        }
-        const prevSnap = snapshotLedger();
-        threadsById.set(curTid, {
-          threadId: curTid,
-          ownerGroupId: groupId,
-          ownerTopicEpoch: topicEpoch,
-          retired: false,
-          confirmedBoundary: {
-            jobId: existingPh.jobId,
-            userId: recObj.confirmedUserId,
-            firstAssistantId: resolved.firstId,
-            tailId: resolved.tailId,
-            tailRole: resolved.tailRole,
-            assistantIds: resolved.chain,
-          },
-          pendingAttempt: null,
-        });
-        placeholdersBySlot.delete(sk);
-        if (!persistLedger()) {
-          restoreFromSnapshotObj(prevSnap);
-          return { sent: false, blockedReason: "ledger_save_failed" };
+          return { sent: false, blockedReason: "cleanup_persist_failed" };
         }
         runtimeLeases.delete(lk);
         runtimeSentPrompts.delete(lk);
-        firstSendPermitsBySlot.delete(sk);
-        boundUrl = `https://muse.ai${location.pathname}`;
-        boundTid = curTid;
-        groupBoundUrls.set(groupId, boundUrl);
       } else {
-        return { sent: false, blockedReason: "placeholder_ownership_unsettled" };
+        const lease = runtimeLeases.get(lk);
+        const src = currentSource();
+        const leaseIntact = Boolean(
+          lease &&
+            sameSource(lease.source, src) &&
+            existingPh.sessionGen === currentAccountGen &&
+            lease.exclusiveViewUnbroken &&
+            existingPh.observedUserId === null
+        );
+        const curTid = extractFormalTid(location.pathname);
+        const phOp: SubmitOperationKey = {
+          accountId,
+          groupId,
+          topicEpoch,
+          sessionGen: existingPh.sessionGen,
+          jobId: existingPh.jobId,
+          attemptSeq: existingPh.attemptSeq,
+        };
+        let verifiedPhUserId = "";
+        if (curTid && existingPh.createActionId) {
+          const subEv = evidenceBook.readSubmission({
+            operation: phOp,
+            expectedFormalThreadId: curTid,
+            expectedCreateActionId: existingPh.createActionId,
+          });
+          if (subEv.kind === "verified") verifiedPhUserId = subEv.record.userId;
+        }
+        const recObj = JSON.parse(
+          vm.runInNewContext(
+            renderReconcileJs({
+              jobId: existingPh.jobId,
+              expectedPath: curTid ? location.pathname : "",
+              sessionGen: currentAccountGen,
+              baselineMessageIds: [],
+              knownEmptyThread: true,
+              sameDocumentSource: leaseIntact,
+              exclusiveLeaseIntact: leaseIntact,
+              verifiedUserId: verifiedPhUserId,
+            }),
+            makeVmGlobals()
+          )
+        );
+        if (recObj.status === "revoked_before_submit" && leaseIntact) {
+          placeholdersBySlot.delete(sk);
+          runtimeLeases.delete(lk);
+          runtimeSentPrompts.delete(lk);
+          if (!persistLedger()) {
+            placeholdersBySlot.set(sk, existingPh);
+            return { sent: false, blockedReason: "ledger_save_failed" };
+          }
+        } else if (
+          recObj.status === "confirmed_in_dom" &&
+          curTid &&
+          recObj.currentThreadId === curTid &&
+          recObj.confirmedUserId &&
+          recObj.confirmedUserId === verifiedPhUserId &&
+          existingPh.createActionId &&
+          canClaimNewFormalThread(groupId, topicEpoch, curTid, existingPh.beforeThreadId)
+        ) {
+          if (existingPh.observedUserId && existingPh.observedUserId !== recObj.confirmedUserId) {
+            return { sent: false, blockedReason: "placeholder_ownership_unsettled" };
+          }
+          const origPrompt = runtimeSentPrompts.get(lk);
+          if (origPrompt && isComparableProse(origPrompt) && isComparableProse(recObj.observedUserText)) {
+            if (normalizeComparableProse(recObj.observedUserText) !== origPrompt) {
+              return { sent: false, blockedReason: "placeholder_ownership_unsettled" };
+            }
+          }
+          const resolved = resolveContiguousChain(
+            recObj.confirmedUserId,
+            recObj.firstAssistantId,
+            recObj.tailRowId,
+            recObj.tailRowRole,
+            recObj.turnAssistantIds
+          );
+          if (!resolved) {
+            return { sent: false, blockedReason: "placeholder_ownership_unsettled" };
+          }
+          const prevSnap = snapshotLedger();
+          threadsById.set(curTid, {
+            threadId: curTid,
+            ownerGroupId: groupId,
+            ownerTopicEpoch: topicEpoch,
+            retired: false,
+            confirmedBoundary: {
+              jobId: existingPh.jobId,
+              userId: recObj.confirmedUserId,
+              firstAssistantId: resolved.firstId,
+              tailId: resolved.tailId,
+              tailRole: resolved.tailRole,
+              assistantIds: resolved.chain,
+            },
+            pendingAttempt: null,
+          });
+          placeholdersBySlot.delete(sk);
+          if (!persistLedger()) {
+            restoreFromSnapshotObj(prevSnap);
+            return { sent: false, blockedReason: "ledger_save_failed" };
+          }
+          runtimeLeases.delete(lk);
+          runtimeSentPrompts.delete(lk);
+          firstSendPermitsBySlot.delete(sk);
+          boundUrl = `https://muse.ai${location.pathname}`;
+          boundTid = curTid;
+          groupBoundUrls.set(groupId, boundUrl);
+        } else {
+          return { sent: false, blockedReason: "placeholder_ownership_unsettled" };
+        }
       }
     }
 
@@ -1733,7 +2095,8 @@ export function createEndToEndFlowHarness(opts?: {
             curTid &&
             !threadsById.has(curTid) &&
             !mainChatThreadIds.has(curTid) &&
-            probe.messageIds.length === 0 &&
+            probe.ok &&
+            probe.messageRows.length === 0 &&
             Boolean(sendOpts?.confirmedNewThreadPath)
           ) {
             evidenceBook.recordDirectCreation(
@@ -1776,106 +2139,116 @@ export function createEndToEndFlowHarness(opts?: {
       if (threadState.pendingAttempt) {
         const pending = threadState.pendingAttempt;
         const lk = `${pending.jobId}#${pending.attemptSeq}`;
-        const lease = runtimeLeases.get(lk);
-        const src = currentSource();
-        const leaseIntact = Boolean(
-          lease &&
-            sameSource(lease.source, src) &&
-            pending.sessionGen === currentAccountGen &&
-            lease.exclusiveViewUnbroken
-        );
-        const pendingOp: SubmitOperationKey = {
-          accountId,
-          groupId,
-          topicEpoch,
-          sessionGen: pending.sessionGen,
-          jobId: pending.jobId,
-          attemptSeq: pending.attemptSeq,
-        };
-        const subEv = evidenceBook.readSubmission({
-          operation: pendingOp,
-          expectedFormalThreadId: boundTid,
-          expectedCreateActionId: null,
-        });
-        const verifiedUid = subEv.kind === "verified" ? subEv.record.userId : "";
-
-        const recRaw = vm.runInNewContext(
-          renderReconcileJs({
-            jobId: pending.jobId,
-            expectedPath,
-            sessionGen: currentAccountGen,
-            baselineMessageIds: pending.baselineIds,
-            knownEmptyThread: pending.knownEmptyThread,
-            sameDocumentSource: leaseIntact,
-            exclusiveLeaseIntact: leaseIntact,
-            verifiedUserId: verifiedUid,
-          }),
-          makeVmGlobals()
-        );
-        const recObj = JSON.parse(recRaw);
-
-        if (recObj.status === "revoked_before_submit" && leaseIntact) {
+        if (pending.awaitingUnsubmittedCleanup) {
           threadState.pendingAttempt = null;
-          runtimeLeases.delete(lk);
-          runtimeSentPrompts.delete(lk);
           if (!persistLedger()) {
             threadState.pendingAttempt = pending;
-            return { sent: false, blockedReason: "ledger_save_failed" };
+            return { sent: false, blockedReason: "cleanup_persist_failed" };
           }
-        } else if (
-          recObj.status === "confirmed_in_dom" &&
-          subEv.kind === "verified" &&
-          recObj.currentThreadId === boundTid &&
-          recObj.confirmedUserId &&
-          recObj.confirmedUserId === subEv.record.userId
-        ) {
-          const prevB = threadState.confirmedBoundary;
-          if (
-            prevB &&
-            (!isOrderedSubsequence(boundaryRequiredIds(prevB), pending.baselineIds) ||
-              !isOrderedSubsequence(boundaryAssistantChain(prevB), pending.baselineIds))
+          runtimeLeases.delete(lk);
+          runtimeSentPrompts.delete(lk);
+        } else {
+          const lease = runtimeLeases.get(lk);
+          const src = currentSource();
+          const leaseIntact = Boolean(
+            lease &&
+              sameSource(lease.source, src) &&
+              pending.sessionGen === currentAccountGen &&
+              lease.exclusiveViewUnbroken
+          );
+          const pendingOp: SubmitOperationKey = {
+            accountId,
+            groupId,
+            topicEpoch,
+            sessionGen: pending.sessionGen,
+            jobId: pending.jobId,
+            attemptSeq: pending.attemptSeq,
+          };
+          const subEv = evidenceBook.readSubmission({
+            operation: pendingOp,
+            expectedFormalThreadId: boundTid,
+            expectedCreateActionId: null,
+          });
+          const verifiedUid = subEv.kind === "verified" ? subEv.record.userId : "";
+
+          const recRaw = vm.runInNewContext(
+            renderReconcileJs({
+              jobId: pending.jobId,
+              expectedPath,
+              sessionGen: currentAccountGen,
+              baselineMessageIds: pending.baselineIds,
+              knownEmptyThread: pending.knownEmptyThread,
+              sameDocumentSource: leaseIntact,
+              exclusiveLeaseIntact: leaseIntact,
+              verifiedUserId: verifiedUid,
+            }),
+            makeVmGlobals()
+          );
+          const recObj = JSON.parse(recRaw);
+
+          if (recObj.status === "revoked_before_submit" && leaseIntact) {
+            threadState.pendingAttempt = null;
+            runtimeLeases.delete(lk);
+            runtimeSentPrompts.delete(lk);
+            if (!persistLedger()) {
+              threadState.pendingAttempt = pending;
+              return { sent: false, blockedReason: "ledger_save_failed" };
+            }
+          } else if (
+            recObj.status === "confirmed_in_dom" &&
+            subEv.kind === "verified" &&
+            recObj.currentThreadId === boundTid &&
+            recObj.confirmedUserId &&
+            recObj.confirmedUserId === subEv.record.userId
           ) {
-            return { sent: false, blockedReason: "pending_turn_unsettled" };
-          }
-          const origPrompt = runtimeSentPrompts.get(lk);
-          if (origPrompt && isComparableProse(origPrompt) && isComparableProse(recObj.observedUserText)) {
-            if (normalizeComparableProse(recObj.observedUserText) !== origPrompt) {
+            const prevB = threadState.confirmedBoundary;
+            if (
+              prevB &&
+              (!isOrderedSubsequence(boundaryRequiredIds(prevB), pending.baselineIds) ||
+                !isOrderedSubsequence(boundaryAssistantChain(prevB), pending.baselineIds))
+            ) {
               return { sent: false, blockedReason: "pending_turn_unsettled" };
             }
-          }
-          const forbidden = new Set([...pending.baselineIds, ...boundaryAllTurnIds(prevB)]);
-          if (forbidden.has(recObj.confirmedUserId)) {
+            const origPrompt = runtimeSentPrompts.get(lk);
+            if (origPrompt && isComparableProse(origPrompt) && isComparableProse(recObj.observedUserText)) {
+              if (normalizeComparableProse(recObj.observedUserText) !== origPrompt) {
+                return { sent: false, blockedReason: "pending_turn_unsettled" };
+              }
+            }
+            const forbidden = new Set([...pending.baselineIds, ...boundaryAllTurnIds(prevB)]);
+            if (forbidden.has(recObj.confirmedUserId)) {
+              return { sent: false, blockedReason: "pending_turn_unsettled" };
+            }
+            const resolved = resolveContiguousChain(
+              recObj.confirmedUserId,
+              recObj.firstAssistantId,
+              recObj.tailRowId,
+              recObj.tailRowRole,
+              recObj.turnAssistantIds
+            );
+            if (!resolved || resolved.chain.some((aid) => forbidden.has(aid))) {
+              return { sent: false, blockedReason: "pending_turn_unsettled" };
+            }
+            threadState.confirmedBoundary = {
+              jobId: pending.jobId,
+              userId: recObj.confirmedUserId,
+              firstAssistantId: resolved.firstId,
+              tailId: resolved.tailId,
+              tailRole: resolved.tailRole,
+              assistantIds: resolved.chain,
+            };
+            threadState.pendingAttempt = null;
+            if (!persistLedger()) {
+              threadState.confirmedBoundary = prevB;
+              threadState.pendingAttempt = pending;
+              return { sent: false, blockedReason: "ledger_save_failed" };
+            }
+            runtimeLeases.delete(lk);
+            runtimeSentPrompts.delete(lk);
+            firstSendPermitsBySlot.delete(sk);
+          } else {
             return { sent: false, blockedReason: "pending_turn_unsettled" };
           }
-          const resolved = resolveContiguousChain(
-            recObj.confirmedUserId,
-            recObj.firstAssistantId,
-            recObj.tailRowId,
-            recObj.tailRowRole,
-            recObj.turnAssistantIds
-          );
-          if (!resolved || resolved.chain.some((aid) => forbidden.has(aid))) {
-            return { sent: false, blockedReason: "pending_turn_unsettled" };
-          }
-          threadState.confirmedBoundary = {
-            jobId: pending.jobId,
-            userId: recObj.confirmedUserId,
-            firstAssistantId: resolved.firstId,
-            tailId: resolved.tailId,
-            tailRole: resolved.tailRole,
-            assistantIds: resolved.chain,
-          };
-          threadState.pendingAttempt = null;
-          if (!persistLedger()) {
-            threadState.confirmedBoundary = prevB;
-            threadState.pendingAttempt = pending;
-            return { sent: false, blockedReason: "ledger_save_failed" };
-          }
-          runtimeLeases.delete(lk);
-          runtimeSentPrompts.delete(lk);
-          firstSendPermitsBySlot.delete(sk);
-        } else {
-          return { sent: false, blockedReason: "pending_turn_unsettled" };
         }
       }
     }
@@ -1893,7 +2266,7 @@ export function createEndToEndFlowHarness(opts?: {
       : promptText;
     const sentByteLength = Buffer.byteLength(effectiveWebPrompt, "utf8");
 
-    // 5. Real multi-attempt send loop (`attemptSeq = 0, 1, ...`) with unconditional page re-probe before every attempt:
+    // 5. Real multi-attempt send loop (`attemptSeq = 0, 1, ...`) with unconditional page re-probe and pre-send validation:
     const jobId = `job_${nextJobSeq++}`;
     const threadState = boundTid ? threadsById.get(boundTid)! : null;
     const requiredBaselineIds = boundaryRequiredIds(threadState?.confirmedBoundary ?? null);
@@ -1906,24 +2279,99 @@ export function createEndToEndFlowHarness(opts?: {
       if (sendOpts?.onBeforeAttempt) {
         await sendOpts.onBeforeAttempt(attemptSeq);
       }
+
+      // If previous attempt was explicitly unsubmitted and cleanup write failed, ONLY retry cleanup persistence:
+      if (boundTid && threadState?.pendingAttempt?.awaitingUnsubmittedCleanup) {
+        const latched = threadState.pendingAttempt;
+        threadState.pendingAttempt = null;
+        if (!persistLedger()) {
+          threadState.pendingAttempt = latched;
+          lastStatus = "cleanup_persist_failed";
+          if (attemptSeq + 1 < maxAttempts) continue;
+          return { sent: false, jobId, attemptSeq, blockedReason: "cleanup_persist_failed" };
+        }
+      } else if (!boundTid && placeholdersBySlot.get(sk)?.awaitingUnsubmittedCleanup) {
+        const latchedPh = placeholdersBySlot.get(sk)!;
+        placeholdersBySlot.delete(sk);
+        if (!persistLedger()) {
+          placeholdersBySlot.set(sk, latchedPh);
+          lastStatus = "cleanup_persist_failed";
+          if (attemptSeq + 1 < maxAttempts) continue;
+          return { sent: false, jobId, attemptSeq, blockedReason: "cleanup_persist_failed" };
+        }
+      }
+
       const sendSrc = currentSource();
-      // Rule 3: unconditionally re-read the page on EVERY attempt (even when previous snapshot was non-empty)!
-      const rawProbedIds = probeCurrentPage().messageIds;
-      const sanitizedProbed = sanitizePageOrderIds(rawProbedIds);
-      if (!sanitizedProbed) {
+      // Rule 3: unconditionally re-read the page on EVERY attempt; distinguish probe failure from verified empty thread!
+      const probe = probeCurrentPage();
+      if (!probe.ok) {
+        lastStatus = "retry_soon";
+        if (sendOpts?.stopDuringRetryWait) {
+          return { sent: false, jobId, attemptSeq, blockedReason: "stopped_during_retry_soon_wait" };
+        }
+        if (attemptSeq + 1 < maxAttempts) continue;
+        return { sent: false, jobId, attemptSeq, blockedReason: "retry_soon" };
+      }
+      if (probe.hasDuplicateMessageIds) {
         return { sent: false, jobId, attemptSeq, blockedReason: "duplicate_dom_message_ids" };
+      }
+      if (boundTid) {
+        const probedTid = extractFormalTid(probe.pathname) ?? extractFormalTid(probe.url);
+        if (probedTid !== boundTid) {
+          lastStatus = "retry_soon";
+          if (sendOpts?.stopDuringRetryWait) {
+            return { sent: false, jobId, attemptSeq, blockedReason: "stopped_during_retry_soon_wait" };
+          }
+          if (attemptSeq + 1 < maxAttempts) continue;
+          return { sent: false, jobId, attemptSeq, blockedReason: "retry_soon" };
+        }
+      } else if (!isPlaceholderRoutePath(probe.pathname)) {
+        lastStatus = "retry_soon";
+        if (sendOpts?.stopDuringRetryWait) {
+          return { sent: false, jobId, attemptSeq, blockedReason: "stopped_during_retry_soon_wait" };
+        }
+        if (attemptSeq + 1 < maxAttempts) continue;
+        return { sent: false, jobId, attemptSeq, blockedReason: "retry_soon" };
       }
 
       let confirmedNewThreadPath = "";
-      if (
-        boundTid &&
-        threadState &&
-        sanitizedProbed.length === 0 &&
-        threadState.confirmedBoundary === null &&
-        hasValidFirstSendPermit(groupId, topicEpoch, { kind: "direct_formal", threadId: boundTid }, sendSrc)
-      ) {
-        confirmedNewThreadPath = expectedPath;
+      let preSendHistoryValid = false;
+      if (boundTid && threadState) {
+        const permitValid = hasValidFirstSendPermit(
+          groupId,
+          topicEpoch,
+          { kind: "direct_formal", threadId: boundTid },
+          sendSrc
+        );
+        if (permitValid) {
+          confirmedNewThreadPath = expectedPath;
+        }
+        preSendHistoryValid = validatePreSendDomHistory({
+          rows: probe.messageRows,
+          requiredBoundary: threadState.confirmedBoundary,
+          allowKnownEmpty: permitValid,
+        });
+      } else {
+        const phPermitValid =
+          Boolean(activeCreateActionId) &&
+          hasValidFirstSendPermit(groupId, topicEpoch, { kind: "dedicated_placeholder" }, sendSrc);
+        if (!phPermitValid) {
+          return { sent: false, jobId, attemptSeq, blockedReason: "missing_placeholder_first_send_permit" };
+        }
+        preSendHistoryValid = probe.messageRows.length === 0;
       }
+
+      if (!preSendHistoryValid) {
+        lastStatus = "retry_soon";
+        if (sendOpts?.stopDuringRetryWait) {
+          return { sent: false, jobId, attemptSeq, blockedReason: "stopped_during_retry_soon_wait" };
+        }
+        if (attemptSeq + 1 < maxAttempts) continue;
+        return { sent: false, jobId, attemptSeq, blockedReason: "retry_soon" };
+      }
+
+      const sanitizedProbed = probe.messageRows.map((r) => r.id);
+      const expectedBaselineRows = probe.messageRows.map((r) => ({ id: r.id, role: r.role }));
 
       const lk = `${jobId}#${attemptSeq}`;
       if (boundTid && threadState) {
@@ -1941,9 +2389,6 @@ export function createEndToEndFlowHarness(opts?: {
           return { sent: false, jobId, attemptSeq, blockedReason: "ledger_save_failed" };
         }
       } else {
-        if (!activeCreateActionId || !hasValidFirstSendPermit(groupId, topicEpoch, { kind: "dedicated_placeholder" }, sendSrc)) {
-          return { sent: false, jobId, attemptSeq, blockedReason: "missing_placeholder_first_send_permit" };
-        }
         const prevPh = placeholdersBySlot.get(sk);
         placeholdersBySlot.set(sk, {
           groupId,
@@ -1991,6 +2436,10 @@ export function createEndToEndFlowHarness(opts?: {
         baselineIdsAtSend: new Set([...sanitizedProbed, ...requiredBaselineIds]),
       };
 
+      if (sendOpts?.onBetweenProbeAndSend) {
+        await sendOpts.onBetweenProbeAndSend(attemptSeq);
+      }
+
       const sendRaw = vm.runInNewContext(
         renderSendJs({
           jobId,
@@ -2000,6 +2449,7 @@ export function createEndToEndFlowHarness(opts?: {
           priorRowId,
           priorRowRole,
           requiredBaselineIds,
+          expectedBaselineRows,
           confirmedNewThreadPath,
         }),
         makeVmGlobals()
@@ -2018,24 +2468,45 @@ export function createEndToEndFlowHarness(opts?: {
       if (!sendObj.ok) {
         lastStatus = String(sendObj.status || "error");
         if (lastStatus !== "delivery_unknown") {
-          runtimeLeases.delete(lk);
-          runtimeSentPrompts.delete(lk);
-          if (boundTid && threadState?.pendingAttempt?.jobId === jobId && threadState.pendingAttempt.attemptSeq === attemptSeq) {
-            threadState.pendingAttempt = null;
-            persistLedger();
-          } else if (!boundTid) {
-            const ph = placeholdersBySlot.get(sk);
-            if (ph && ph.jobId === jobId && ph.attemptSeq === attemptSeq && ph.observedUserId === null) {
-              placeholdersBySlot.delete(sk);
-              persistLedger();
-            }
-          }
           if (lastStatus !== "no_composer" && lastStatus !== "retry_soon") {
             firstSendPermitsBySlot.delete(sk);
           }
+          runtimeLeases.delete(lk);
+          runtimeSentPrompts.delete(lk);
+
+          const prevFailFlag = diskSaveShouldFail;
+          if (sendOpts?.failUnsubmittedCleanupSaveOnAttempt === attemptSeq) {
+            diskSaveShouldFail = true;
+          }
+          let cleanupSaved = true;
+          if (boundTid && threadState?.pendingAttempt?.jobId === jobId && threadState.pendingAttempt.attemptSeq === attemptSeq) {
+            const latchedPending = { ...threadState.pendingAttempt, awaitingUnsubmittedCleanup: true };
+            threadState.pendingAttempt = null;
+            cleanupSaved = persistLedger();
+            if (!cleanupSaved) {
+              threadState.pendingAttempt = latchedPending;
+            }
+          } else if (!boundTid) {
+            const ph = placeholdersBySlot.get(sk);
+            if (ph && ph.jobId === jobId && ph.attemptSeq === attemptSeq && ph.observedUserId === null) {
+              const latchedPh = { ...ph, awaitingUnsubmittedCleanup: true };
+              placeholdersBySlot.delete(sk);
+              cleanupSaved = persistLedger();
+              if (!cleanupSaved) {
+                placeholdersBySlot.set(sk, latchedPh);
+              }
+            }
+          }
+          diskSaveShouldFail = prevFailFlag;
+
           activeTask = null;
           if (sendOpts?.stopDuringRetryWait && (lastStatus === "retry_soon" || lastStatus === "no_composer")) {
             return { sent: false, jobId, attemptSeq, blockedReason: `stopped_during_${lastStatus}_wait` };
+          }
+          if (!cleanupSaved) {
+            lastStatus = "cleanup_persist_failed";
+            if (attemptSeq + 1 < maxAttempts) continue;
+            return { sent: false, jobId, attemptSeq, blockedReason: "cleanup_persist_failed" };
           }
           if ((lastStatus === "no_composer" || lastStatus === "retry_soon") && attemptSeq + 1 < maxAttempts) {
             continue;
@@ -2099,6 +2570,7 @@ export function createEndToEndFlowHarness(opts?: {
         sessionGen: currentAccountGen,
         awaitingReloadRecovery: false,
         lastRealText: "",
+        lastFrameLedgerConfirmed: false,
       };
       return { sent: true, jobId, attemptSeq, sentByteLength };
     }
@@ -2227,7 +2699,7 @@ export function createEndToEndFlowHarness(opts?: {
   }
 
   function canExecuteTargetedStopForActiveTask(): boolean {
-    if (!activeTask) return false;
+    if (!activeTask || !activeTask.lastFrameLedgerConfirmed) return false;
     const tid = activeTask.boundFormalTid ?? extractFormalTid(activeTask.boundThreadUrl);
     if (!tid) return false;
     const src = currentSource();
@@ -2313,6 +2785,36 @@ export function createEndToEndFlowHarness(opts?: {
 
   function pollActiveJob(): { state: string; text: string; recoverStatus?: string } | null {
     if (!activeTask) return null;
+    activeTask.lastFrameLedgerConfirmed = false;
+
+    const op = currentActiveOperation()!;
+    const sk = slotKey(activeTask.groupId, activeTask.topicEpoch);
+    const phBeforePoll = placeholdersBySlot.get(sk);
+    // Rule 2: check SubmissionEvidence BEFORE running buildGroupPollJs!
+    const pollSubEv = evidenceBook.readSubmission({
+      operation: op,
+      expectedFormalThreadId: activeTask.boundFormalTid,
+      expectedCreateActionId: activeTask.boundFormalTid ? null : phBeforePoll?.createActionId ?? null,
+    });
+    if (pollSubEv.kind === "mismatch") {
+      return { state: "rejected_poll", text: "" };
+    }
+    if (pollSubEv.kind === "unknown") {
+      const livenessRaw = vm.runInNewContext(
+        renderUnknownEvidenceCheckJs({
+          jobId: activeTask.jobId,
+          sessionGen: activeTask.sessionGen,
+        }),
+        makeVmGlobals()
+      );
+      const liveness = JSON.parse(livenessRaw);
+      if (liveness.ok && !liveness.jobPresent) {
+        for (const lease of runtimeLeases.values()) lease.exclusiveViewUnbroken = false;
+        activeTask.awaitingReloadRecovery = true;
+      }
+      return { state: "waiting_submission_evidence", text: "" };
+    }
+
     if (activeTask.awaitingReloadRecovery) {
       const recSt = tryRecoverActiveJob();
       if (recSt !== "recovered") {
@@ -2321,15 +2823,10 @@ export function createEndToEndFlowHarness(opts?: {
       activeTask.awaitingReloadRecovery = false;
     }
 
-    const op = currentActiveOperation()!;
-    const sk = slotKey(activeTask.groupId, activeTask.topicEpoch);
-    const phBeforePoll = placeholdersBySlot.get(sk);
-    const pollSubEv = evidenceBook.readSubmission({
-      operation: op,
-      expectedFormalThreadId: activeTask.boundFormalTid,
-      expectedCreateActionId: activeTask.boundFormalTid ? null : phBeforePoll?.createActionId ?? null,
-    });
-    const pollVerifiedUid = pollSubEv.kind === "verified" ? pollSubEv.record.userId : "";
+    const pollVerifiedUid = pollSubEv.record.userId.trim();
+    if (!pollVerifiedUid) {
+      return { state: "waiting_submission_evidence", text: "" };
+    }
 
     let raw = vm.runInNewContext(
       renderPollJs({
@@ -2366,12 +2863,6 @@ export function createEndToEndFlowHarness(opts?: {
     if (diag.tailVerifyFailed || diag.tailMissingInDom) {
       return { state: "rejected_poll", text: "" };
     }
-    if (pollSubEv.kind !== "verified") {
-      return {
-        state: pollSubEv.kind === "mismatch" ? "rejected_poll" : "waiting_submission_evidence",
-        text: "",
-      };
-    }
 
     const pinnedId = String(diag.pinnedRowId || "").trim();
     const firstAsstId = String(diag.firstAssistantId || "").trim();
@@ -2379,6 +2870,7 @@ export function createEndToEndFlowHarness(opts?: {
     const tailRole = String(diag.tailRowRole || "user").trim();
     const turnAsstIds: string[] | undefined = Array.isArray(diag.turnAssistantIds) ? diag.turnAssistantIds : undefined;
     const jsTid = String(diag.jsThreadId || "").trim() || null;
+    let currentFrameLedgerConfirmed = false;
 
     if (activeTask.boundFormalTid) {
       if (diag.urlMatch !== false) {
@@ -2397,6 +2889,7 @@ export function createEndToEndFlowHarness(opts?: {
           if (!accepted) {
             return { state: "rejected_poll", text: "" };
           }
+          currentFrameLedgerConfirmed = true;
         } else {
           const st = threadsById.get(activeTask.boundFormalTid);
           if (st?.confirmedBoundary?.jobId === activeTask.jobId) {
@@ -2484,6 +2977,7 @@ export function createEndToEndFlowHarness(opts?: {
         activeTask.boundFormalTid = jsTid;
         activeTask.expectedPath = location.pathname;
         persistLedger();
+        currentFrameLedgerConfirmed = true;
       } else if (pinnedId) {
         if (!leaseOk || !ph || pollSubEv.record.userId !== pinnedId || (ph.observedUserId && ph.observedUserId !== pinnedId)) {
           return { state: "rejected_poll", text: "" };
@@ -2507,7 +3001,13 @@ export function createEndToEndFlowHarness(opts?: {
         ph.observedTailRole = resolved.tailRole;
         ph.observedAssistantIds = resolved.chain;
         persistLedger();
+        currentFrameLedgerConfirmed = true;
       }
+    }
+
+    activeTask.lastFrameLedgerConfirmed = currentFrameLedgerConfirmed;
+    if (!currentFrameLedgerConfirmed) {
+      return { state: pObj.state === "done" ? "streaming" : pObj.state, text: "" };
     }
 
     const txt = String(pObj.text || "").trim();
@@ -2595,7 +3095,13 @@ export function createEndToEndFlowHarness(opts?: {
     displayedAnswers,
     persistedAnswers,
     setComposerVisible,
+    setProbeShouldFail: (v: boolean) => {
+      probeShouldFail = v;
+    },
     clearFeed,
+    removeMessageRow,
+    insertAssistantRowBefore,
+    mountNewChatButton,
     setRoutePath,
     switchDedicatedViewToGroup,
     getGroupBoundUrl: (gid = defaultGroupId) => groupBoundUrls.get(gid) ?? null,
@@ -2603,6 +3109,9 @@ export function createEndToEndFlowHarness(opts?: {
     getDiskSnapshot: (): LedgerDiskSnapshot => JSON.parse(lastSavedDiskJson),
     setDiskSaveShouldFail: (v: boolean) => {
       diskSaveShouldFail = v;
+    },
+    advanceTimeMs: (ms: number) => {
+      clockOffsetMs += ms;
     },
     simulateConfigGenerationBump,
     simulateProcessRestartFromDisk,
@@ -2612,7 +3121,9 @@ export function createEndToEndFlowHarness(opts?: {
     startStream,
     flushMicrotasksAndTimers,
     simulatePageReload,
+    probeCurrentPage,
     evaluateCreationGate,
+    runPreClickCreationFlow,
     attemptSend,
     pollActiveJob,
     tryRecoverActiveJob,
@@ -2620,6 +3131,11 @@ export function createEndToEndFlowHarness(opts?: {
     triggerExplicitStop,
     peekExplicitStopWithoutClearing,
     getActiveOperation: currentActiveOperation,
+    inspectPageJobPinnedUserId: (jobId: string): string | null => {
+      const jobs = window.__museGroupJobs;
+      if (!jobs || !jobs[jobId]) return null;
+      return jobs[jobId].pinnedUserId ?? null;
+    },
   };
 }
 
@@ -2885,8 +3401,10 @@ export function createDispatchLifecycleHarness() {
     member: SimMemberKey;
     snap: DispatchQualificationSnapshot;
     requireGroupMembership?: boolean;
-    duringQueueWait?: () => void;
-    duringStreamingBeforeComplete?: (emitLateProgress: (chunk: string) => boolean) => { failPrimary?: boolean } | void;
+    duringQueueWait?: () => void | Promise<void>;
+    duringStreamingBeforeComplete?: (
+      emitLateProgress: (chunk: string) => boolean
+    ) => ({ failPrimary?: boolean } | void) | Promise<{ failPrimary?: boolean } | void>;
     replyText?: string;
   }): Promise<{ outcome: "done" | "aborted_disqualified" | "failed_no_failover" | "failover_done" }> {
     const requireMembership = params.requireGroupMembership ?? true;
@@ -2894,14 +3412,14 @@ export function createDispatchLifecycleHarness() {
     const findMsg = () => g.messages.find((m) => m.id === params.msgId)!;
 
     if (params.duringQueueWait) {
-      params.duringQueueWait();
+      await params.duringQueueWait();
     }
 
     // Checkpoint 1 (post-waiter) & Checkpoint 2 (pre-view / pre-transport):
-    if (
-      (messageTurnGen.get(params.msgId) ?? 0) !== params.expectedMsgGen ||
-      !isDispatchQualified(params.groupId, params.member, params.snap, requireMembership)
-    ) {
+    if ((messageTurnGen.get(params.msgId) ?? 0) !== params.expectedMsgGen) {
+      return { outcome: "aborted_disqualified" };
+    }
+    if (!isDispatchQualified(params.groupId, params.member, params.snap, requireMembership)) {
       const m = findMsg();
       if (m && (m.status === "queued" || m.status === "sending" || m.status === "streaming")) {
         m.status = "error";
@@ -2937,13 +3455,13 @@ export function createDispatchLifecycleHarness() {
       return true;
     };
 
-    const hookRes = params.duringStreamingBeforeComplete ? params.duringStreamingBeforeComplete(emitProgress) : undefined;
+    const hookRes = params.duringStreamingBeforeComplete ? await params.duringStreamingBeforeComplete(emitProgress) : undefined;
 
     // Checkpoint 3b (final return writeback):
-    if (
-      (messageTurnGen.get(params.msgId) ?? 0) !== params.expectedMsgGen ||
-      !isDispatchQualified(params.groupId, params.member, params.snap, requireMembership)
-    ) {
+    if ((messageTurnGen.get(params.msgId) ?? 0) !== params.expectedMsgGen) {
+      return { outcome: "aborted_disqualified" };
+    }
+    if (!isDispatchQualified(params.groupId, params.member, params.snap, requireMembership)) {
       const cur = findMsg();
       if (cur.status === "queued" || cur.status === "sending" || cur.status === "streaming") {
         cur.status = "error";
@@ -2958,11 +3476,11 @@ export function createDispatchLifecycleHarness() {
       const backupId = ext?.backupId;
       if (backupId) {
         const backupKey: SimMemberKey = { kind: params.member.kind, id: backupId };
-        // Checkpoint 4 (pre-automatic-failover): both original dispatch & backup must remain qualified!
+        // Checkpoint 4 (pre-automatic-failover): automatic backup failover MUST pick an in-group qualified member!
         if (
           (messageTurnGen.get(params.msgId) ?? 0) === params.expectedMsgGen &&
           isDispatchQualified(params.groupId, params.member, params.snap, requireMembership) &&
-          isDispatchQualified(params.groupId, backupKey, params.snap, false)
+          isDispatchQualified(params.groupId, backupKey, params.snap, true)
         ) {
           externalTransportCalls.push(backupId);
           row.sender = backupKey;
@@ -2985,9 +3503,10 @@ export function createDispatchLifecycleHarness() {
   }
 
   /**
-   * Explicit manual reroute (`rerouteGroupMessage`):
-   * Captures a FRESH qualification snapshot for the explicitly chosen target member,
-   * requiring the target member to currently be a valid, eligible member of the group.
+   * Explicit manual reroute (`rerouteGroupMessage` in `AppController.swift:5815-5860`):
+   * Selects a Muse account (`store.accounts`) and runs `runMemberTurnWithFailover(..., requireGroupMembership: false)`,
+   * allowing a qualified OUT-OF-GROUP Muse account while advancing `messageTurnGen` so stale progress/final
+   * replies from the superseded task can never overwrite the rerouted task.
    */
   async function explicitRerouteMessage(params: {
     groupId: string;
@@ -2997,12 +3516,15 @@ export function createDispatchLifecycleHarness() {
   }): Promise<{ ok: boolean; reason?: string }> {
     const g = groups.get(params.groupId);
     if (!g) return { ok: false, reason: "group_not_found" };
-    const mk = memberKeyStr(params.newTarget);
-    if (!g.members.some((m) => memberKeyStr(m) === mk)) {
-      return { ok: false, reason: "target_not_in_group" };
+    if (params.newTarget.kind !== "muse") {
+      return { ok: false, reason: "target_not_muse_account" };
+    }
+    const museAcc = museSessions.get(params.newTarget.id);
+    if (!museAcc || museAcc.deleted) {
+      return { ok: false, reason: "target_not_found" };
     }
     const freshSnap = captureDispatchSnapshot(params.groupId);
-    if (!isDispatchQualified(params.groupId, params.newTarget, freshSnap, true)) {
+    if (!isDispatchQualified(params.groupId, params.newTarget, freshSnap, false)) {
       return { ok: false, reason: "target_session_ineligible" };
     }
     const row = g.messages.find((m) => m.id === params.msgId);
@@ -3021,7 +3543,7 @@ export function createDispatchLifecycleHarness() {
       expectedMsgGen: nextMsgGen,
       member: params.newTarget,
       snap: freshSnap,
-      requireGroupMembership: true,
+      requireGroupMembership: false,
       replyText: params.replyText ?? "改派成功回复",
     });
     return { ok: res.outcome === "done" };

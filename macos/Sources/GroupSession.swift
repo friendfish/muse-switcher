@@ -364,12 +364,18 @@ struct GroupSession {
           let candidateTid = query.candidateFormalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
           switch stored.target {
           case .directFormalThread(let expectedTid):
-            guard !candidateTid.isEmpty, candidateTid == expectedTid else {
+            if candidateTid.isEmpty {
+              return .unknown
+            }
+            guard candidateTid == expectedTid else {
               return .mismatch
             }
             return .verified(operation: stored.operation, target: .directFormalThread(expectedTid))
           case .dedicatedPlaceholder:
             if candidateTid.isEmpty {
+              guard PendingTurnLedger.isPlaceholderRoutePath(query.currentPathname) else {
+                return .unknown
+              }
               return .verified(operation: stored.operation, target: .dedicatedPlaceholder)
             }
             if let promoted = stored.promotedFormalThreadId, promoted == candidateTid {
@@ -474,10 +480,11 @@ struct GroupSession {
         }
       }
 
-      /// `required = [已确认用户行, 首条助手行, 已知尾行]` deduped & non-empty.
+      /// `required = [userId] + assistantChainIds` deduped & non-empty in exact turn order.
       var requiredBaselineIds: [String] {
         var out: [String] = []
-        for candidate in [userId, firstAssistantId ?? "", tailId] {
+        let fallbackTail = (tailRole == "assistant" && assistantChainIds.isEmpty) ? [firstAssistantId ?? "", tailId] : []
+        for candidate in [userId] + assistantChainIds + fallbackTail {
           let clean = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
           if !clean.isEmpty && !out.contains(clean) {
             out.append(clean)
@@ -511,6 +518,23 @@ struct GroupSession {
       let sessionGen: Int
       var baselineIds: [String]
       var knownEmptyThread: Bool
+      var awaitingUnsubmittedCleanup: Bool
+
+      init(
+        jobId: String,
+        attemptSeq: Int,
+        sessionGen: Int,
+        baselineIds: [String],
+        knownEmptyThread: Bool,
+        awaitingUnsubmittedCleanup: Bool = false
+      ) {
+        self.jobId = jobId
+        self.attemptSeq = attemptSeq
+        self.sessionGen = sessionGen
+        self.baselineIds = baselineIds
+        self.knownEmptyThread = knownEmptyThread
+        self.awaitingUnsubmittedCleanup = awaitingUnsubmittedCleanup
+      }
     }
 
     struct FormalThreadState: Equatable {
@@ -533,6 +557,7 @@ struct GroupSession {
       var observedTailId: String?
       var observedTailRole: String?
       var observedAssistantIds: [String]
+      var awaitingUnsubmittedCleanup: Bool
 
       init(
         slot: SlotKey,
@@ -545,7 +570,8 @@ struct GroupSession {
         observedFirstAssistantId: String?,
         observedTailId: String?,
         observedTailRole: String?,
-        observedAssistantIds: [String] = []
+        observedAssistantIds: [String] = [],
+        awaitingUnsubmittedCleanup: Bool = false
       ) {
         self.slot = slot
         self.createActionId = createActionId
@@ -557,6 +583,7 @@ struct GroupSession {
         self.observedFirstAssistantId = observedFirstAssistantId
         self.observedTailId = observedTailId
         self.observedTailRole = observedTailRole
+        self.awaitingUnsubmittedCleanup = awaitingUnsubmittedCleanup
         if observedTailRole == "assistant" {
           var chain: [String] = []
           for candidate in [observedFirstAssistantId ?? ""] + observedAssistantIds + [observedTailId ?? ""] {
@@ -728,11 +755,13 @@ struct GroupSession {
       var pageIds: [String] = []
       for r in rows {
         let cid = r.id.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cid.isEmpty {
-          if seenIds.contains(cid) { return false }
-          seenIds.insert(cid)
-          pageIds.append(cid)
+        let role = r.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cid.isEmpty, role == "user" || role == "assistant" else {
+          return false
         }
+        if seenIds.contains(cid) { return false }
+        seenIds.insert(cid)
+        pageIds.append(cid)
       }
       if pageIds.isEmpty {
         return allowKnownEmpty && requiredBoundary == nil
@@ -816,6 +845,7 @@ struct GroupSession {
     // Runtime-only state: never persisted to disk, never survives reload/revocation/restart.
     private var runtimeLeases: [String: RuntimeLease] = [:]
     private var firstSendPermitsBySlot: [SlotKey: FirstSendPermit] = [:]
+    private var pendingCreateBySlot: [SlotKey: CreateOperationKey] = [:]
     private var runtimeSentPrompts: [String: RuntimeSentPromptEntry] = [:]
     private var jobLockedThread: [String: FormalThreadKey] = [:]
 
@@ -980,6 +1010,7 @@ struct GroupSession {
         runtimeLeases.removeValue(forKey: lk)
       }
       firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.groupId != groupId || $0.key.topicEpoch > oldEpoch }
+      pendingCreateBySlot = pendingCreateBySlot.filter { $0.key.groupId != groupId || $0.key.topicEpoch > oldEpoch }
       runtimeSentPrompts = runtimeSentPrompts.filter { $0.value.slot.groupId != groupId || $0.value.slot.topicEpoch > oldEpoch }
       return true
     }
@@ -1001,13 +1032,17 @@ struct GroupSession {
       placeholderBySlot[slot]
     }
 
-    func confirmedTurn(forSlot slot: SlotKey, formalThreadId: String, jobId: String) -> ConfirmedBoundary? {
+    func confirmedBoundary(forSlot slot: SlotKey, formalThreadId: String) -> ConfirmedBoundary? {
       let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
       guard let state = threadsByKey[FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)],
             !state.retired,
             state.ownerGroupId == slot.groupId,
-            state.ownerTopicEpoch == slot.topicEpoch,
-            let b = state.confirmedBoundary,
+            state.ownerTopicEpoch == slot.topicEpoch else { return nil }
+      return state.confirmedBoundary
+    }
+
+    func confirmedTurn(forSlot slot: SlotKey, formalThreadId: String, jobId: String) -> ConfirmedBoundary? {
+      guard let b = confirmedBoundary(forSlot: slot, formalThreadId: formalThreadId),
             b.jobId == jobId else { return nil }
       return b
     }
@@ -1030,6 +1065,9 @@ struct GroupSession {
       firstSendPermitsBySlot = firstSendPermitsBySlot.filter { key, _ in
         key.accountId != accountId || (key.groupId == groupId && key.topicEpoch == topicEpoch)
       }
+      pendingCreateBySlot = pendingCreateBySlot.filter { key, _ in
+        key.accountId != accountId || (key.groupId == groupId && key.topicEpoch == topicEpoch)
+      }
     }
 
     mutating func noteViewNavigation(accountId: String) {
@@ -1038,6 +1076,7 @@ struct GroupSession {
         runtimeLeases[k] = lease
       }
       firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.accountId != accountId }
+      pendingCreateBySlot = pendingCreateBySlot.filter { $0.key.accountId != accountId }
     }
 
     /// Revokes runtime execution leases and empty-thread first-send permits when an account
@@ -1046,6 +1085,7 @@ struct GroupSession {
     mutating func revokeRuntimeExecution(forAccount accountId: String) {
       runtimeLeases = runtimeLeases.filter { $0.value.accountId != accountId }
       firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.accountId != accountId }
+      pendingCreateBySlot = pendingCreateBySlot.filter { $0.key.accountId != accountId }
     }
 
     /// Discards an account's records ONLY when the account itself is deleted.
@@ -1054,6 +1094,7 @@ struct GroupSession {
       placeholderBySlot = placeholderBySlot.filter { $0.key.accountId != accountId }
       runtimeLeases = runtimeLeases.filter { $0.value.accountId != accountId }
       firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.accountId != accountId }
+      pendingCreateBySlot = pendingCreateBySlot.filter { $0.key.accountId != accountId }
       runtimeSentPrompts = runtimeSentPrompts.filter { $0.value.accountId != accountId }
       jobLockedThread = jobLockedThread.filter { $0.value.accountId != accountId }
     }
@@ -1065,6 +1106,7 @@ struct GroupSession {
       placeholderBySlot = placeholderBySlot.filter { $0.key.groupId != groupId }
       runtimeLeases = runtimeLeases.filter { $0.value.slot.groupId != groupId }
       firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.groupId != groupId }
+      pendingCreateBySlot = pendingCreateBySlot.filter { $0.key.groupId != groupId }
       runtimeSentPrompts = runtimeSentPrompts.filter { $0.value.slot.groupId != groupId }
       for (k, var state) in threadsByKey where state.ownerGroupId == groupId {
         state.retired = true
@@ -1074,6 +1116,35 @@ struct GroupSession {
     }
 
     // MARK: - First-Send Permit & Creation Evidence Gate (Rule 1)
+
+    /// Pre-registers a new-chat creation action and its initial document `source` BEFORE clicking new-chat.
+    @discardableResult
+    mutating func beginCreateAction(
+      slot: SlotKey,
+      operation: CreateOperationKey,
+      currentAccountGen: Int
+    ) -> Bool {
+      guard operation.accountId == slot.accountId,
+            operation.groupId == slot.groupId,
+            operation.topicEpoch == slot.topicEpoch,
+            operation.sessionGen == currentAccountGen,
+            operation.source.generation == currentAccountGen,
+            !operation.createActionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            activeFormalThreadId(for: slot) == nil,
+            placeholderBySlot[slot] == nil else {
+        return false
+      }
+      pendingCreateBySlot[slot] = operation
+      return true
+    }
+
+    func activeCreateAction(for slot: SlotKey) -> CreateOperationKey? {
+      pendingCreateBySlot[slot]
+    }
+
+    mutating func clearCreateAction(slot: SlotKey) {
+      pendingCreateBySlot.removeValue(forKey: slot)
+    }
 
     func hasValidFirstSendPermit(
       slot: SlotKey,
@@ -1187,9 +1258,15 @@ struct GroupSession {
             let currentSource,
             currentSource.generation == currentAccountGen,
             operation.source == currentSource else {
+        pendingCreateBySlot.removeValue(forKey: slot)
         return .rejected(reason: "创建操作来源或代次已变化")
       }
+      if let registered = pendingCreateBySlot[slot], registered != operation {
+        pendingCreateBySlot.removeValue(forKey: slot)
+        return .rejected(reason: "创建动作编号或初始来源与预登记记录不一致")
+      }
       if activeFormalThreadId(for: slot) != nil || placeholderBySlot[slot] != nil {
+        pendingCreateBySlot.removeValue(forKey: slot)
         return .rejected(reason: "当前槽位已存在正式绑定或未决创建")
       }
       let query = CreationEvidenceQuery(
@@ -1202,6 +1279,7 @@ struct GroupSession {
       case .unknown:
         return .waitReadOnly
       case .mismatch:
+        pendingCreateBySlot.removeValue(forKey: slot)
         return .rejected(reason: "站点创建凭据与当前操作不匹配")
       case .verified(let verifiedOp, let target):
         let cleanBefore = beforeThreadId?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1214,6 +1292,7 @@ struct GroupSession {
             beforeThreadId: normBefore,
             mainChatThreadIds: mainChatThreadIds
           ) else {
+            pendingCreateBySlot.removeValue(forKey: slot)
             return .rejected(reason: "目标会话属于主聊、其他群聊或旧话题")
           }
           guard verifyOrBindFormalThread(
@@ -1224,6 +1303,7 @@ struct GroupSession {
           ) else {
             return .rejected(reason: "新建正式旁聊落盘或归属校验失败")
           }
+          pendingCreateBySlot.removeValue(forKey: slot)
           firstSendPermitsBySlot[slot] = FirstSendPermit(
             operation: verifiedOp,
             target: .directFormalThread(newTid),
@@ -1232,6 +1312,10 @@ struct GroupSession {
           return .boundDirectFormalThread(threadId: newTid)
 
         case .dedicatedPlaceholder:
+          guard Self.isPlaceholderRoutePath(currentPathname) else {
+            return .waitReadOnly
+          }
+          pendingCreateBySlot.removeValue(forKey: slot)
           firstSendPermitsBySlot[slot] = FirstSendPermit(
             operation: verifiedOp,
             target: .dedicatedPlaceholder,
@@ -1377,6 +1461,59 @@ struct GroupSession {
       return .allow(formalThreadId: nil, priorRowId: "", priorRowRole: "", requiredBaselineIds: [])
     }
 
+    func hasPendingUnsubmittedCleanup(slot: SlotKey, formalThreadId: String?) -> Bool {
+      let cleanTid = formalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      if !cleanTid.isEmpty {
+        let key = FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)
+        guard let state = threadsByKey[key],
+              !state.retired,
+              state.ownerGroupId == slot.groupId,
+              state.ownerTopicEpoch == slot.topicEpoch else {
+          return false
+        }
+        return state.pendingAttempt?.awaitingUnsubmittedCleanup == true
+      }
+      return placeholderBySlot[slot]?.awaitingUnsubmittedCleanup == true
+    }
+
+    @discardableResult
+    mutating func retryPendingUnsubmittedCleanup(
+      slot: SlotKey,
+      formalThreadId: String?,
+      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
+    ) -> Bool {
+      let cleanTid = formalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      if !cleanTid.isEmpty {
+        let key = FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)
+        guard var state = threadsByKey[key],
+              !state.retired,
+              state.ownerGroupId == slot.groupId,
+              state.ownerTopicEpoch == slot.topicEpoch,
+              let pending = state.pendingAttempt,
+              pending.awaitingUnsubmittedCleanup else {
+          return false
+        }
+        let prevThreads = threadsByKey
+        state.pendingAttempt = nil
+        threadsByKey[key] = state
+        guard persist(snapshot()) else {
+          threadsByKey = prevThreads
+          return false
+        }
+        return true
+      }
+      guard let ph = placeholderBySlot[slot], ph.awaitingUnsubmittedCleanup else {
+        return false
+      }
+      let prevPlaceholders = placeholderBySlot
+      placeholderBySlot.removeValue(forKey: slot)
+      guard persist(snapshot()) else {
+        placeholderBySlot = prevPlaceholders
+        return false
+      }
+      return true
+    }
+
     mutating func applyFormalReconciliation(
       slot: SlotKey,
       formalThreadId: String,
@@ -1399,6 +1536,23 @@ struct GroupSession {
       }
       let prevThreads = threadsByKey
       let lk = leaseKey(pending.jobId, pending.attemptSeq)
+      if pending.awaitingUnsubmittedCleanup {
+        // Attempt was explicitly unsubmitted (`no_composer` / `retry_soon` / pre-call abort) and only awaits cleanup persistence.
+        state.pendingAttempt = nil
+        threadsByKey[key] = state
+        guard persist(snapshot()) else {
+          threadsByKey = prevThreads
+          return .blockedUnsettled
+        }
+        runtimeLeases.removeValue(forKey: lk)
+        runtimeSentPrompts.removeValue(forKey: lk)
+        return .allow(
+          formalThreadId: cleanTid,
+          priorRowId: state.confirmedBoundary?.tailId ?? "",
+          priorRowRole: state.confirmedBoundary?.tailRole ?? "",
+          requiredBaselineIds: state.confirmedBoundary?.requiredBaselineIds ?? []
+        )
+      }
       switch observation {
       case .revokedBeforeSubmit:
         guard isExclusiveLeaseIntact(
@@ -1527,6 +1681,17 @@ struct GroupSession {
         return .blockedUnsettled
       }
       let lk = leaseKey(ph.jobId, ph.attemptSeq)
+      if ph.awaitingUnsubmittedCleanup {
+        let prevPlaceholders = placeholderBySlot
+        placeholderBySlot.removeValue(forKey: slot)
+        guard persist(snapshot()) else {
+          placeholderBySlot = prevPlaceholders
+          return .blockedUnsettled
+        }
+        runtimeLeases.removeValue(forKey: lk)
+        runtimeSentPrompts.removeValue(forKey: lk)
+        return .allow(formalThreadId: nil, priorRowId: "", priorRowRole: "", requiredBaselineIds: [])
+      }
       switch observation {
       case .revokedBeforeSubmit:
         guard ph.observedUserId == nil,
@@ -1677,7 +1842,8 @@ struct GroupSession {
         threadsByKey = prevThreads
         return false
       }
-      if let existingPending = state.pendingAttempt, existingPending.jobId != jobId {
+      if let existingPending = state.pendingAttempt,
+         (existingPending.jobId != jobId || existingPending.awaitingUnsubmittedCleanup) {
         threadsByKey = prevThreads
         return false
       }
@@ -1731,6 +1897,7 @@ struct GroupSession {
       persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> Bool {
       guard activeFormalThreadId(for: slot) == nil,
+            placeholderBySlot[slot]?.awaitingUnsubmittedCleanup != true,
             let sendSource,
             sendSource.generation == sessionGen,
             let permit = validPlaceholderFirstSendPermit(
@@ -1802,30 +1969,37 @@ struct GroupSession {
               !state.retired,
               state.ownerGroupId == slot.groupId,
               state.ownerTopicEpoch == slot.topicEpoch,
-              let pending = state.pendingAttempt,
+              var pending = state.pendingAttempt,
               pending.jobId == jobId,
               pending.attemptSeq == attemptSeq else {
           return false
         }
-        let prevThreads = threadsByKey
+        // Latch `awaitingUnsubmittedCleanup = true` before attempting disk cleanup so a failed
+        // disk write preserves the explicitly-unsubmitted fact and blocks new attempts until saved.
+        pending.awaitingUnsubmittedCleanup = true
+        state.pendingAttempt = pending
+        threadsByKey[key] = state
+        let latchedThreads = threadsByKey
         state.pendingAttempt = nil
         threadsByKey[key] = state
         guard persist(snapshot()) else {
-          threadsByKey = prevThreads
+          threadsByKey = latchedThreads
           return false
         }
         return true
       }
-      guard let ph = placeholderBySlot[slot],
+      guard var ph = placeholderBySlot[slot],
             ph.jobId == jobId,
             ph.attemptSeq == attemptSeq,
             ph.observedUserId == nil else {
         return false
       }
-      let prevPlaceholders = placeholderBySlot
+      ph.awaitingUnsubmittedCleanup = true
+      placeholderBySlot[slot] = ph
+      let latchedPlaceholders = placeholderBySlot
       placeholderBySlot.removeValue(forKey: slot)
       guard persist(snapshot()) else {
-        placeholderBySlot = prevPlaceholders
+        placeholderBySlot = latchedPlaceholders
         return false
       }
       return true
