@@ -1003,7 +1003,13 @@ struct GroupSession {
       }
     }
 
-    private mutating func persistCurrentSnapshot(_ persist: (GroupThreadLedgerSnapshot) -> Bool) -> Bool {
+    private mutating func commitLedgerMutation(
+      persist: (GroupThreadLedgerSnapshot) -> Bool,
+      isDurableWrite: Bool
+    ) -> Bool {
+      if !isDurableWrite {
+        return true
+      }
       guard persist(snapshot()) else {
         return false
       }
@@ -1020,9 +1026,22 @@ struct GroupSession {
     }
 
     @discardableResult
+    mutating func advanceTopicEpoch(forGroup groupId: String) -> Bool {
+      _advanceTopicEpoch(forGroup: groupId, isDurableWrite: false, persist: { _ in true })
+    }
+
+    @discardableResult
     mutating func advanceTopicEpoch(
       forGroup groupId: String,
-      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
+      persist: (GroupThreadLedgerSnapshot) -> Bool
+    ) -> Bool {
+      _advanceTopicEpoch(forGroup: groupId, isDurableWrite: true, persist: persist)
+    }
+
+    private mutating func _advanceTopicEpoch(
+      forGroup groupId: String,
+      isDurableWrite: Bool,
+      persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> Bool {
       let prevTopics = topicEpochsByGroup
       let prevThreads = threadsByKey
@@ -1034,7 +1053,7 @@ struct GroupSession {
         threadsByKey[k] = v
       }
       placeholderBySlot = placeholderBySlot.filter { $0.key.groupId != groupId || $0.key.topicEpoch > oldEpoch }
-      guard persistCurrentSnapshot(persist) else {
+      guard commitLedgerMutation(persist: persist, isDurableWrite: isDurableWrite) else {
         topicEpochsByGroup = prevTopics
         threadsByKey = prevThreads
         placeholderBySlot = prevPlaceholders
@@ -1165,7 +1184,8 @@ struct GroupSession {
             operation.source.generation == currentAccountGen,
             !operation.createActionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             activeFormalThreadId(for: slot) == nil,
-            placeholderBySlot[slot] == nil else {
+            placeholderBySlot[slot] == nil,
+            pendingCreateBySlot[slot] == nil else {
         return false
       }
       pendingCreateBySlot[slot] = operation
@@ -1176,7 +1196,10 @@ struct GroupSession {
       pendingCreateBySlot[slot]
     }
 
-    mutating func clearCreateAction(slot: SlotKey) {
+    mutating func clearCreateAction(slot: SlotKey, matching operation: CreateOperationKey? = nil) {
+      if let operation {
+        guard pendingCreateBySlot[slot] == operation else { return }
+      }
       pendingCreateBySlot.removeValue(forKey: slot)
     }
 
@@ -1266,12 +1289,34 @@ struct GroupSession {
       }
     }
 
-    /// Evaluates the 4-branch creation gate for an unbound slot:
-    /// - Direct formal ID: requires independent creation evidence matching `(operation, source, formalId)`
-    ///   plus main-chat/other-group/old-topic exclusions before binding and granting a 1-shot first-send permit.
-    /// - Placeholder page: requires independent creation evidence matching `(operation, source, .dedicatedPlaceholder)`,
-    ///   granting a 1-shot first-send permit WITHOUT binding yet.
-    /// - `.unknown` / `.mismatch`: 0 bindings, 0 permits.
+    /// Evaluates the 4-branch creation gate for an unbound slot (pure in-memory overload).
+    mutating func evaluateCreationGate(
+      slot: SlotKey,
+      operation: CreateOperationKey,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      currentPathname: String,
+      candidateFormalThreadId: String?,
+      beforeThreadId: String?,
+      mainChatThreadIds: Set<String> = [],
+      evidenceProvider: SiteEvidenceProvider = .unknown
+    ) -> CreationGateDecision {
+      _evaluateCreationGate(
+        slot: slot,
+        operation: operation,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen,
+        currentPathname: currentPathname,
+        candidateFormalThreadId: candidateFormalThreadId,
+        beforeThreadId: beforeThreadId,
+        mainChatThreadIds: mainChatThreadIds,
+        evidenceProvider: evidenceProvider,
+        isDurableWrite: false,
+        persist: { _ in true }
+      )
+    }
+
+    /// Evaluates the 4-branch creation gate for an unbound slot (durable-write overload).
     mutating func evaluateCreationGate(
       slot: SlotKey,
       operation: CreateOperationKey,
@@ -1282,8 +1327,53 @@ struct GroupSession {
       beforeThreadId: String?,
       mainChatThreadIds: Set<String> = [],
       evidenceProvider: SiteEvidenceProvider = .unknown,
-      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
+      persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> CreationGateDecision {
+      _evaluateCreationGate(
+        slot: slot,
+        operation: operation,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen,
+        currentPathname: currentPathname,
+        candidateFormalThreadId: candidateFormalThreadId,
+        beforeThreadId: beforeThreadId,
+        mainChatThreadIds: mainChatThreadIds,
+        evidenceProvider: evidenceProvider,
+        isDurableWrite: true,
+        persist: persist
+      )
+    }
+
+    private mutating func _evaluateCreationGate(
+      slot: SlotKey,
+      operation: CreateOperationKey,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      currentPathname: String,
+      candidateFormalThreadId: String?,
+      beforeThreadId: String?,
+      mainChatThreadIds: Set<String>,
+      evidenceProvider: SiteEvidenceProvider,
+      isDurableWrite: Bool,
+      persist: (GroupThreadLedgerSnapshot) -> Bool
+    ) -> CreationGateDecision {
+      if activeFormalThreadId(for: slot) != nil || placeholderBySlot[slot] != nil {
+        pendingCreateBySlot.removeValue(forKey: slot)
+        return .rejected(reason: "当前槽位已存在正式绑定或未决创建")
+      }
+      if let registered = pendingCreateBySlot[slot] {
+        guard let currentSource,
+              currentSource.generation == currentAccountGen,
+              registered.sessionGen == currentAccountGen,
+              registered.source == currentSource else {
+          pendingCreateBySlot.removeValue(forKey: slot)
+          return .rejected(reason: "创建操作来源或代次已变化")
+        }
+        if registered != operation {
+          // Reject duplicate or late non-matching action WITHOUT clearing the active valid registration!
+          return .rejected(reason: "创建动作编号或初始来源与预登记记录不一致")
+        }
+      }
       guard operation.accountId == slot.accountId,
             operation.groupId == slot.groupId,
             operation.topicEpoch == slot.topicEpoch,
@@ -1292,16 +1382,8 @@ struct GroupSession {
             let currentSource,
             currentSource.generation == currentAccountGen,
             operation.source == currentSource else {
-        pendingCreateBySlot.removeValue(forKey: slot)
+        clearCreateAction(slot: slot, matching: operation)
         return .rejected(reason: "创建操作来源或代次已变化")
-      }
-      if let registered = pendingCreateBySlot[slot], registered != operation {
-        pendingCreateBySlot.removeValue(forKey: slot)
-        return .rejected(reason: "创建动作编号或初始来源与预登记记录不一致")
-      }
-      if activeFormalThreadId(for: slot) != nil || placeholderBySlot[slot] != nil {
-        pendingCreateBySlot.removeValue(forKey: slot)
-        return .rejected(reason: "当前槽位已存在正式绑定或未决创建")
       }
       let query = CreationEvidenceQuery(
         operation: operation,
@@ -1313,7 +1395,7 @@ struct GroupSession {
       case .unknown:
         return .waitReadOnly
       case .mismatch:
-        pendingCreateBySlot.removeValue(forKey: slot)
+        clearCreateAction(slot: slot, matching: operation)
         return .rejected(reason: "站点创建凭据与当前操作不匹配")
       case .verified(let verifiedOp, let target):
         let cleanBefore = beforeThreadId?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1326,18 +1408,19 @@ struct GroupSession {
             beforeThreadId: normBefore,
             mainChatThreadIds: mainChatThreadIds
           ) else {
-            pendingCreateBySlot.removeValue(forKey: slot)
+            clearCreateAction(slot: slot, matching: operation)
             return .rejected(reason: "目标会话属于主聊、其他群聊或旧话题")
           }
-          guard verifyOrBindFormalThread(
+          guard _verifyOrBindFormalThread(
             slot: slot,
             threadId: newTid,
             mainChatThreadIds: mainChatThreadIds,
+            isDurableWrite: isDurableWrite,
             persist: persist
           ) else {
             return .rejected(reason: "新建正式旁聊落盘或归属校验失败")
           }
-          pendingCreateBySlot.removeValue(forKey: slot)
+          clearCreateAction(slot: slot, matching: operation)
           firstSendPermitsBySlot[slot] = FirstSendPermit(
             operation: verifiedOp,
             target: .directFormalThread(newTid),
@@ -1349,7 +1432,7 @@ struct GroupSession {
           guard Self.isPlaceholderRoutePath(currentPathname) else {
             return .waitReadOnly
           }
-          pendingCreateBySlot.removeValue(forKey: slot)
+          clearCreateAction(slot: slot, matching: operation)
           firstSendPermitsBySlot[slot] = FirstSendPermit(
             operation: verifiedOp,
             target: .dedicatedPlaceholder,
@@ -1421,8 +1504,38 @@ struct GroupSession {
     mutating func verifyOrBindFormalThread(
       slot: SlotKey,
       threadId: String,
+      mainChatThreadIds: Set<String> = []
+    ) -> Bool {
+      _verifyOrBindFormalThread(
+        slot: slot,
+        threadId: threadId,
+        mainChatThreadIds: mainChatThreadIds,
+        isDurableWrite: false,
+        persist: { _ in true }
+      )
+    }
+
+    mutating func verifyOrBindFormalThread(
+      slot: SlotKey,
+      threadId: String,
       mainChatThreadIds: Set<String> = [],
-      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
+      persist: (GroupThreadLedgerSnapshot) -> Bool
+    ) -> Bool {
+      _verifyOrBindFormalThread(
+        slot: slot,
+        threadId: threadId,
+        mainChatThreadIds: mainChatThreadIds,
+        isDurableWrite: true,
+        persist: persist
+      )
+    }
+
+    private mutating func _verifyOrBindFormalThread(
+      slot: SlotKey,
+      threadId: String,
+      mainChatThreadIds: Set<String>,
+      isDurableWrite: Bool,
+      persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> Bool {
       let cleanTid = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !Self.isPlaceholderSegment(cleanTid),
@@ -1443,7 +1556,7 @@ struct GroupSession {
         confirmedBoundary: nil,
         pendingAttempt: nil
       )
-      if !persistCurrentSnapshot(persist) {
+      if !commitLedgerMutation(persist: persist, isDurableWrite: isDurableWrite) {
         threadsByKey = prevThreads
         return false
       }
@@ -1514,7 +1627,7 @@ struct GroupSession {
     mutating func retryPendingUnsubmittedCleanup(
       slot: SlotKey,
       formalThreadId: String?,
-      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
+      persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> Bool {
       let cleanTid = formalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       if !cleanTid.isEmpty {
@@ -1530,7 +1643,7 @@ struct GroupSession {
         let prevThreads = threadsByKey
         state.pendingAttempt = nil
         threadsByKey[key] = state
-        guard persistCurrentSnapshot(persist) else {
+        guard commitLedgerMutation(persist: persist, isDurableWrite: true) else {
           threadsByKey = prevThreads
           return false
         }
@@ -1541,7 +1654,7 @@ struct GroupSession {
       }
       let prevPlaceholders = placeholderBySlot
       placeholderBySlot.removeValue(forKey: slot)
-      guard persistCurrentSnapshot(persist) else {
+      guard commitLedgerMutation(persist: persist, isDurableWrite: true) else {
         placeholderBySlot = prevPlaceholders
         return false
       }
@@ -1555,8 +1668,54 @@ struct GroupSession {
       observation: PageObservation,
       currentSource: Source?,
       currentAccountGen: Int,
+      evidenceProvider: SiteEvidenceProvider = .unknown
+    ) -> PreSendDecision {
+      _applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: formalThreadId,
+        jobId: jobId,
+        observation: observation,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen,
+        evidenceProvider: evidenceProvider,
+        isDurableWrite: false,
+        persist: { _ in true }
+      )
+    }
+
+    mutating func applyFormalReconciliation(
+      slot: SlotKey,
+      formalThreadId: String,
+      jobId: String,
+      observation: PageObservation,
+      currentSource: Source?,
+      currentAccountGen: Int,
       evidenceProvider: SiteEvidenceProvider = .unknown,
-      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
+      persist: (GroupThreadLedgerSnapshot) -> Bool
+    ) -> PreSendDecision {
+      _applyFormalReconciliation(
+        slot: slot,
+        formalThreadId: formalThreadId,
+        jobId: jobId,
+        observation: observation,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen,
+        evidenceProvider: evidenceProvider,
+        isDurableWrite: true,
+        persist: persist
+      )
+    }
+
+    private mutating func _applyFormalReconciliation(
+      slot: SlotKey,
+      formalThreadId: String,
+      jobId: String,
+      observation: PageObservation,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      evidenceProvider: SiteEvidenceProvider,
+      isDurableWrite: Bool,
+      persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> PreSendDecision {
       let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
       let key = FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)
@@ -1571,10 +1730,13 @@ struct GroupSession {
       let prevThreads = threadsByKey
       let lk = leaseKey(pending.jobId, pending.attemptSeq)
       if pending.awaitingUnsubmittedCleanup {
-        // Attempt was explicitly unsubmitted (`no_composer` / `retry_soon` / pre-call abort) and only awaits cleanup persistence.
+        // An unpersisted disk cleanup latch MUST NOT clear on a pure in-memory call; requires a real durable write.
+        guard isDurableWrite else {
+          return .blockedUnsettled
+        }
         state.pendingAttempt = nil
         threadsByKey[key] = state
-        guard persistCurrentSnapshot(persist) else {
+        guard commitLedgerMutation(persist: persist, isDurableWrite: true) else {
           threadsByKey = prevThreads
           return .blockedUnsettled
         }
@@ -1600,7 +1762,7 @@ struct GroupSession {
         }
         state.pendingAttempt = nil
         threadsByKey[key] = state
-        guard persistCurrentSnapshot(persist) else {
+        guard commitLedgerMutation(persist: persist, isDurableWrite: isDurableWrite) else {
           threadsByKey = prevThreads
           return .blockedUnsettled
         }
@@ -1676,7 +1838,7 @@ struct GroupSession {
         state.confirmedBoundary = boundary
         state.pendingAttempt = nil
         threadsByKey[key] = state
-        guard persistCurrentSnapshot(persist) else {
+        guard commitLedgerMutation(persist: persist, isDurableWrite: isDurableWrite) else {
           threadsByKey = prevThreads
           return .blockedUnsettled
         }
@@ -1697,10 +1859,30 @@ struct GroupSession {
       }
     }
 
-    /// Reconciles an unsettled placeholder (`/c/new`) creation attempt.
-    /// Allows pre-submit revocation ONLY under an unbroken same-document runtime lease,
-    /// or read-only promotion/settlement ONLY when independent creation + submission records
-    /// match `(createActionId, SubmitOperationKey, formalThreadId, uniqueUserId)` and exclusions pass.
+    /// Reconciles an unsettled placeholder (`/c/new`) creation attempt (pure in-memory overload).
+    mutating func applyPlaceholderReconciliation(
+      slot: SlotKey,
+      jobId: String,
+      observation: PageObservation,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      mainChatThreadIds: Set<String> = [],
+      evidenceProvider: SiteEvidenceProvider = .unknown
+    ) -> PreSendDecision {
+      _applyPlaceholderReconciliation(
+        slot: slot,
+        jobId: jobId,
+        observation: observation,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen,
+        mainChatThreadIds: mainChatThreadIds,
+        evidenceProvider: evidenceProvider,
+        isDurableWrite: false,
+        persist: { _ in true }
+      )
+    }
+
+    /// Reconciles an unsettled placeholder (`/c/new`) creation attempt (durable-write overload).
     mutating func applyPlaceholderReconciliation(
       slot: SlotKey,
       jobId: String,
@@ -1709,16 +1891,43 @@ struct GroupSession {
       currentAccountGen: Int,
       mainChatThreadIds: Set<String> = [],
       evidenceProvider: SiteEvidenceProvider = .unknown,
-      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
+      persist: (GroupThreadLedgerSnapshot) -> Bool
+    ) -> PreSendDecision {
+      _applyPlaceholderReconciliation(
+        slot: slot,
+        jobId: jobId,
+        observation: observation,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen,
+        mainChatThreadIds: mainChatThreadIds,
+        evidenceProvider: evidenceProvider,
+        isDurableWrite: true,
+        persist: persist
+      )
+    }
+
+    private mutating func _applyPlaceholderReconciliation(
+      slot: SlotKey,
+      jobId: String,
+      observation: PageObservation,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      mainChatThreadIds: Set<String>,
+      evidenceProvider: SiteEvidenceProvider,
+      isDurableWrite: Bool,
+      persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> PreSendDecision {
       guard let ph = placeholderBySlot[slot], ph.jobId == jobId else {
         return .blockedUnsettled
       }
       let lk = leaseKey(ph.jobId, ph.attemptSeq)
       if ph.awaitingUnsubmittedCleanup {
+        guard isDurableWrite else {
+          return .blockedUnsettled
+        }
         let prevPlaceholders = placeholderBySlot
         placeholderBySlot.removeValue(forKey: slot)
-        guard persistCurrentSnapshot(persist) else {
+        guard commitLedgerMutation(persist: persist, isDurableWrite: true) else {
           placeholderBySlot = prevPlaceholders
           return .blockedUnsettled
         }
@@ -1740,7 +1949,7 @@ struct GroupSession {
         }
         let prevPlaceholders = placeholderBySlot
         placeholderBySlot.removeValue(forKey: slot)
-        guard persistCurrentSnapshot(persist) else {
+        guard commitLedgerMutation(persist: persist, isDurableWrite: isDurableWrite) else {
           placeholderBySlot = prevPlaceholders
           return .blockedUnsettled
         }
@@ -1826,7 +2035,7 @@ struct GroupSession {
           pendingAttempt: nil
         )
         placeholderBySlot.removeValue(forKey: slot)
-        guard persistCurrentSnapshot(persist) else {
+        guard commitLedgerMutation(persist: persist, isDurableWrite: isDurableWrite) else {
           threadsByKey = prevThreads
           placeholderBySlot = prevPlaceholders
           return .blockedUnsettled
@@ -1899,7 +2108,7 @@ struct GroupSession {
         knownEmptyThread: permittedEmpty
       )
       threadsByKey[key] = state
-      guard persistCurrentSnapshot(persist) else {
+      guard commitLedgerMutation(persist: persist, isDurableWrite: true) else {
         threadsByKey = prevThreads
         return false
       }
@@ -1963,7 +2172,7 @@ struct GroupSession {
         observedTailRole: nil,
         observedAssistantIds: []
       )
-      guard persistCurrentSnapshot(persist) else {
+      guard commitLedgerMutation(persist: persist, isDurableWrite: true) else {
         placeholderBySlot = prevPlaceholders
         return false
       }
@@ -1988,8 +2197,43 @@ struct GroupSession {
       slot: SlotKey,
       formalThreadId: String?,
       jobId: String,
+      attemptSeq: Int
+    ) -> Bool {
+      _revokeExplicitlyUnsubmitted(
+        slot: slot,
+        formalThreadId: formalThreadId,
+        jobId: jobId,
+        attemptSeq: attemptSeq,
+        isDurableWrite: false,
+        persist: { _ in true }
+      )
+    }
+
+    @discardableResult
+    mutating func revokeExplicitlyUnsubmitted(
+      slot: SlotKey,
+      formalThreadId: String?,
+      jobId: String,
       attemptSeq: Int,
-      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
+      persist: (GroupThreadLedgerSnapshot) -> Bool
+    ) -> Bool {
+      _revokeExplicitlyUnsubmitted(
+        slot: slot,
+        formalThreadId: formalThreadId,
+        jobId: jobId,
+        attemptSeq: attemptSeq,
+        isDurableWrite: true,
+        persist: persist
+      )
+    }
+
+    private mutating func _revokeExplicitlyUnsubmitted(
+      slot: SlotKey,
+      formalThreadId: String?,
+      jobId: String,
+      attemptSeq: Int,
+      isDurableWrite: Bool,
+      persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> Bool {
       let lk = leaseKey(jobId, attemptSeq)
       runtimeLeases.removeValue(forKey: lk)
@@ -2016,7 +2260,7 @@ struct GroupSession {
         let latchedThreads = threadsByKey
         state.pendingAttempt = nil
         threadsByKey[key] = state
-        guard persistCurrentSnapshot(persist) else {
+        guard commitLedgerMutation(persist: persist, isDurableWrite: isDurableWrite) else {
           threadsByKey = latchedThreads
           return false
         }
@@ -2032,7 +2276,7 @@ struct GroupSession {
       placeholderBySlot[slot] = ph
       let latchedPlaceholders = placeholderBySlot
       placeholderBySlot.removeValue(forKey: slot)
-      guard persistCurrentSnapshot(persist) else {
+      guard commitLedgerMutation(persist: persist, isDurableWrite: isDurableWrite) else {
         placeholderBySlot = latchedPlaceholders
         return false
       }
@@ -2056,8 +2300,47 @@ struct GroupSession {
       formalThreadId: String,
       jobId: String,
       attemptSeq: Int,
+      baselineIds: [String]
+    ) -> Bool {
+      _updateFormalSubmittedBaseline(
+        slot: slot,
+        formalThreadId: formalThreadId,
+        jobId: jobId,
+        attemptSeq: attemptSeq,
+        baselineIds: baselineIds,
+        isDurableWrite: false,
+        persist: { _ in true }
+      )
+    }
+
+    @discardableResult
+    mutating func updateFormalSubmittedBaseline(
+      slot: SlotKey,
+      formalThreadId: String,
+      jobId: String,
+      attemptSeq: Int,
       baselineIds: [String],
-      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
+      persist: (GroupThreadLedgerSnapshot) -> Bool
+    ) -> Bool {
+      _updateFormalSubmittedBaseline(
+        slot: slot,
+        formalThreadId: formalThreadId,
+        jobId: jobId,
+        attemptSeq: attemptSeq,
+        baselineIds: baselineIds,
+        isDurableWrite: true,
+        persist: persist
+      )
+    }
+
+    private mutating func _updateFormalSubmittedBaseline(
+      slot: SlotKey,
+      formalThreadId: String,
+      jobId: String,
+      attemptSeq: Int,
+      baselineIds: [String],
+      isDurableWrite: Bool,
+      persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> Bool {
       consumeFirstSendPermit(slot: slot)
       let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2085,7 +2368,7 @@ struct GroupSession {
       }
       state.pendingAttempt = pending
       threadsByKey[key] = state
-      guard persistCurrentSnapshot(persist) else {
+      guard commitLedgerMutation(persist: persist, isDurableWrite: isDurableWrite) else {
         // Post-submit receipt save failure keeps the pre-send pendingAttempt unsettled on memory & disk.
         threadsByKey = prevThreads
         return false
@@ -2094,8 +2377,38 @@ struct GroupSession {
     }
 
     /// Records user/assistant row IDs observed while a live creation turn is still
-    /// on a placeholder path (`/c/new`), requiring independent submission evidence
-    /// and enforcing multi-row contiguous assistant monotonicity without premature binding.
+    /// on a placeholder path (`/c/new`) (pure in-memory overload).
+    @discardableResult
+    mutating func notePlaceholderPollObserved(
+      slot: SlotKey,
+      jobId: String,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      pinnedUserId: String,
+      firstAssistantId: String? = nil,
+      tailRowId: String,
+      tailRowRole: String,
+      turnAssistantIds: [String]? = nil,
+      evidenceProvider: SiteEvidenceProvider = .unknown
+    ) -> Bool {
+      _notePlaceholderPollObserved(
+        slot: slot,
+        jobId: jobId,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen,
+        pinnedUserId: pinnedUserId,
+        firstAssistantId: firstAssistantId,
+        tailRowId: tailRowId,
+        tailRowRole: tailRowRole,
+        turnAssistantIds: turnAssistantIds,
+        evidenceProvider: evidenceProvider,
+        isDurableWrite: false,
+        persist: { _ in true }
+      )
+    }
+
+    /// Records user/assistant row IDs observed while a live creation turn is still
+    /// on a placeholder path (`/c/new`) (durable-write overload).
     @discardableResult
     mutating func notePlaceholderPollObserved(
       slot: SlotKey,
@@ -2108,7 +2421,37 @@ struct GroupSession {
       tailRowRole: String,
       turnAssistantIds: [String]? = nil,
       evidenceProvider: SiteEvidenceProvider = .unknown,
-      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
+      persist: (GroupThreadLedgerSnapshot) -> Bool
+    ) -> Bool {
+      _notePlaceholderPollObserved(
+        slot: slot,
+        jobId: jobId,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen,
+        pinnedUserId: pinnedUserId,
+        firstAssistantId: firstAssistantId,
+        tailRowId: tailRowId,
+        tailRowRole: tailRowRole,
+        turnAssistantIds: turnAssistantIds,
+        evidenceProvider: evidenceProvider,
+        isDurableWrite: true,
+        persist: persist
+      )
+    }
+
+    private mutating func _notePlaceholderPollObserved(
+      slot: SlotKey,
+      jobId: String,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      pinnedUserId: String,
+      firstAssistantId: String?,
+      tailRowId: String,
+      tailRowRole: String,
+      turnAssistantIds: [String]?,
+      evidenceProvider: SiteEvidenceProvider,
+      isDurableWrite: Bool,
+      persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> Bool {
       let cleanUser = pinnedUserId.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !cleanUser.isEmpty,
@@ -2180,17 +2523,48 @@ struct GroupSession {
       let prevPlaceholders = placeholderBySlot
       ph = nextPh
       placeholderBySlot[slot] = ph
-      guard persistCurrentSnapshot(persist) else {
+      guard commitLedgerMutation(persist: persist, isDurableWrite: isDurableWrite) else {
         placeholderBySlot = prevPlaceholders
         return false
       }
       return true
     }
 
-    /// Promotes an active placeholder creation (`/c/new`) to a formal thread binding
-    /// ONLY when the live creation lease in the exact same document is unbroken,
-    /// independent site records link `(createActionId, SubmitOperationKey)` to `(formalThreadId, pinnedUserId)`,
-    /// and main-chat / other-group / old-topic exclusions pass.
+    /// Promotes an active placeholder creation (`/c/new`) to a formal thread binding (pure in-memory overload).
+    @discardableResult
+    mutating func claimFormalThreadFromPlaceholder(
+      slot: SlotKey,
+      jobId: String,
+      formalThreadId: String,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      mainChatThreadIds: Set<String> = [],
+      pinnedUserId: String,
+      firstAssistantId: String? = nil,
+      tailRowId: String,
+      tailRowRole: String,
+      turnAssistantIds: [String]? = nil,
+      evidenceProvider: SiteEvidenceProvider = .unknown
+    ) -> Bool {
+      _claimFormalThreadFromPlaceholder(
+        slot: slot,
+        jobId: jobId,
+        formalThreadId: formalThreadId,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen,
+        mainChatThreadIds: mainChatThreadIds,
+        pinnedUserId: pinnedUserId,
+        firstAssistantId: firstAssistantId,
+        tailRowId: tailRowId,
+        tailRowRole: tailRowRole,
+        turnAssistantIds: turnAssistantIds,
+        evidenceProvider: evidenceProvider,
+        isDurableWrite: false,
+        persist: { _ in true }
+      )
+    }
+
+    /// Promotes an active placeholder creation (`/c/new`) to a formal thread binding (durable-write overload).
     @discardableResult
     mutating func claimFormalThreadFromPlaceholder(
       slot: SlotKey,
@@ -2205,7 +2579,41 @@ struct GroupSession {
       tailRowRole: String,
       turnAssistantIds: [String]? = nil,
       evidenceProvider: SiteEvidenceProvider = .unknown,
-      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
+      persist: (GroupThreadLedgerSnapshot) -> Bool
+    ) -> Bool {
+      _claimFormalThreadFromPlaceholder(
+        slot: slot,
+        jobId: jobId,
+        formalThreadId: formalThreadId,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen,
+        mainChatThreadIds: mainChatThreadIds,
+        pinnedUserId: pinnedUserId,
+        firstAssistantId: firstAssistantId,
+        tailRowId: tailRowId,
+        tailRowRole: tailRowRole,
+        turnAssistantIds: turnAssistantIds,
+        evidenceProvider: evidenceProvider,
+        isDurableWrite: true,
+        persist: persist
+      )
+    }
+
+    private mutating func _claimFormalThreadFromPlaceholder(
+      slot: SlotKey,
+      jobId: String,
+      formalThreadId: String,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      mainChatThreadIds: Set<String>,
+      pinnedUserId: String,
+      firstAssistantId: String?,
+      tailRowId: String,
+      tailRowRole: String,
+      turnAssistantIds: [String]?,
+      evidenceProvider: SiteEvidenceProvider,
+      isDurableWrite: Bool,
+      persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> Bool {
       let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
       let cleanUser = pinnedUserId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2304,7 +2712,7 @@ struct GroupSession {
         pendingAttempt: nil
       )
       placeholderBySlot.removeValue(forKey: slot)
-      guard persistCurrentSnapshot(persist) else {
+      guard commitLedgerMutation(persist: persist, isDurableWrite: isDurableWrite) else {
         threadsByKey = prevThreads
         placeholderBySlot = prevPlaceholders
         return false
@@ -2317,11 +2725,39 @@ struct GroupSession {
       return true
     }
 
-    /// Settles and monotonically updates the confirmed turn boundary on a formal thread
-    /// (shared by live polling and `recoverOnly`).
-    /// Enforces `可执行` (source/generation/ownership match), `已独立确认本轮` (independent
-    /// `SubmissionEvidence` matching `SubmitOperationKey + formalThreadId + pinnedUserId`),
-    /// ordered `required` subsequence in `baselineIds`, and multi-row contiguous assistant tail locking.
+    /// Settles and monotonically updates the confirmed turn boundary on a formal thread (pure in-memory overload).
+    @discardableResult
+    mutating func notePollConfirmed(
+      slot: SlotKey,
+      formalThreadId: String,
+      operation: SubmitOperationKey,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      pinnedUserId: String,
+      firstAssistantId: String? = nil,
+      tailRowId: String,
+      tailRowRole: String,
+      turnAssistantIds: [String]? = nil,
+      evidenceProvider: SiteEvidenceProvider = .unknown
+    ) -> Bool {
+      _notePollConfirmed(
+        slot: slot,
+        formalThreadId: formalThreadId,
+        operation: operation,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen,
+        pinnedUserId: pinnedUserId,
+        firstAssistantId: firstAssistantId,
+        tailRowId: tailRowId,
+        tailRowRole: tailRowRole,
+        turnAssistantIds: turnAssistantIds,
+        evidenceProvider: evidenceProvider,
+        isDurableWrite: false,
+        persist: { _ in true }
+      )
+    }
+
+    /// Settles and monotonically updates the confirmed turn boundary on a formal thread (durable-write overload).
     @discardableResult
     mutating func notePollConfirmed(
       slot: SlotKey,
@@ -2335,7 +2771,39 @@ struct GroupSession {
       tailRowRole: String,
       turnAssistantIds: [String]? = nil,
       evidenceProvider: SiteEvidenceProvider = .unknown,
-      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
+      persist: (GroupThreadLedgerSnapshot) -> Bool
+    ) -> Bool {
+      _notePollConfirmed(
+        slot: slot,
+        formalThreadId: formalThreadId,
+        operation: operation,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen,
+        pinnedUserId: pinnedUserId,
+        firstAssistantId: firstAssistantId,
+        tailRowId: tailRowId,
+        tailRowRole: tailRowRole,
+        turnAssistantIds: turnAssistantIds,
+        evidenceProvider: evidenceProvider,
+        isDurableWrite: true,
+        persist: persist
+      )
+    }
+
+    private mutating func _notePollConfirmed(
+      slot: SlotKey,
+      formalThreadId: String,
+      operation: SubmitOperationKey,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      pinnedUserId: String,
+      firstAssistantId: String?,
+      tailRowId: String,
+      tailRowRole: String,
+      turnAssistantIds: [String]?,
+      evidenceProvider: SiteEvidenceProvider,
+      isDurableWrite: Bool,
+      persist: (GroupThreadLedgerSnapshot) -> Bool
     ) -> Bool {
       let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
       let cleanUser = pinnedUserId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2438,7 +2906,7 @@ struct GroupSession {
       state.pendingAttempt = nil
       state.confirmedBoundary = nextBoundary
       threadsByKey[key] = state
-      guard persistCurrentSnapshot(persist) else {
+      guard commitLedgerMutation(persist: persist, isDurableWrite: isDurableWrite) else {
         threadsByKey = prevThreads
         return false
       }

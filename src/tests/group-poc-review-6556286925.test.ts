@@ -328,6 +328,48 @@ describe("PR #3 Review #6556286925 Behavioral Closure Suite", () => {
       assert.equal(hNav.getGroupBoundUrl("gCreateNav"), null);
       assert.equal(hNav.getComposerInjections(), 0);
       assert.equal(hNav.submittedPrompts.length, 0);
+
+      // 4. Duplicate create action & late conflicting gate probe while Action A is waiting MUST preserve Action A:
+      const hDup = createEndToEndFlowHarness({
+        initialPathname: "/thread/main_chat_1",
+        initialHistory: [],
+        defaultGroupId: "gCreateDup",
+        defaultBoundUrl: null,
+        siteEvidenceMode: "manual",
+      });
+      const btnDup = hDup.mountNewChatButton({
+        onClick: () => hDup.setRoutePath("/thread/side_action_a", false),
+      });
+      let dupRejectedDuringWait = false;
+      const resActionA = await hDup.runPreClickCreationFlow({
+        groupId: "gCreateDup",
+        createActionId: "act_A",
+        maxWaitPolls: 4,
+        onWaitPoll: async (pollIdx, opA) => {
+          if (pollIdx === 0) {
+            const dupAttempt = await hDup.runPreClickCreationFlow({
+              groupId: "gCreateDup",
+              createActionId: "act_B",
+            });
+            assert.equal(dupAttempt.confirmed, false);
+            assert.equal(dupAttempt.failReason, "slot_already_bound_or_pending");
+            const lateIntruderGate = hDup.evaluateCreationGate({
+              groupId: "gCreateDup",
+              topicEpoch: 0,
+              createActionId: "act_B",
+              beforeThreadId: "main_chat_1",
+            });
+            assert.equal(lateIntruderGate.decision, "rejected");
+            dupRejectedDuringWait = true;
+          } else if (pollIdx === 1) {
+            hDup.evidenceBook.recordDirectCreation(opA, "side_action_a");
+          }
+        },
+      });
+      assert.equal(dupRejectedDuringWait, true);
+      assert.equal(btnDup.getClicks(), 1);
+      assert.equal(resActionA.confirmed, true);
+      assert.equal(resActionA.boundThreadId, "side_action_a");
     });
   });
 

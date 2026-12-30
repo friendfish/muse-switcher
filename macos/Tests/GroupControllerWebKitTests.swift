@@ -649,10 +649,17 @@ struct GroupControllerWebKitTests {
     precondition(blockedResult == nil && fillsAfterStop == 0 && rawInputsAfterStop == 0 && sendsAfterStop == 0)
     print("PASS native runSingleMemberTurn: missing middle segment [u1, a1, a3] observed by probe with 0 fills, 0 raw inputs, and 0 submits")
 
-    // Restore middle segment `a2` in order `[u1, a1, a2, a3]` and verify Turn 2 fills once, sends once, and finishes normally:
+    // Restore middle segment `a2` in order `[u1, a1, a2, a3]`, exercise a 1-shot transient `no_composer`
+    // with cleanup save failure + retry recovery (verifying zero Law-of-Exclusivity conflicts across
+    // binding, sending, cleanup retry, and polling), and verify Turn 2 fills once, sends once, and finishes normally:
     currentPhase = "turn2_ok"
     _ = try await dedicatedView.webView.evaluateJavaScript(
-      "window.__testResetTurnCounters(\(jsQuoted("恢复完整历史后的第二问"))); window.__testInsertAssistantBefore('a2', '第二段内容。', 'a3'); true"
+      """
+      window.__testResetTurnCounters(\(jsQuoted("恢复完整历史后的第二问")));
+      window.__testInsertAssistantBefore('a2', '第二段内容。', 'a3');
+      document.getElementById('composer').style.display = 'none';
+      true
+      """
     )
     let feedAfterRestore = try await evalString("window.__testFeedIds()")
     precondition(feedAfterRestore == "X,X_ans,u1,a1,a2,a3", "Expected restored feed X,X_ans,u1,a1,a2,a3, got \(feedAfterRestore)")
@@ -675,19 +682,42 @@ struct GroupControllerWebKitTests {
       )
     )
 
+    var sawAttemptWriteBeforeNoComposer = false
+    var injectedOneShotCleanupSaveFailure = false
+    controller.persistThreadLedgerOverrideForTesting = { snap in
+      let sidePending = snap.threads.first(where: { $0.threadId == "side_offline" })?.pendingAttempt
+      if sidePending != nil {
+        sawAttemptWriteBeforeNoComposer = true
+        return true
+      }
+      if sawAttemptWriteBeforeNoComposer && !injectedOneShotCleanupSaveFailure {
+        injectedOneShotCleanupSaveFailure = true
+        controller.persistThreadLedgerOverrideForTesting = nil
+        Task { @MainActor in
+          _ = try? await dedicatedView.webView.evaluateJavaScript(
+            "document.getElementById('composer').style.display = 'inline-block'; true"
+          )
+        }
+        return false
+      }
+      return true
+    }
+
     let reply2 = await controller.runOfflineSingleMemberTurnForTesting(
       groupId: group.id,
       member: eligibleMember,
       msgId: "m_turn2_ok",
       rawContent: "恢复完整历史后的第二问"
     )
+    controller.persistThreadLedgerOverrideForTesting = nil
     let t2Fills = try await evalInt("window.__testComposerFills")
     let t2RawInputs = try await evalInt("window.__testRawInputEvents")
     let t2Sends = try await evalInt("window.__testSendClicks")
+    precondition(injectedOneShotCleanupSaveFailure, "Expected 1-shot cleanup save failure + retry recovery to execute on Turn 2")
     precondition(
       reply2 == "恢复中间段后第二轮正常完成。" && t2Fills == 1 && t2Sends == 1 && t2RawInputs > 0,
       "Expected Turn 2 normal completion with 1 fill & 1 submit after restoring a2, got reply=\(String(describing: reply2)), fills=\(t2Fills), rawInputEvents=\(t2RawInputs), sends=\(t2Sends)"
     )
-    print("PASS native runSingleMemberTurn: restoring [u1, a1, a2, a3] filled once, sent once, and completed Turn 2 cleanly")
+    print("PASS native runSingleMemberTurn: restoring [u1, a1, a2, a3] + cleanup retry recovered without exclusivity conflict, filled once, sent once, and completed Turn 2 cleanly")
   }
 }

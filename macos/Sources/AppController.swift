@@ -1832,7 +1832,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   @discardableResult
   func persistAndEmit() -> ManagerSnapshot {
-    _ = persistThreadLedger(pendingTurnLedger.snapshot())
+    let snapshot = pendingTurnLedger.snapshot()
+    if persistThreadLedger(snapshot) {
+      pendingTurnLedger.noteSnapshotPersisted()
+    }
     let snap = makeSnapshot()
     emitSnapshot(snap)
     return snap
@@ -1843,7 +1846,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let previous = store.groupThreadLedger
       store.groupThreadLedger = snapshot
       if overridePersist(snapshot) && StorePersistence.saveAtomic(store, to: storeUrl) {
-        pendingTurnLedger.noteSnapshotPersisted()
         return true
       }
       store.groupThreadLedger = previous
@@ -1852,7 +1854,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let previous = store.groupThreadLedger
     store.groupThreadLedger = snapshot
     if StorePersistence.saveAtomic(store, to: storeUrl) {
-      pendingTurnLedger.noteSnapshotPersisted()
       return true
     }
     store.groupThreadLedger = previous
@@ -7016,12 +7017,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                   var clickTriggered = false
                   for attempt in 0..<4 {
                     if abortIfCancelledOrDisqualified(nil) {
-                      pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                      pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
                       return nil
                     }
                     guard sessionSource(member.key.id, for: entry.webView) == initialCreateSrc,
                           generation(member.key.id) == sessionGenAtStart else {
-                      pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                      pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
                       sideChatFailReason = "点击新建前页面文档来源或代次已变化（PoC），已停止新建"
                       break
                     }
@@ -7029,12 +7030,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                       _ = await evalJsonObj(MuseScripts.relayOpenSideChatsJs)
                       try? await Task.sleep(nanoseconds: 650_000_000)
                       if abortIfCancelledOrDisqualified(nil) {
-                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
                         return nil
                       }
                       guard sessionSource(member.key.id, for: entry.webView) == initialCreateSrc,
                             generation(member.key.id) == sessionGenAtStart else {
-                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
                         sideChatFailReason = "展开侧栏期间页面文档来源或代次已变化（PoC），已停止新建"
                         break
                       }
@@ -7046,12 +7047,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                       _ = await evalJsonObj(MuseScripts.relayOpenSideChatsJs)
                       try? await Task.sleep(nanoseconds: 550_000_000)
                       if abortIfCancelledOrDisqualified(nil) {
-                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
                         return nil
                       }
                       guard sessionSource(member.key.id, for: entry.webView) == initialCreateSrc,
                             generation(member.key.id) == sessionGenAtStart else {
-                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
                         sideChatFailReason = "展开侧栏期间页面文档来源或代次已变化（PoC），已停止新建"
                         break
                       }
@@ -7071,26 +7072,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                   if clickTriggered {
                     for _ in 0..<12 {
                       if abortIfCancelledOrDisqualified(nil) {
-                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
                         return nil
                       }
                       try? await Task.sleep(nanoseconds: groupCreatePollIntervalNs)
                       if abortIfCancelledOrDisqualified(nil) {
-                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
                         return nil
                       }
                       let curGen = generation(member.key.id)
                       guard let curSrc = sessionSource(member.key.id, for: entry.webView),
                             curSrc == initialCreateSrc,
                             curGen == sessionGenAtStart else {
-                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
                         sideChatFailReason = "等待新建旁聊凭据期间页面文档来源或会话代次已变化（PoC），已停止绑定与发送"
                         break
                       }
                       guard let p2 = await evalJsonObj(probeJs), (p2["ok"] as? Bool) == true else {
                         if sessionSource(member.key.id, for: entry.webView) != initialCreateSrc ||
                            generation(member.key.id) != sessionGenAtStart {
-                          pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                          pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
                           sideChatFailReason = "探测新建旁聊期间页面文档来源或会话代次已变化（PoC），已停止绑定与发送"
                           break
                         }
@@ -7131,7 +7132,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                       case .waitReadOnly:
                         break
                       case .rejected(let reason):
-                        pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                        pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
                         sideChatFailReason = reason
                         abortedCreationWait = true
                       }
@@ -7139,7 +7140,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                     }
                   }
                   if !sideChatConfirmed {
-                    pendingTurnLedger.clearCreateAction(slot: turnSlot)
+                    pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
                   }
                 }
               } else {

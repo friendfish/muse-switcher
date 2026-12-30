@@ -1659,9 +1659,9 @@ export function createEndToEndFlowHarness(opts?: {
     const curSrc = currentSource();
     const initSrc = params.initialSource ?? curSrc;
     const sk = slotKey(params.groupId, params.topicEpoch);
-    if (!sameSource(curSrc, initSrc)) {
+    if (activeFormalThreadIdForSlot(params.groupId, params.topicEpoch) !== null || placeholdersBySlot.has(sk)) {
       pendingCreateBySlot.delete(sk);
-      return { decision: "rejected", reason: "creation_source_changed" };
+      return { decision: "rejected", reason: "slot_already_bound_or_pending" };
     }
     const existingPendingCreate = pendingCreateBySlot.get(sk);
     const op: CreateOperationKey = {
@@ -1672,13 +1672,18 @@ export function createEndToEndFlowHarness(opts?: {
       createActionId: params.createActionId,
       source: initSrc,
     };
-    if (existingPendingCreate && !sameCreateOp(existingPendingCreate, op)) {
-      pendingCreateBySlot.delete(sk);
-      return { decision: "rejected", reason: "creation_action_conflict" };
+    if (existingPendingCreate) {
+      if (existingPendingCreate.sessionGen !== currentAccountGen || !sameSource(existingPendingCreate.source, curSrc)) {
+        pendingCreateBySlot.delete(sk);
+        return { decision: "rejected", reason: "creation_source_changed" };
+      }
+      if (!sameCreateOp(existingPendingCreate, op)) {
+        // Reject conflicting/late create action WITHOUT clearing the active valid registration!
+        return { decision: "rejected", reason: "creation_action_conflict" };
+      }
     }
-    if (activeFormalThreadIdForSlot(params.groupId, params.topicEpoch) !== null || placeholdersBySlot.has(sk)) {
-      pendingCreateBySlot.delete(sk);
-      return { decision: "rejected", reason: "slot_already_bound_or_pending" };
+    if (!sameSource(curSrc, initSrc)) {
+      return { decision: "rejected", reason: "creation_source_changed" };
     }
     const rawCandidateTid = extractFormalTid(location.pathname);
     const candidateTid =

@@ -1809,12 +1809,27 @@ enum GroupSessionTests {
       )
       try check(ledger.beginCreateAction(slot: slot, operation: op, currentAccountGen: session.generation))
       try check(ledger.activeCreateAction(for: slot) == op)
-      // Duplicate create registration on same slot while pending or bound is rejected:
+      // Duplicate create registration on same slot while pending is rejected AND preserves `op`:
       let opDup = GroupSession.CreateOperationKey(
         accountId: "acc1", groupId: "gPreClick", topicEpoch: 0,
         sessionGen: session.generation, createActionId: "act_pre_2", source: src1
       )
       try check(!ledger.beginCreateAction(slot: slot, operation: opDup, currentAccountGen: session.generation))
+      try check(ledger.activeCreateAction(for: slot) == op)
+
+      // Late/other action (`opDup`) probing or clearing MUST NOT clear the active valid registration `op`:
+      evidenceBook.recordDirectCreation(operation: opDup, formalThreadId: "side_intruder")
+      if case .rejected = ledger.evaluateCreationGate(
+        slot: slot, operation: opDup, currentSource: src1, currentAccountGen: session.generation,
+        currentPathname: "/thread/side_intruder", candidateFormalThreadId: "side_intruder",
+        beforeThreadId: "main_1", mainChatThreadIds: ["main_1"], evidenceProvider: evidenceBook.provider
+      ) {
+        try check(ledger.activeCreateAction(for: slot) == op)
+      } else {
+        throw Failure(line: #line)
+      }
+      ledger.clearCreateAction(slot: slot, matching: opDup)
+      try check(ledger.activeCreateAction(for: slot) == op)
 
       // Delayed route transition (candidateFormalThreadId still nil after recordDirectCreation) stays .waitReadOnly instead of mismatch:
       evidenceBook.recordDirectCreation(operation: op, formalThreadId: "side_delayed")
@@ -1831,6 +1846,8 @@ enum GroupSessionTests {
         beforeThreadId: "main_1", mainChatThreadIds: ["main_1"], evidenceProvider: evidenceBook.provider
       ) == .boundDirectFormalThread(threadId: "side_delayed"))
       try check(ledger.activeCreateAction(for: slot) == nil)
+      // Duplicate create registration after formal binding is also rejected:
+      try check(!ledger.beginCreateAction(slot: slot, operation: opDup, currentAccountGen: session.generation))
 
       // Source change mid-wait on another slot immediately rejects and clears pending create action:
       let slotNav = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gPreNav", topicEpoch: 0)
@@ -1851,7 +1868,7 @@ enum GroupSessionTests {
       }
     }
 
-    test("Review #6556286925 Item 5 & #6559232149: revokeExplicitlyUnsubmitted latches cleanup, excludes unsubmitted pending record on next snapshot save + file restore without restoring old privileges, and keeps delivery_unknown blocked") {
+    test("Review #6556286925 Item 5, #6559232149 & #6559607645: unsubmitted cleanup latch survives pure in-memory mutations and failed saves, confirms once on real write + file restore without restoring old privileges, and keeps delivery_unknown blocked") {
       var ledger = GroupSession.PendingTurnLedger()
       let session = GroupSession()
       let evidenceBook = GroupSession.MockSiteEvidenceBook()
@@ -1925,11 +1942,8 @@ enum GroupSessionTests {
         turnAssistantIds: ["a1"], evidenceProvider: evidenceBook.provider
       ))
 
-      // 2. Review #6559232149 snapshot save + file reconstruction with non-empty history `[u1, a1]`:
-      //    Turn 2 hits explicit pre-submit failure and cleanup disk save fails; simultaneously another slot `slotUnknown`
-      //    hits `delivery_unknown`. When storage recovers and saves a full snapshot to disk, reconstructing from that file
-      //    MUST allow 1 user-initiated send on `side_latch` without restoring old execution privileges, while keeping
-      //    `slotUnknown` (`delivery_unknown`) blocked as `.blockedUnsettled`.
+      // 2. Review #6559232149 & #6559607645: pure in-memory mutations on other groups (e.g. `advanceTopicEpoch(forGroup: "gOtherMem")`
+      //    without writing a file) and failed writes MUST preserve `hasPendingUnsubmittedCleanup == true` on `side_latch`!
       let slotUnknown = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gUnknownCtrl", topicEpoch: 0)
       try check(ledger.beginFormalSendAttempt(
         slot: slotUnknown, formalThreadId: "side_unknown_ctrl", jobId: "job_unk_0", attemptSeq: 0,
@@ -1949,13 +1963,37 @@ enum GroupSessionTests {
       ))
       try check(ledger.hasPendingUnsubmittedCleanup(slot: slot, formalThreadId: "side_latch"))
 
-      // Storage recovers: write full snapshot to temporary file and reconstruct `PendingTurnLedger(restoring:)` from file:
+      // Pure in-memory mutations (no `persist:` closure) and failed durable writes MUST NOT clear `side_latch`'s cleanup latch:
+      try check(ledger.advanceTopicEpoch(forGroup: "gOtherInMemory"))
+      try check(ledger.hasPendingUnsubmittedCleanup(slot: slot, formalThreadId: "side_latch"))
+      let slotOtherMem = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gOtherInMemory", topicEpoch: 1)
+      try check(ledger.verifyOrBindFormalThread(slot: slotOtherMem, threadId: "side_other_mem"))
+      try check(ledger.hasPendingUnsubmittedCleanup(slot: slot, formalThreadId: "side_latch"))
+      try check(ledger.applyFormalReconciliation(
+        slot: slot, formalThreadId: "side_latch", jobId: "job_turn2_unsub",
+        observation: .unsettled, currentSource: src1, currentAccountGen: session.generation
+      ) == .blockedUnsettled)
+      try check(ledger.hasPendingUnsubmittedCleanup(slot: slot, formalThreadId: "side_latch"))
+      try check(!ledger.advanceTopicEpoch(forGroup: "gOtherFailWrite", persist: { _ in false }))
+      try check(ledger.hasPendingUnsubmittedCleanup(slot: slot, formalThreadId: "side_latch"))
+
+      // Storage recovers: a real durable write confirms ONCE, clears the cleanup latch, writes the snapshot file,
+      // and `PendingTurnLedger(restoring:)` reconstructs cleanly:
       let tempFile = FileManager.default.temporaryDirectory
         .appendingPathComponent("muse-ledger-restore-\(UUID().uuidString).json")
       defer { try? FileManager.default.removeItem(at: tempFile) }
-      let encodedSnap = try JSONEncoder().encode(ledger.snapshot())
-      try encodedSnap.write(to: tempFile, options: .atomic)
-      ledger.noteSnapshotPersisted()
+      var durableWriteCalls = 0
+      try check(ledger.advanceTopicEpoch(forGroup: "gOtherDurableWrite", persist: { snap in
+        durableWriteCalls += 1
+        do {
+          let data = try JSONEncoder().encode(snap)
+          try data.write(to: tempFile, options: .atomic)
+          return true
+        } catch {
+          return false
+        }
+      }))
+      try check(durableWriteCalls == 1)
       try check(!ledger.hasPendingUnsubmittedCleanup(slot: slot, formalThreadId: "side_latch"))
 
       let decodedFromDisk = try JSONDecoder().decode(GroupThreadLedgerSnapshot.self, from: Data(contentsOf: tempFile))
