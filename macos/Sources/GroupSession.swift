@@ -1304,7 +1304,7 @@ struct GroupSession {
       slot: SlotKey,
       threadId: String,
       mainChatThreadIds: Set<String> = [],
-      persist: ((GroupThreadLedgerSnapshot) -> Bool)? = nil
+      persist: (GroupThreadLedgerSnapshot) -> Bool = { _ in true }
     ) -> Bool {
       let cleanTid = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !Self.isPlaceholderSegment(cleanTid),
@@ -1325,7 +1325,7 @@ struct GroupSession {
         confirmedBoundary: nil,
         pendingAttempt: nil
       )
-      if let persist, !persist(snapshot()) {
+      if !persist(snapshot()) {
         threadsByKey = prevThreads
         return false
       }
