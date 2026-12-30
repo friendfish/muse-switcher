@@ -75,6 +75,20 @@ private final class WeakSpaceBridgeHandler: NSObject, WKScriptMessageHandler {
 }
 
 @MainActor
+private final class WeakGroupEvidenceBridgeHandler: NSObject, WKScriptMessageHandler {
+  let accountId: String
+  weak var controller: AppController?
+  init(accountId: String, controller: AppController) {
+    self.accountId = accountId
+    self.controller = controller
+  }
+  func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+    guard message.name == "museGroupEvidence" else { return }
+    controller?.handleGroupEvidenceBridgeMessage(accountId: accountId, message: message)
+  }
+}
+
+@MainActor
 final class PocMainWindow: NSWindow {
   var isGroupView: ((NSResponder?) -> Bool)?
   override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
@@ -107,7 +121,8 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
     frame: NSRect,
     controller: AppController,
     role: WarmMuseViewRole = .main,
-    websiteDataStoreOverride: WKWebsiteDataStore? = nil
+    websiteDataStoreOverride: WKWebsiteDataStore? = nil,
+    preInitUserScriptForTesting: String? = nil
   ) {
     self.accountId = accountId
     self.role = role
@@ -132,6 +147,9 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
     cfg.preferences.isElementFullscreenEnabled = true
     cfg.mediaTypesRequiringUserActionForPlayback = []
     let ucc = WKUserContentController()
+    if let preJs = preInitUserScriptForTesting, !preJs.isEmpty {
+      ucc.addUserScript(WKUserScript(source: preJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    }
     if let tz = account.timezone, !tz.isEmpty {
       ucc.addUserScript(WKUserScript(source: MuseScripts.timezoneOverrideJs(tz), injectionTime: .atDocumentStart, forMainFrameOnly: false))
     }
@@ -139,6 +157,10 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
     ucc.addUserScript(WKUserScript(source: MuseScripts.backgroundSuspendInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
     if POC_GROUP_WEBVIEW_ENABLED {
       ucc.addUserScript(WKUserScript(source: MuseScripts.groupSessionInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+      if role == .group, POC_GROUP_WEBVIEW_ENABLED {
+        ucc.addUserScript(WKUserScript(source: MuseScripts.groupSiteEvidenceInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        ucc.add(WeakGroupEvidenceBridgeHandler(accountId: accountId, controller: controller), name: "museGroupEvidence")
+      }
       if role == .group && POC_GROUP_STOP_MODE == .abortStream {
         ucc.addUserScript(WKUserScript(source: MuseScripts.groupStreamTrackerInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
       }
@@ -691,6 +713,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
   private var activeGroupJobByMsg: [String: GroupJobInfo] = [:]
   private var pendingTurnLedger = GroupSession.PendingTurnLedger()
+  private let liveSiteEvidenceBook = GroupSession.LiveSiteEvidenceBook()
   var siteEvidenceProvider: GroupSession.SiteEvidenceProvider = .unknown
   var groupWakeSettleDelayNs: UInt64 = 380_000_000
   var groupSendRetryDelayNs: UInt64 = 500_000_000
@@ -785,6 +808,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     self.pendingTurnLedger = restoredLedger
     self.usageTracker = UsageTracker(userDataDir: userDataDir)
     super.init()
+    if POC_GROUP_WEBVIEW_ENABLED {
+      self.siteEvidenceProvider = liveSiteEvidenceBook.provider
+    }
 
     if let last = store.lastActiveAccountId, store.accounts.contains(where: { $0.id == last }) {
       self.activeAccountId = last
@@ -1992,11 +2018,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         completionHandler: nil
       )
       entry.sessionObserver?.detach()
+      entry.webView.configuration.userContentController.removeScriptMessageHandler(forName: "museGroupEvidence")
       entry.suspendTask?.cancel()
       entry.suspendTask = nil
       entry.webView.stopLoading()
       entry.webView.removeFromSuperview()
     }
+  }
+
+  fileprivate func handleGroupEvidenceBridgeMessage(accountId: String, message: WKScriptMessage) {
+    guard POC_GROUP_WEBVIEW_ENABLED,
+          let entry = groupPool[accountId],
+          message.webView === entry.webView,
+          message.frameInfo.isMainFrame,
+          groupSessions[accountId]?.awaitingRecovery != true,
+          let observer = entry.sessionObserver,
+          !observer.sawExpiry else {
+      return
+    }
+    let origin = message.frameInfo.securityOrigin
+    let originHost = origin.host.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+    guard origin.protocol.lowercased() == "https",
+          originHost == "muse.ai" || originHost.hasSuffix(".muse.ai"),
+          let body = message.body as? [String: Any],
+          let verifiedSource = sessionSource(accountId, for: entry.webView) else {
+      return
+    }
+    _ = liveSiteEvidenceBook.ingestPageMessage(
+      body,
+      accountId: accountId,
+      currentGeneration: generation(accountId),
+      verifiedSource: verifiedSource,
+      expectedDocumentBinding: observer.document.uuidString
+    )
   }
 
   /// Invalidates the account's current session generation and drops its
@@ -3545,6 +3599,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       invalidateAccountSession(id)
       discardColdRecovery(accountId: id)
       pendingTurnLedger.discardAccount(id)
+      liveSiteEvidenceBook.purgeAccount(id)
       observedMainChatThreadIds.removeValue(forKey: id)
       groupSessions[id]?.clearRecoveryForDeletion()
       typedEmailHints.removeValue(forKey: id)
@@ -7005,6 +7060,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                   createActionId: createActionId,
                   source: initialCreateSrc
                 )
+                let pocNewClickJs = MuseScripts.buildGroupNewThreadClickJs(
+                  adapter: adapter,
+                  createAccountId: member.key.id,
+                  createGroupId: groupId,
+                  createTopicEpoch: topicEpochAtStart,
+                  createSessionGen: sessionGenAtStart,
+                  createActionId: createActionId,
+                  createDocumentBinding: initialCreateSrc.document.uuidString,
+                  beforeThreadId: beforeFormalTid ?? ""
+                )
+                func retireInPageCreateAction() {
+                  entry.webView.evaluateJavaScript(
+                    "window.__museGroupEvidence?.retireCreation?.(\(MuseScripts.jsonString(createActionId)));",
+                    completionHandler: nil
+                  )
+                }
                 if !pendingTurnLedger.beginCreateAction(
                   slot: turnSlot,
                   operation: createOp,
@@ -7018,11 +7089,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                   for attempt in 0..<4 {
                     if abortIfCancelledOrDisqualified(nil) {
                       pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
+                      retireInPageCreateAction()
                       return nil
                     }
                     guard sessionSource(member.key.id, for: entry.webView) == initialCreateSrc,
                           generation(member.key.id) == sessionGenAtStart else {
                       pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
+                      retireInPageCreateAction()
                       sideChatFailReason = "点击新建前页面文档来源或代次已变化（PoC），已停止新建"
                       break
                     }
@@ -7031,32 +7104,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                       try? await Task.sleep(nanoseconds: 650_000_000)
                       if abortIfCancelledOrDisqualified(nil) {
                         pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
+                        retireInPageCreateAction()
                         return nil
                       }
                       guard sessionSource(member.key.id, for: entry.webView) == initialCreateSrc,
                             generation(member.key.id) == sessionGenAtStart else {
                         pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
+                        retireInPageCreateAction()
                         sideChatFailReason = "展开侧栏期间页面文档来源或代次已变化（PoC），已停止新建"
                         break
                       }
                     }
 
-                    var clickRes = await evalJsonObj(newClickJs)
+                    var clickRes = await evalJsonObj(pocNewClickJs)
                     var explicitlyUntriggered = (clickRes?["ok"] as? Bool) == true && (clickRes?["clicked"] as? Bool) == false
                     if explicitlyUntriggered {
                       _ = await evalJsonObj(MuseScripts.relayOpenSideChatsJs)
                       try? await Task.sleep(nanoseconds: 550_000_000)
                       if abortIfCancelledOrDisqualified(nil) {
                         pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
+                        retireInPageCreateAction()
                         return nil
                       }
                       guard sessionSource(member.key.id, for: entry.webView) == initialCreateSrc,
                             generation(member.key.id) == sessionGenAtStart else {
                         pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
+                        retireInPageCreateAction()
                         sideChatFailReason = "展开侧栏期间页面文档来源或代次已变化（PoC），已停止新建"
                         break
                       }
-                      clickRes = await evalJsonObj(newClickJs)
+                      clickRes = await evalJsonObj(pocNewClickJs)
                       explicitlyUntriggered = (clickRes?["ok"] as? Bool) == true && (clickRes?["clicked"] as? Bool) == false
                     }
 
@@ -7073,11 +7150,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                     for _ in 0..<12 {
                       if abortIfCancelledOrDisqualified(nil) {
                         pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
+                        retireInPageCreateAction()
                         return nil
                       }
                       try? await Task.sleep(nanoseconds: groupCreatePollIntervalNs)
                       if abortIfCancelledOrDisqualified(nil) {
                         pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
+                        retireInPageCreateAction()
                         return nil
                       }
                       let curGen = generation(member.key.id)
@@ -7085,6 +7164,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                             curSrc == initialCreateSrc,
                             curGen == sessionGenAtStart else {
                         pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
+                        retireInPageCreateAction()
                         sideChatFailReason = "等待新建旁聊凭据期间页面文档来源或会话代次已变化（PoC），已停止绑定与发送"
                         break
                       }
@@ -7092,6 +7172,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                         if sessionSource(member.key.id, for: entry.webView) != initialCreateSrc ||
                            generation(member.key.id) != sessionGenAtStart {
                           pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
+                          retireInPageCreateAction()
                           sideChatFailReason = "探测新建旁聊期间页面文档来源或会话代次已变化（PoC），已停止绑定与发送"
                           break
                         }
@@ -7142,6 +7223,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                   if !sideChatConfirmed {
                     pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
                   }
+                  retireInPageCreateAction()
                 }
               } else {
                 sideChatFailReason = "专用视图初始会话来源未绑定或代次已变化（PoC），已阻止新建旁聊"
@@ -7388,7 +7470,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             confirmedNewThreadPath: confirmedNewThreadPath,
             priorRowId: priorRowId,
             priorRowRole: priorRowRole,
-            requiredBaselineIds: requiredBaselineIds
+            requiredBaselineIds: requiredBaselineIds,
+            submitAccountId: member.key.id,
+            submitGroupId: groupId,
+            submitTopicEpoch: topicEpochAtStart,
+            submitAttemptSeq: attempt,
+            submitDocumentBinding: sendSrc.document.uuidString,
+            submitExpectedThreadId: boundFormalTid ?? "",
+            submitCreateActionId: boundFormalTid == nil ? (activeCreateActionId ?? "") : ""
           )
 
           let attemptPersisted: Bool

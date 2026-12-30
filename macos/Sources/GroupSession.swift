@@ -416,6 +416,400 @@ struct GroupSession {
     }
   }
 
+  /// Production fail-closed official-site evidence book populated strictly from verified
+  /// dedicated `.group` `WKWebView` protocol receipts (`museGroupEvidence`).
+  /// Unrecorded queries always return `.unknown` (0 blind bind/send, 0 automatic resend),
+  /// while conflicting or malformed receipts monotonically latch `.mismatch`.
+  final class LiveSiteEvidenceBook {
+    private struct StoredCreation {
+      let operation: CreateOperationKey
+      let target: CreationTarget
+      var promotedFormalThreadId: String?
+    }
+
+    private static let maxEntries = 256
+
+    private var creationOrder: [String] = []
+    private var creationsByActionId: [String: StoredCreation] = [:]
+    private var mismatchedCreateActionIds: Set<String> = []
+    private var submissions: [VerifiedSubmission] = []
+    private var mismatchedJobIds: Set<String> = []
+
+    init() {}
+
+    private static func strictInt(_ raw: Any?) -> Int? {
+      if raw is Bool { return nil }
+      if let i = raw as? Int { return i }
+      if let n = raw as? NSNumber {
+        let d = n.doubleValue
+        guard d.isFinite, d == d.rounded(.towardZero),
+              d >= Double(Int32.min), d <= Double(Int32.max) else {
+          return nil
+        }
+        return n.intValue
+      }
+      return nil
+    }
+
+    private func trimCapacityIfNeeded() {
+      while creationOrder.count > Self.maxEntries {
+        let oldest = creationOrder.removeFirst()
+        creationsByActionId.removeValue(forKey: oldest)
+      }
+      if submissions.count > Self.maxEntries {
+        submissions.removeFirst(submissions.count - Self.maxEntries)
+      }
+    }
+
+    func recordCreationMismatch(forCreateActionId actionId: String) {
+      let clean = actionId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !clean.isEmpty else { return }
+      creationsByActionId.removeValue(forKey: clean)
+      mismatchedCreateActionIds.insert(clean)
+    }
+
+    @discardableResult
+    func recordVerifiedCreation(operation: CreateOperationKey, target: CreationTarget) -> Bool {
+      let actionId = operation.createActionId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !actionId.isEmpty,
+            !operation.accountId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            !operation.groupId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            operation.topicEpoch >= 0,
+            operation.sessionGen >= 0 else {
+        return false
+      }
+      if mismatchedCreateActionIds.contains(actionId) {
+        return false
+      }
+      let normalizedTarget: CreationTarget
+      let initialPromotedTid: String?
+      switch target {
+      case .directFormalThread(let rawTid):
+        let cleanTid = rawTid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTid.isEmpty, !PendingTurnLedger.isPlaceholderSegment(cleanTid) else {
+          recordCreationMismatch(forCreateActionId: actionId)
+          return false
+        }
+        normalizedTarget = .directFormalThread(cleanTid)
+        initialPromotedTid = cleanTid
+      case .dedicatedPlaceholder:
+        normalizedTarget = .dedicatedPlaceholder
+        initialPromotedTid = nil
+      }
+
+      if let existing = creationsByActionId[actionId] {
+        if existing.operation == operation && existing.target == normalizedTarget {
+          return true
+        }
+        recordCreationMismatch(forCreateActionId: actionId)
+        return false
+      }
+
+      creationOrder.append(actionId)
+      creationsByActionId[actionId] = StoredCreation(
+        operation: operation,
+        target: normalizedTarget,
+        promotedFormalThreadId: initialPromotedTid
+      )
+      trimCapacityIfNeeded()
+      return true
+    }
+
+    func recordSubmissionMismatch(forJobId jobId: String) {
+      let clean = jobId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !clean.isEmpty else { return }
+      submissions.removeAll { $0.operation.jobId == clean }
+      mismatchedJobIds.insert(clean)
+    }
+
+    @discardableResult
+    func recordVerifiedSubmission(
+      operation: SubmitOperationKey,
+      formalThreadId: String,
+      userId: String,
+      createActionId: String? = nil,
+      verifiedSource: Source? = nil
+    ) -> Bool {
+      let cleanJobId = operation.jobId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cleanUid = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let rawAct = createActionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cleanAct: String? = (rawAct?.isEmpty == false) ? rawAct : nil
+
+      guard !cleanJobId.isEmpty,
+            !operation.accountId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            !operation.groupId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            operation.topicEpoch >= 0,
+            operation.sessionGen >= 0,
+            operation.attemptSeq >= 0 else {
+        return false
+      }
+      guard !cleanTid.isEmpty,
+            !PendingTurnLedger.isPlaceholderSegment(cleanTid),
+            !cleanUid.isEmpty else {
+        recordSubmissionMismatch(forJobId: cleanJobId)
+        if let act = cleanAct { recordCreationMismatch(forCreateActionId: act) }
+        return false
+      }
+      if mismatchedJobIds.contains(cleanJobId) {
+        return false
+      }
+
+      if let exact = submissions.first(where: { $0.operation == operation }) {
+        if exact.formalThreadId == cleanTid && exact.userId == cleanUid && exact.createActionId == cleanAct {
+          return true
+        }
+        recordSubmissionMismatch(forJobId: cleanJobId)
+        if let act = cleanAct { recordCreationMismatch(forCreateActionId: act) }
+        return false
+      }
+
+      let conflictingJobIds = submissions.compactMap { rec -> String? in
+        if rec.operation.jobId == operation.jobId {
+          return rec.operation.jobId
+        }
+        if rec.operation.accountId == operation.accountId &&
+            rec.operation.groupId == operation.groupId &&
+            rec.operation.topicEpoch == operation.topicEpoch &&
+            rec.operation.sessionGen == operation.sessionGen &&
+            rec.operation.attemptSeq == operation.attemptSeq &&
+            rec.operation.jobId != operation.jobId {
+          return rec.operation.jobId
+        }
+        return nil
+      }
+      if !conflictingJobIds.isEmpty {
+        for cid in conflictingJobIds {
+          recordSubmissionMismatch(forJobId: cid)
+        }
+        recordSubmissionMismatch(forJobId: cleanJobId)
+        if let act = cleanAct { recordCreationMismatch(forCreateActionId: act) }
+        return false
+      }
+
+      if let act = cleanAct {
+        guard !mismatchedCreateActionIds.contains(act),
+              var cr = creationsByActionId[act],
+              cr.operation.accountId == operation.accountId,
+              cr.operation.groupId == operation.groupId,
+              cr.operation.topicEpoch == operation.topicEpoch,
+              cr.operation.sessionGen == operation.sessionGen,
+              verifiedSource == nil || cr.operation.source == verifiedSource,
+              cr.promotedFormalThreadId == nil || cr.promotedFormalThreadId == cleanTid else {
+          recordCreationMismatch(forCreateActionId: act)
+          recordSubmissionMismatch(forJobId: cleanJobId)
+          return false
+        }
+        cr.promotedFormalThreadId = cleanTid
+        creationsByActionId[act] = cr
+      }
+
+      submissions.append(VerifiedSubmission(
+        operation: operation,
+        formalThreadId: cleanTid,
+        userId: cleanUid,
+        createActionId: cleanAct
+      ))
+      trimCapacityIfNeeded()
+      return true
+    }
+
+    func purgeAccount(_ accountId: String) {
+      let removedActions = creationsByActionId.compactMap { key, val in
+        val.operation.accountId == accountId ? key : nil
+      }
+      for act in removedActions {
+        creationsByActionId.removeValue(forKey: act)
+        mismatchedCreateActionIds.remove(act)
+      }
+      creationOrder.removeAll { removedActions.contains($0) }
+      let removedJobs = submissions.compactMap { rec in
+        rec.operation.accountId == accountId ? rec.operation.jobId : nil
+      }
+      submissions.removeAll { $0.operation.accountId == accountId }
+      for jid in removedJobs {
+        mismatchedJobIds.remove(jid)
+      }
+    }
+
+    /// Validates and ingests a structured evidence message from a dedicated `.group` view's
+    /// main frame after the host has verified WebView identity, HTTPS `muse.ai` origin, and document UUID.
+    @discardableResult
+    func ingestPageMessage(
+      _ body: [String: Any],
+      accountId: String,
+      currentGeneration: Int,
+      verifiedSource: Source,
+      expectedDocumentBinding: String
+    ) -> Bool {
+      guard !accountId.isEmpty,
+            !expectedDocumentBinding.isEmpty,
+            currentGeneration >= 0,
+            verifiedSource.generation == currentGeneration,
+            let kind = (body["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            let msgAccount = (body["accountId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            msgAccount == accountId,
+            let msgBinding = (body["documentBinding"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            msgBinding == expectedDocumentBinding,
+            let msgGen = Self.strictInt(body["sessionGen"]),
+            msgGen == currentGeneration else {
+        return false
+      }
+
+      switch kind {
+      case "creation_mismatch":
+        guard let act = (body["createActionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !act.isEmpty else {
+          return false
+        }
+        recordCreationMismatch(forCreateActionId: act)
+        return true
+
+      case "creation_verified":
+        guard let groupId = (body["groupId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !groupId.isEmpty,
+              let topicEpoch = Self.strictInt(body["topicEpoch"]),
+              topicEpoch >= 0,
+              let act = (body["createActionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !act.isEmpty,
+              let targetKind = (body["targetKind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+          return false
+        }
+        let op = CreateOperationKey(
+          accountId: accountId,
+          groupId: groupId,
+          topicEpoch: topicEpoch,
+          sessionGen: msgGen,
+          createActionId: act,
+          source: verifiedSource
+        )
+        switch targetKind {
+        case "direct_formal":
+          let tid = ((body["formalThreadId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+          return recordVerifiedCreation(operation: op, target: .directFormalThread(tid))
+        case "dedicated_placeholder":
+          return recordVerifiedCreation(operation: op, target: .dedicatedPlaceholder)
+        default:
+          recordCreationMismatch(forCreateActionId: act)
+          return false
+        }
+
+      case "submission_mismatch":
+        guard let jobId = (body["jobId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !jobId.isEmpty else {
+          return false
+        }
+        recordSubmissionMismatch(forJobId: jobId)
+        if let act = (body["createActionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !act.isEmpty {
+          recordCreationMismatch(forCreateActionId: act)
+        }
+        return true
+
+      case "submission_verified":
+        guard let groupId = (body["groupId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !groupId.isEmpty,
+              let topicEpoch = Self.strictInt(body["topicEpoch"]),
+              topicEpoch >= 0,
+              let jobId = (body["jobId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !jobId.isEmpty,
+              let attemptSeq = Self.strictInt(body["attemptSeq"]),
+              attemptSeq >= 0 else {
+          return false
+        }
+        let tid = ((body["formalThreadId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let uid = ((body["userId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let createAct = (body["createActionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let op = SubmitOperationKey(
+          accountId: accountId,
+          groupId: groupId,
+          topicEpoch: topicEpoch,
+          sessionGen: msgGen,
+          jobId: jobId,
+          attemptSeq: attemptSeq
+        )
+        return recordVerifiedSubmission(
+          operation: op,
+          formalThreadId: tid,
+          userId: uid,
+          createActionId: createAct,
+          verifiedSource: verifiedSource
+        )
+
+      default:
+        return false
+      }
+    }
+
+    var provider: SiteEvidenceProvider {
+      SiteEvidenceProvider(
+        readCreation: { [weak self] query in
+          guard let self else { return .unknown }
+          let actionId = query.operation.createActionId
+          if self.mismatchedCreateActionIds.contains(actionId) {
+            return .mismatch
+          }
+          guard let stored = self.creationsByActionId[actionId] else {
+            return .unknown
+          }
+          guard stored.operation == query.operation,
+                query.currentSource == stored.operation.source else {
+            return .mismatch
+          }
+          let candidateTid = query.candidateFormalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+          switch stored.target {
+          case .directFormalThread(let expectedTid):
+            if candidateTid.isEmpty {
+              return .unknown
+            }
+            guard candidateTid == expectedTid else {
+              return .mismatch
+            }
+            return .verified(operation: stored.operation, target: .directFormalThread(expectedTid))
+          case .dedicatedPlaceholder:
+            if candidateTid.isEmpty {
+              guard PendingTurnLedger.isPlaceholderRoutePath(query.currentPathname) else {
+                return .unknown
+              }
+              return .verified(operation: stored.operation, target: .dedicatedPlaceholder)
+            }
+            if let promoted = stored.promotedFormalThreadId, promoted == candidateTid {
+              return .verified(operation: stored.operation, target: .directFormalThread(promoted))
+            }
+            return .mismatch
+          }
+        },
+        readSubmission: { [weak self] query in
+          guard let self else { return .unknown }
+          if self.mismatchedJobIds.contains(query.operation.jobId) {
+            return .mismatch
+          }
+          if let exact = self.submissions.first(where: { $0.operation == query.operation }) {
+            if let expTid = query.expectedFormalThreadId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !expTid.isEmpty, exact.formalThreadId != expTid {
+              return .mismatch
+            }
+            if let expAct = query.expectedCreateActionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !expAct.isEmpty, exact.createActionId != expAct {
+              return .mismatch
+            }
+            return .verified(exact)
+          }
+          let conflicting = self.submissions.contains { rec in
+            rec.operation.jobId == query.operation.jobId ||
+              (rec.operation.accountId == query.operation.accountId &&
+               rec.operation.groupId == query.operation.groupId &&
+               rec.operation.topicEpoch == query.operation.topicEpoch &&
+               rec.operation.sessionGen == query.operation.sessionGen &&
+               rec.operation.attemptSeq == query.operation.attemptSeq &&
+               rec.operation.jobId != query.operation.jobId)
+          }
+          return conflicting ? .mismatch : .unknown
+        }
+      )
+    }
+  }
+
   // MARK: - Unified Thread-Ownership, Confirmed-Boundary & Pending-Turn Ledger (P03 / P04 / P05b)
 
   struct PendingTurnLedger {

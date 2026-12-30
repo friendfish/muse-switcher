@@ -181,6 +181,925 @@ enum MuseScripts {
   })();
   """#
 
+  // Fail-closed official-site protocol evidence collector injected ONLY into dedicated
+  // .group WebViews when MUSE_SWITCHER_POC_GROUP_WEBVIEW=1. Correlates explicit per-operation
+  // registrations (armed immediately before a single creation click or single submit action
+  // on the bound document/epoch) with verified same-origin server creation and submission
+  // responses (JSON, SSE, NDJSON, Next.js RSC Flight / Server Actions, and XHR). Never
+  // guesses from DOM mutations, blank frames, placeholder URLs, prompt prose, or time windows.
+  static let groupSiteEvidenceInitJs: String = #"""
+  (() => {
+    if (window !== window.top || location.protocol !== 'https:' ||
+        !/^(?:.+\.)?muse\.ai\.?$/i.test(location.hostname)) return;
+    if (window.__museGroupEvidence) return;
+
+    const isPlaceholder = (id) => /^(?:new|new-chat|new_chat|create|draft|undefined|null)$/i.test(String(id || '').trim());
+    const DENY_NON_CHAT_PATH_RE = /\/(?:auth|login|signin|signup|logout|client-version|falco|marketing|metaconfig|preferences?|settings?|billing|subscription|quota|usage|credits?|scheduled|automations?|upload|files?|media|attachments?|spaces?|feedback|rating|reaction|share|export|rename|title|pin|archive|delete|_next|cdn-cgi|otlp|pixel|unread-count|consent|client-ip)(?:\/|$)/i;
+    const CREATE_API_PATH_RE = /^\/api\/(?:v\d+\/)?(?:side[-_]?chats?|conversations?|threads?|chats?)(?:\/(?:create|new|start|init))?\/?$/i;
+    const PLACEHOLDER_ROUTE_PATH_RE = /^\/(?:thread|c|chat|s)\/(?:new|new-chat|new_chat|create|draft)\/?$/i;
+    const SUBMIT_API_PATH_RE = /^(?:\/api\/(?:v\d+\/)?(?:chat|messages|responses|completions|turns|runs)(?:\/|$)|\/api\/(?:v\d+\/)?(?:side[-_]?chats?|conversations?|threads?|chats?)(?:\/[^/?#]+)?(?:\/(?:chat|messages|stream|completions|responses|runs|turns))?\/?$|\/(?:api\/)?graphql\/?$|\/(?:(?:thread|c|chat|s)(?:\/[^/?#]+)?\/?)?$)/i;
+
+    const THREAD_KEY_RE = /^(?:thread_?id|conversation_?id|chat_?id|side_?chat_?id)$/i;
+    const THREAD_OBJ_KEY_RE = /^(?:side_?chat|thread|conversation|chat)$/i;
+    const THREAD_TYPE_RE = /^(?:side_?chat|thread|conversation|chat)$/i;
+    const ROUTE_KEY_RE = /^(?:url|href|path|pathname|redirect|redirect_?url|thread_?url|chat_?url)$/i;
+    const DRAFT_KEY_RE = /^(?:draft_?id|placeholder_?id|side_?chat_?draft_?id)$/i;
+    const USER_TURN_KEY_RE = /^(?:user_?message_?id|user_?turn_?id|request_?message_?id|input_?message_?id|prompt_?message_?id|human_?message_?id)$/i;
+    const USER_MSG_OBJ_KEY_RE = /^(?:user_?message|input_?message|request_?message|new_?message)$/i;
+    const GENERIC_MSG_OBJ_KEY_RE = /^(?:message|turn|item|node|data|result)$/i;
+    const EXCLUDED_ID_KEY_RE = /^(?:parent|root|main|source|origin|from|user|viewer|account|author|owner|workspace|space|org|organization|model|run|stream|request|trace|span)_/i;
+    const SKIP_VALUE_SUBTREE_RE = /^(?:content|contents|parts|delta|deltas|chunks|attachments|tools|tool_?calls|system_?prompt|embeddings)$/i;
+    const NON_THREAD_ENTITY_KEYS = ['subscription', 'subscriptionType', 'subscription_type', 'percentUsed', 'percent_used', 'quotaStatus', 'quota_status', 'user_email', 'userEmail'];
+
+    const pushUnique = (arr, v) => {
+      if (v && !arr.includes(v)) arr.push(v);
+    };
+
+    const parseRouteSegment = (rawUrlOrPath) => {
+      const raw = String(rawUrlOrPath || '').trim();
+      if (!raw) return { formalId: '', isPlaceholderRoute: false };
+      let pathname = raw;
+      const semi = pathname.indexOf(';');
+      if (semi > 0 && pathname[0] === '/') pathname = pathname.slice(0, semi);
+      if (pathname.includes('://')) {
+        try {
+          const u = new URL(pathname, location.origin);
+          if (!/^(?:.+\.)?muse\.ai\.?$/i.test(u.hostname)) return { formalId: '', isPlaceholderRoute: false };
+          pathname = u.pathname || '';
+        } catch (_) {
+          return { formalId: '', isPlaceholderRoute: false };
+        }
+      }
+      const m1 = pathname.match(/^\/(?:thread|c|chat|s)\/([^/?#;]+)\/?$/i);
+      if (m1) {
+        let seg = m1[1];
+        try { seg = decodeURIComponent(seg).trim(); } catch (_) { seg = seg.trim(); }
+        if (!seg) return { formalId: '', isPlaceholderRoute: false };
+        if (isPlaceholder(seg)) return { formalId: '', isPlaceholderRoute: true };
+        return { formalId: seg, isPlaceholderRoute: false };
+      }
+      const m2 = pathname.match(/^\/api\/(?:v\d+\/)?(?:side[-_]?chats?|conversations?|threads?|chats?)\/([^/?#;]+)/i);
+      if (m2) {
+        let seg = m2[1];
+        try { seg = decodeURIComponent(seg).trim(); } catch (_) { seg = seg.trim(); }
+        if (/^(?:create|new|start|init)$/i.test(seg) || isPlaceholder(seg)) {
+          return { formalId: '', isPlaceholderRoute: false };
+        }
+        return { formalId: seg, isPlaceholderRoute: false };
+      }
+      return { formalId: '', isPlaceholderRoute: false };
+    };
+
+    const readMsgId = (obj) => {
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+      const raw = obj.id ?? obj.message_id ?? obj.messageId ?? '';
+      return typeof raw === 'string' ? raw.trim() : '';
+    };
+
+    const readMsgRole = (obj) => {
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+      const raw = obj.role ?? (obj.author && obj.author.role) ?? obj.sender_role ?? obj.senderRole ?? obj.author_role ?? obj.authorRole ?? '';
+      return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    };
+
+    const isUserRole = (r) => r === 'user' || r === 'human';
+    const isNonUserRole = (r) => r === 'assistant' || r === 'system' || r === 'tool' || r === 'model' || r === 'bot';
+
+    const parseJsonFragments = (rawText) => {
+      const out = [];
+      let sawPlaceholderRedirect = false;
+      const redirectThreadIds = [];
+      if (typeof rawText !== 'string' || !rawText) {
+        return { nodes: out, redirectThreadIds, sawPlaceholderRedirect };
+      }
+      const clipped = rawText.length > 131072 ? rawText.slice(0, 131072) : rawText;
+      const redirRe = /NEXT_REDIRECT;(?:push|replace);(\/(?:thread|c|chat|s)\/[^;?#\s"']+)/gi;
+      let rm;
+      while ((rm = redirRe.exec(clipped)) !== null) {
+        const parsedRoute = parseRouteSegment(rm[1]);
+        if (parsedRoute.formalId) pushUnique(redirectThreadIds, parsedRoute.formalId);
+        else if (parsedRoute.isPlaceholderRoute) sawPlaceholderRedirect = true;
+      }
+      const trimmed = clipped.trim();
+      if (!trimmed) return { nodes: out, redirectThreadIds, sawPlaceholderRedirect };
+      if (trimmed[0] === '{' || trimmed[0] === '[') {
+        try {
+          out.push(JSON.parse(trimmed));
+          return { nodes: out, redirectThreadIds, sawPlaceholderRedirect };
+        } catch (_) {}
+      }
+      const lines = trimmed.split(/\r?\n/);
+      for (let i = 0; i < lines.length && out.length < 32; i++) {
+        let ln = lines[i].trim();
+        if (!ln || ln.startsWith(':') || ln.startsWith('event:') || ln.startsWith('id:') || ln.startsWith('retry:')) continue;
+        if (ln.startsWith('data:')) {
+          ln = ln.slice(5).trim();
+          if (!ln || ln === '[DONE]') continue;
+        } else {
+          const rscMatch = ln.match(/^[0-9a-f]{1,8}:[A-Z]?([\s\S]+)$/i);
+          if (rscMatch) ln = rscMatch[1].trim();
+        }
+        if (ln && (ln[0] === '{' || ln[0] === '[')) {
+          try { out.push(JSON.parse(ln)); } catch (_) {}
+        }
+      }
+      return { nodes: out, redirectThreadIds, sawPlaceholderRedirect };
+    };
+
+    const inspectEnvelopeNodes = (nodes, opts) => {
+      const threadIds = [];
+      const userTurnIds = [];
+      let hasExistingHistory = false;
+      let sawPlaceholderRoute = false;
+      let sawExplicitDraftId = false;
+      let sawErrorEnvelope = false;
+      let sawProgressSignal = false;
+      const baseSet = opts && opts.baseSet ? opts.baseSet : new Set();
+      const isRequest = Boolean(opts && opts.isRequest);
+      const topLevelThreadResource = Boolean(opts && opts.topLevelThreadResource);
+      let budget = 320;
+
+      const looksLikeNonThreadEntity = (obj) => {
+        for (const k of NON_THREAD_ENTITY_KEYS) {
+          if (k in obj) return true;
+        }
+        return false;
+      };
+
+      const walk = (node, depth, parentKey) => {
+        if (budget <= 0 || depth > 5 || !node || typeof node !== 'object') return;
+        budget--;
+        if (Array.isArray(node)) {
+          for (let i = 0; i < node.length && i < 16 && budget > 0; i++) {
+            const el = node[i];
+            if (typeof el === 'string') {
+              const pr = parseRouteSegment(el);
+              if (pr.formalId) pushUnique(threadIds, pr.formalId);
+              else if (pr.isPlaceholderRoute) sawPlaceholderRoute = true;
+            } else if (el && typeof el === 'object') {
+              walk(el, depth + 1, parentKey);
+            }
+          }
+          return;
+        }
+
+        if (depth <= 1 && node.error && !node.id && !node.thread_id && !node.threadId && !node.conversation_id && !node.conversationId) {
+          sawErrorEnvelope = true;
+        }
+
+        const msgRole = readMsgRole(node);
+        const msgId = readMsgId(node);
+        if (msgId && isUserRole(msgRole)) {
+          sawProgressSignal = true;
+          if (!baseSet.has(msgId)) pushUnique(userTurnIds, msgId);
+        } else if (msgId && isNonUserRole(msgRole)) {
+          sawProgressSignal = true;
+        }
+
+        const explicitType = String(node.__typename || node.object || node.type || node.kind || '').trim();
+        if (/^(?:message_start|content_block_delta|assistant_message|turn_started|message_delta|response\.created|response\.output_text\.delta)$/i.test(explicitType)) {
+          sawProgressSignal = true;
+        }
+        const canReadNodeIdAsThread = !msgRole && !looksLikeNonThreadEntity(node) && (
+          THREAD_TYPE_RE.test(explicitType) ||
+          THREAD_OBJ_KEY_RE.test(parentKey || '') ||
+          (topLevelThreadResource && depth === 0 && !('role' in node))
+        );
+        if (canReadNodeIdAsThread && typeof node.id === 'string') {
+          const tid = node.id.trim();
+          if (tid && !isPlaceholder(tid)) {
+            pushUnique(threadIds, tid);
+            sawProgressSignal = true;
+          }
+        }
+
+        for (const k of Object.keys(node)) {
+          if (budget <= 0) break;
+          if (SKIP_VALUE_SUBTREE_RE.test(k) || EXCLUDED_ID_KEY_RE.test(k)) {
+            if (/^(?:delta|deltas|content|parts)$/i.test(k) && node[k] != null) sawProgressSignal = true;
+            continue;
+          }
+          const val = node[k];
+          if (/^(?:message_?count|turn_?count)$/i.test(k) && typeof val === 'number' && val > 0) {
+            hasExistingHistory = true;
+          }
+          if (/^(?:messages|turns|history)$/i.test(k) && Array.isArray(val)) {
+            if (val.length > 0) hasExistingHistory = true;
+            if (k.toLowerCase() === 'messages' && val.length > 0) {
+              if (isRequest) {
+                for (let mi = 0; mi < val.length; mi++) {
+                  const mObj = val[mi];
+                  const mId = readMsgId(mObj);
+                  const mRole = readMsgRole(mObj);
+                  if (!mId || baseSet.has(mId) || isNonUserRole(mRole)) continue;
+                  if (isUserRole(mRole) || (!mRole && mi === val.length - 1)) {
+                    pushUnique(userTurnIds, mId);
+                  }
+                }
+              } else {
+                for (let mi = 0; mi < val.length; mi++) {
+                  const mObj = val[mi];
+                  const mId = readMsgId(mObj);
+                  const mRole = readMsgRole(mObj);
+                  if (mId && isUserRole(mRole) && !baseSet.has(mId)) {
+                    pushUnique(userTurnIds, mId);
+                    sawProgressSignal = true;
+                  }
+                }
+              }
+            }
+            continue;
+          }
+          if (typeof val === 'string') {
+            const sv = val.trim();
+            if (!sv) continue;
+            if (THREAD_KEY_RE.test(k)) {
+              if (!isPlaceholder(sv)) {
+                pushUnique(threadIds, sv);
+                sawProgressSignal = true;
+              } else {
+                sawPlaceholderRoute = true;
+              }
+            } else if (DRAFT_KEY_RE.test(k)) {
+              sawExplicitDraftId = true;
+              sawProgressSignal = true;
+            } else if (USER_TURN_KEY_RE.test(k)) {
+              sawProgressSignal = true;
+              if (!baseSet.has(sv)) pushUnique(userTurnIds, sv);
+            } else if (ROUTE_KEY_RE.test(k) || k === 'digest') {
+              if (k === 'digest') {
+                const dm = sv.match(/NEXT_REDIRECT;(?:push|replace);(\/(?:thread|c|chat|s)\/[^;?#\s"']+)/i);
+                if (dm) {
+                  const pr = parseRouteSegment(dm[1]);
+                  if (pr.formalId) { pushUnique(threadIds, pr.formalId); sawProgressSignal = true; }
+                  else if (pr.isPlaceholderRoute) sawPlaceholderRoute = true;
+                }
+              } else {
+                const pr = parseRouteSegment(sv);
+                if (pr.formalId) { pushUnique(threadIds, pr.formalId); sawProgressSignal = true; }
+                else if (pr.isPlaceholderRoute) sawPlaceholderRoute = true;
+              }
+            }
+          } else if (val && typeof val === 'object') {
+            if (!Array.isArray(val) && USER_MSG_OBJ_KEY_RE.test(k)) {
+              const mid = readMsgId(val);
+              const mrole = readMsgRole(val);
+              if (mid && !isNonUserRole(mrole)) {
+                sawProgressSignal = true;
+                if (!baseSet.has(mid)) pushUnique(userTurnIds, mid);
+              }
+              walk(val, depth + 1, k);
+            } else if (!Array.isArray(val) && GENERIC_MSG_OBJ_KEY_RE.test(k)) {
+              walk(val, depth + 1, k);
+            } else {
+              walk(val, depth + 1, k);
+            }
+          }
+        }
+      };
+
+      for (const n of nodes) walk(n, 0, '');
+      return {
+        threadIds,
+        userTurnIds,
+        hasExistingHistory,
+        sawPlaceholderRoute,
+        sawExplicitDraftId,
+        sawErrorOnly: sawErrorEnvelope && !sawProgressSignal,
+        sawProgressSignal
+      };
+    };
+
+    const readReqHeader = (input, init, wantLower) => {
+      const checkSrc = (h) => {
+        if (!h) return '';
+        if (typeof h.get === 'function') return String(h.get(wantLower) || h.get(wantLower.toUpperCase()) || '').trim();
+        if (Array.isArray(h)) {
+          for (const pair of h) {
+            if (Array.isArray(pair) && String(pair[0] || '').toLowerCase() === wantLower) return String(pair[1] || '').trim();
+          }
+          return '';
+        }
+        if (typeof h === 'object') {
+          for (const k of Object.keys(h)) {
+            if (k.toLowerCase() === wantLower) return String(h[k] || '').trim();
+          }
+        }
+        return '';
+      };
+      return checkSrc(init && init.headers) || checkSrc(input && typeof input === 'object' ? input.headers : null);
+    };
+
+    const isKnownNonChatAction = (actionId) => {
+      if (!actionId) return false;
+      if (window.__museSubActionId && actionId === window.__museSubActionId) return true;
+      if (Array.isArray(window.__museProfileActions) && window.__museProfileActions.includes(actionId)) return true;
+      if (Array.isArray(window.__museScheduledActions) && window.__museScheduledActions.some((x) => x && x.id === actionId)) return true;
+      return false;
+    };
+
+    const readRespHeaders = (getHeaderFn) => {
+      const g = (k) => {
+        try { return String(getHeaderFn(k) || '').trim(); } catch (_) { return ''; }
+      };
+      return {
+        contentType: g('content-type').toLowerCase(),
+        xActionRedirect: g('x-action-redirect'),
+        location: g('location'),
+        xThreadId: g('x-thread-id') || g('x-conversation-id') || g('x-chat-id') || g('x-side-chat-id'),
+        xUserMsgId: g('x-user-message-id') || g('x-request-message-id') || g('x-input-message-id')
+      };
+    };
+
+    let activeCreation = null;
+    let activeSubmission = null;
+    let trackedEpoch = -1;
+    let inflightCreateCount = 0;
+    let inflightSubmitCount = 0;
+    const retiredCreateIds = new Set();
+
+    const syncEpochState = () => {
+      const curEpoch = window.__museGroupSession ? window.__museGroupSession.epoch : -1;
+      if (curEpoch !== trackedEpoch) {
+        trackedEpoch = curEpoch;
+        activeCreation = null;
+        activeSubmission = null;
+        inflightCreateCount = 0;
+        inflightSubmitCount = 0;
+        retiredCreateIds.clear();
+      }
+    };
+
+    const isOpLive = (op) => {
+      if (!op) return false;
+      const gs = window.__museGroupSession;
+      if (!gs || gs.blocked || !gs.binding || gs.binding !== op.documentBinding || gs.epoch !== op.epoch) {
+        return false;
+      }
+      if (window.__museAuthCheck && window.__museAuthCheck.status === 'invalid') return false;
+      if (window.__museInvalidatedThroughGen !== undefined && op.sessionGen <= window.__museInvalidatedThroughGen) {
+        return false;
+      }
+      return true;
+    };
+
+    const postBridge = (payload) => {
+      try {
+        window.webkit?.messageHandlers?.museGroupEvidence?.postMessage(payload);
+      } catch (_) {}
+    };
+
+    const emitCreationMismatch = (op) => {
+      if (!op) return;
+      op.mismatched = true;
+      op.resolved = true;
+      if (!isOpLive(op)) return;
+      postBridge({
+        kind: 'creation_mismatch',
+        accountId: op.accountId,
+        groupId: op.groupId,
+        topicEpoch: op.topicEpoch,
+        sessionGen: op.sessionGen,
+        createActionId: op.createActionId,
+        documentBinding: op.documentBinding
+      });
+    };
+
+    const emitCreationVerified = (op, targetKind, formalThreadId) => {
+      if (!op || op.mismatched || retiredCreateIds.has(op.createActionId) || !isOpLive(op)) return;
+      op.resolved = true;
+      postBridge({
+        kind: 'creation_verified',
+        accountId: op.accountId,
+        groupId: op.groupId,
+        topicEpoch: op.topicEpoch,
+        sessionGen: op.sessionGen,
+        createActionId: op.createActionId,
+        documentBinding: op.documentBinding,
+        targetKind,
+        formalThreadId: formalThreadId || ''
+      });
+    };
+
+    const emitSubmissionMismatch = (op) => {
+      if (!op) return;
+      op.mismatched = true;
+      op.resolved = true;
+      if (!isOpLive(op)) return;
+      postBridge({
+        kind: 'submission_mismatch',
+        accountId: op.accountId,
+        groupId: op.groupId,
+        topicEpoch: op.topicEpoch,
+        sessionGen: op.sessionGen,
+        jobId: op.jobId,
+        attemptSeq: op.attemptSeq,
+        createActionId: op.createActionId || '',
+        documentBinding: op.documentBinding
+      });
+    };
+
+    const emitSubmissionVerified = (op, formalThreadId, userId) => {
+      if (!op || op.mismatched || !isOpLive(op)) return;
+      op.resolved = true;
+      postBridge({
+        kind: 'submission_verified',
+        accountId: op.accountId,
+        groupId: op.groupId,
+        topicEpoch: op.topicEpoch,
+        sessionGen: op.sessionGen,
+        jobId: op.jobId,
+        attemptSeq: op.attemptSeq,
+        createActionId: op.createActionId || '',
+        documentBinding: op.documentBinding,
+        formalThreadId,
+        userId
+      });
+    };
+
+    window.__museGroupEvidence = {
+      armCreation(spec) {
+        syncEpochState();
+        if (!spec || typeof spec !== 'object') return false;
+        const gs = window.__museGroupSession;
+        const accountId = String(spec.accountId || '').trim();
+        const groupId = String(spec.groupId || '').trim();
+        const createActionId = String(spec.createActionId || '').trim();
+        const documentBinding = String(spec.documentBinding || '').trim();
+        const topicEpoch = spec.topicEpoch;
+        const sessionGen = spec.sessionGen;
+        if (!accountId || !groupId || !createActionId || !documentBinding ||
+            !Number.isInteger(topicEpoch) || topicEpoch < 0 ||
+            !Number.isInteger(sessionGen) || sessionGen < 0) {
+          return false;
+        }
+        if (!gs || gs.blocked || !gs.binding || gs.binding !== documentBinding) return false;
+        if (window.__museAuthCheck && window.__museAuthCheck.status === 'invalid') return false;
+        if (window.__museInvalidatedThroughGen !== undefined && sessionGen <= window.__museInvalidatedThroughGen) return false;
+        if (retiredCreateIds.has(createActionId)) return false;
+        if (activeCreation && isOpLive(activeCreation) && !retiredCreateIds.has(activeCreation.createActionId)) {
+          if (activeCreation.createActionId === createActionId) return !activeCreation.mismatched;
+          return false;
+        }
+        if (inflightCreateCount > 0) return false;
+        activeCreation = {
+          accountId,
+          groupId,
+          topicEpoch,
+          sessionGen,
+          createActionId,
+          documentBinding,
+          epoch: gs.epoch,
+          beforeThreadId: String(spec.beforeThreadId || '').trim(),
+          reqBound: false,
+          resolved: false,
+          mismatched: false
+        };
+        return true;
+      },
+
+      retireCreation(createActionId) {
+        syncEpochState();
+        const clean = String(createActionId || '').trim();
+        if (!clean) return;
+        retiredCreateIds.add(clean);
+        if (retiredCreateIds.size > 128) {
+          const first = retiredCreateIds.values().next().value;
+          if (first) retiredCreateIds.delete(first);
+        }
+        if (activeCreation && activeCreation.createActionId === clean) {
+          activeCreation = null;
+        }
+      },
+
+      armSubmission(spec) {
+        syncEpochState();
+        if (!spec || typeof spec !== 'object') return false;
+        const gs = window.__museGroupSession;
+        const accountId = String(spec.accountId || '').trim();
+        const groupId = String(spec.groupId || '').trim();
+        const jobId = String(spec.jobId || '').trim();
+        const documentBinding = String(spec.documentBinding || '').trim();
+        const topicEpoch = spec.topicEpoch;
+        const sessionGen = spec.sessionGen;
+        const attemptSeq = spec.attemptSeq;
+        if (!accountId || !groupId || !jobId || !documentBinding ||
+            !Number.isInteger(topicEpoch) || topicEpoch < 0 ||
+            !Number.isInteger(sessionGen) || sessionGen < 0 ||
+            !Number.isInteger(attemptSeq) || attemptSeq < 0) {
+          return false;
+        }
+        if (!gs || gs.blocked || !gs.binding || gs.binding !== documentBinding) return false;
+        if (window.__museAuthCheck && window.__museAuthCheck.status === 'invalid') return false;
+        if (window.__museInvalidatedThroughGen !== undefined && sessionGen <= window.__museInvalidatedThroughGen) return false;
+        if (activeSubmission && isOpLive(activeSubmission) && !activeSubmission.resolved && !activeSubmission.mismatched) {
+          if (activeSubmission.jobId === jobId && activeSubmission.attemptSeq === attemptSeq) {
+            return true;
+          }
+          if (inflightSubmitCount > 0) {
+            emitSubmissionMismatch(activeSubmission);
+            return false;
+          }
+        }
+        activeSubmission = {
+          accountId,
+          groupId,
+          topicEpoch,
+          sessionGen,
+          jobId,
+          attemptSeq,
+          documentBinding,
+          epoch: gs.epoch,
+          expectedThreadId: String(spec.expectedThreadId || '').trim(),
+          createActionId: String(spec.createActionId || '').trim(),
+          baselineSet: new Set(Array.isArray(spec.baselineMessageIds) ? spec.baselineMessageIds.map((x) => String(x || '').trim()).filter(Boolean) : []),
+          reqBound: false,
+          resolved: false,
+          mismatched: false
+        };
+        return true;
+      }
+    };
+
+    const extractSyncBodyTexts = (rawBody) => {
+      const texts = [];
+      if (typeof rawBody === 'string') {
+        if (rawBody.length > 0 && rawBody.length <= 262144) texts.push(rawBody);
+      } else if (typeof FormData === 'function' && rawBody instanceof FormData) {
+        try {
+          for (const [, v] of rawBody.entries()) {
+            if (typeof v === 'string' && v.length > 0 && v.length <= 262144) {
+              const t = v.trim();
+              if (t[0] === '{' || t[0] === '[') texts.push(t);
+            }
+          }
+        } catch (_) {}
+      }
+      return texts;
+    };
+
+    const parseRequestEnvelope = (u, bodyTexts, baseSet) => {
+      const threadIds = [];
+      const userTurnIds = [];
+      const pathInfo = parseRouteSegment(u.pathname || '');
+      if (pathInfo.formalId) pushUnique(threadIds, pathInfo.formalId);
+      if (u.searchParams) {
+        for (const [k, v] of u.searchParams.entries()) {
+          const sv = String(v || '').trim();
+          if (!sv) continue;
+          if (THREAD_KEY_RE.test(k) && !isPlaceholder(sv)) pushUnique(threadIds, sv);
+          else if (USER_TURN_KEY_RE.test(k) && (!baseSet || !baseSet.has(sv))) pushUnique(userTurnIds, sv);
+        }
+      }
+      const allNodes = [];
+      for (const bt of bodyTexts) {
+        const frag = parseJsonFragments(bt);
+        for (const rt of frag.redirectThreadIds) pushUnique(threadIds, rt);
+        for (const n of frag.nodes) allNodes.push(n);
+      }
+      if (allNodes.length > 0) {
+        const env = inspectEnvelopeNodes(allNodes, { baseSet, isRequest: true, topLevelThreadResource: false });
+        for (const t of env.threadIds) pushUnique(threadIds, t);
+        for (const uid of env.userTurnIds) pushUnique(userTurnIds, uid);
+      }
+      return { threadIds, userTurnIds };
+    };
+
+    const finalizeCreationFromResponse = (op, method, reqPath, status, hdrs, bodyText) => {
+      if (!op || op.mismatched || op.resolved || retiredCreateIds.has(op.createActionId) || !isOpLive(op)) return;
+      if (status < 200 || status >= 300) return;
+
+      const threadIds = [];
+      let sawPlaceholderRedirect = false;
+      if (hdrs.xThreadId && !isPlaceholder(hdrs.xThreadId)) pushUnique(threadIds, hdrs.xThreadId);
+      for (const rh of [hdrs.xActionRedirect, hdrs.location]) {
+        if (!rh) continue;
+        const pr = parseRouteSegment(rh);
+        if (pr.formalId) pushUnique(threadIds, pr.formalId);
+        else if (pr.isPlaceholderRoute) sawPlaceholderRedirect = true;
+      }
+
+      const frag = parseJsonFragments(bodyText || '');
+      for (const rt of frag.redirectThreadIds) pushUnique(threadIds, rt);
+      if (frag.sawPlaceholderRedirect) sawPlaceholderRedirect = true;
+
+      const topLevelThreadResource = CREATE_API_PATH_RE.test(reqPath);
+      const env = inspectEnvelopeNodes(frag.nodes, {
+        baseSet: new Set(),
+        isRequest: false,
+        topLevelThreadResource
+      });
+      for (const t of env.threadIds) pushUnique(threadIds, t);
+
+      if (env.hasExistingHistory || threadIds.length > 1) {
+        emitCreationMismatch(op);
+        return;
+      }
+      if (threadIds.length === 1) {
+        const tid = threadIds[0];
+        if (op.beforeThreadId && tid === op.beforeThreadId) {
+          emitCreationMismatch(op);
+          return;
+        }
+        emitCreationVerified(op, 'direct_formal', tid);
+        return;
+      }
+      if (method === 'POST' && !env.sawErrorOnly && (sawPlaceholderRedirect || env.sawPlaceholderRoute || env.sawExplicitDraftId)) {
+        emitCreationVerified(op, 'dedicated_placeholder', '');
+      }
+    };
+
+    const evaluateSubmissionCandidate = (op, reqEnv, hdrs, accumulatedText, streamFinished) => {
+      if (!op || op.mismatched || op.resolved || !isOpLive(op)) return true;
+      if (reqEnv.threadIds.length > 1 || reqEnv.userTurnIds.length > 1) {
+        emitSubmissionMismatch(op);
+        return true;
+      }
+      if (op.expectedThreadId && reqEnv.threadIds.some((t) => t !== op.expectedThreadId)) {
+        emitSubmissionMismatch(op);
+        return true;
+      }
+
+      const respThreadIds = [];
+      const respUserIds = [];
+      if (hdrs.xThreadId && !isPlaceholder(hdrs.xThreadId)) pushUnique(respThreadIds, hdrs.xThreadId);
+      for (const rh of [hdrs.xActionRedirect, hdrs.location]) {
+        if (!rh) continue;
+        const pr = parseRouteSegment(rh);
+        if (pr.formalId) pushUnique(respThreadIds, pr.formalId);
+      }
+      if (hdrs.xUserMsgId && !op.baselineSet.has(hdrs.xUserMsgId)) pushUnique(respUserIds, hdrs.xUserMsgId);
+
+      const frag = parseJsonFragments(accumulatedText || '');
+      for (const rt of frag.redirectThreadIds) pushUnique(respThreadIds, rt);
+      const env = inspectEnvelopeNodes(frag.nodes, {
+        baseSet: op.baselineSet,
+        isRequest: false,
+        topLevelThreadResource: false
+      });
+      for (const t of env.threadIds) pushUnique(respThreadIds, t);
+      for (const uid of env.userTurnIds) pushUnique(respUserIds, uid);
+
+      if (respThreadIds.length > 1 || respUserIds.length > 1) {
+        emitSubmissionMismatch(op);
+        return true;
+      }
+      if (respThreadIds.length === 1 && reqEnv.threadIds.length === 1 && respThreadIds[0] !== reqEnv.threadIds[0]) {
+        emitSubmissionMismatch(op);
+        return true;
+      }
+      const finalTid = respThreadIds[0] || reqEnv.threadIds[0] || '';
+      if (op.expectedThreadId && finalTid && finalTid !== op.expectedThreadId) {
+        emitSubmissionMismatch(op);
+        return true;
+      }
+      if (env.sawErrorOnly && streamFinished) {
+        return true;
+      }
+      const acceptedByServer = Boolean(
+        respUserIds.length === 1 ||
+        (!env.sawErrorOnly && (env.sawProgressSignal || respThreadIds.length === 1 || streamFinished))
+      );
+      const finalUid = respUserIds[0] || (acceptedByServer && reqEnv.userTurnIds.length === 1 ? reqEnv.userTurnIds[0] : '');
+      if (finalTid && !isPlaceholder(finalTid) && finalUid && !op.baselineSet.has(finalUid)) {
+        // Wait for server response body/first chunk unless headers or response body already confirmed server progress.
+        if (respUserIds.length === 1 || env.sawProgressSignal || respThreadIds.length === 1 || streamFinished) {
+          emitSubmissionVerified(op, finalTid, finalUid);
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const classifyTransactionStart = (method, u, nextActionHdr, rscHdr) => {
+      syncEpochState();
+      if (!u || u.origin !== location.origin) return null;
+      const pathname = u.pathname || '/';
+      if (DENY_NON_CHAT_PATH_RE.test(pathname)) return null;
+      if (isKnownNonChatAction(nextActionHdr)) return null;
+
+      if (activeSubmission && isOpLive(activeSubmission) && !activeSubmission.mismatched && !activeSubmission.resolved) {
+        const isGraphql = /^\/(?:api\/)?graphql\/?$/i.test(pathname);
+        const isPageRoute = /^\/(?:(?:thread|c|chat|s)(?:\/[^/?#]+)?\/?)?$/i.test(pathname);
+        const qualifiesSubmit = method === 'POST' && SUBMIT_API_PATH_RE.test(pathname) && (!isPageRoute || Boolean(nextActionHdr) || isGraphql);
+        if (qualifiesSubmit) {
+          if (activeSubmission.reqBound) {
+            emitSubmissionMismatch(activeSubmission);
+            return null;
+          }
+          activeSubmission.reqBound = true;
+          inflightSubmitCount++;
+          return { role: 'submit', op: activeSubmission, epoch: activeSubmission.epoch };
+        }
+      }
+
+      if (activeCreation && isOpLive(activeCreation) && !retiredCreateIds.has(activeCreation.createActionId) &&
+          !activeCreation.mismatched && !activeCreation.resolved) {
+        const pathSeg = parseRouteSegment(pathname);
+        const isCreateApi = CREATE_API_PATH_RE.test(pathname) && !pathSeg.formalId;
+        const isGraphql = /^\/(?:api\/)?graphql\/?$/i.test(pathname);
+        const isServerAction = Boolean(nextActionHdr) && (
+          !pathSeg.formalId ||
+          (activeCreation.beforeThreadId && pathSeg.formalId === activeCreation.beforeThreadId) ||
+          pathname === (location.pathname || '/')
+        );
+        if (method === 'POST' && (isCreateApi || isGraphql || isServerAction)) {
+          if (activeCreation.reqBound) {
+            emitCreationMismatch(activeCreation);
+            return null;
+          }
+          activeCreation.reqBound = true;
+          inflightCreateCount++;
+          return { role: 'create_post', op: activeCreation, epoch: activeCreation.epoch };
+        } else if (method === 'GET' && Boolean(rscHdr) && PLACEHOLDER_ROUTE_PATH_RE.test(pathname)) {
+          return { role: 'create_rsc_get', op: activeCreation, epoch: activeCreation.epoch };
+        }
+      }
+      return null;
+    };
+
+    if (typeof window.fetch === 'function') {
+      const prevFetch = window.fetch;
+      window.fetch = function(input, init) {
+        let method = 'GET', rawUrl = '';
+        try {
+          rawUrl = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '');
+          method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+        } catch (_) {}
+        let u = null;
+        try { u = new URL(rawUrl || '', location.origin); } catch (_) {}
+        const nextActionHdr = u ? readReqHeader(input, init, 'next-action') : '';
+        const rscHdr = u ? readReqHeader(input, init, 'rsc') : '';
+        const tx = u ? classifyTransactionStart(method, u, nextActionHdr, rscHdr) : null;
+        if (!tx) {
+          return prevFetch.apply(this, arguments);
+        }
+
+        const hasInitBody = Boolean(init && init.body !== undefined && init.body !== null);
+        const bodyTexts = hasInitBody ? extractSyncBodyTexts(init.body) : [];
+        let reqBodyPromise = Promise.resolve(bodyTexts);
+        if (!hasInitBody && typeof Request === 'function' && input instanceof Request && typeof input.clone === 'function') {
+          try {
+            reqBodyPromise = input.clone().text().then(
+              (t) => (typeof t === 'string' && t.length > 0 && t.length <= 262144 ? [t] : []),
+              () => []
+            );
+          } catch (_) {}
+        }
+
+        let released = false;
+        const releaseInflight = () => {
+          if (released) return;
+          released = true;
+          if (tx.epoch !== trackedEpoch) return;
+          if (tx.role === 'submit' && inflightSubmitCount > 0) inflightSubmitCount--;
+          else if (tx.role === 'create_post' && inflightCreateCount > 0) inflightCreateCount--;
+        };
+
+        let p;
+        try {
+          p = prevFetch.apply(this, arguments);
+        } catch (err) {
+          releaseInflight();
+          throw err;
+        }
+
+        p.then(async (res) => {
+          try {
+            if (!res || !res.headers || !isOpLive(tx.op)) return;
+            const status = res.status || 0;
+            if (status < 200 || status >= 300) return;
+            const hdrs = readRespHeaders((k) => res.headers.get(k));
+            const resolvedReqTexts = await reqBodyPromise;
+
+            if (tx.role === 'create_post' || tx.role === 'create_rsc_get') {
+              if (!res.clone) {
+                finalizeCreationFromResponse(tx.op, method, u.pathname || '/', status, hdrs, '');
+                return;
+              }
+              const txt = await res.clone().text().catch(() => '');
+              finalizeCreationFromResponse(tx.op, method, u.pathname || '/', status, hdrs, txt);
+              return;
+            }
+
+            if (tx.role === 'submit') {
+              const reqEnv = parseRequestEnvelope(u, resolvedReqTexts, tx.op.baselineSet);
+              const isStreaming = hdrs.contentType.includes('event-stream') ||
+                hdrs.contentType.includes('ndjson') ||
+                hdrs.contentType.includes('jsonl') ||
+                hdrs.contentType.includes('x-component');
+              if (!res.clone) {
+                evaluateSubmissionCandidate(tx.op, reqEnv, hdrs, '', true);
+                return;
+              }
+              const cloned = res.clone();
+              if (isStreaming && cloned.body && typeof cloned.body.getReader === 'function') {
+                const reader = cloned.body.getReader();
+                const dec = new TextDecoder();
+                let acc = '';
+                let chunks = 0;
+                try {
+                  while (chunks < 24 && acc.length < 65536) {
+                    const { value, done } = await reader.read();
+                    if (done) {
+                      acc += dec.decode();
+                      evaluateSubmissionCandidate(tx.op, reqEnv, hdrs, acc, true);
+                      break;
+                    }
+                    chunks++;
+                    acc += dec.decode(value, { stream: true });
+                    if (acc.includes('\n') && evaluateSubmissionCandidate(tx.op, reqEnv, hdrs, acc, false)) {
+                      break;
+                    }
+                  }
+                } catch (_) {
+                } finally {
+                  try { await reader.cancel(); } catch (_) {}
+                }
+              } else {
+                const txt = await cloned.text().catch(() => '');
+                evaluateSubmissionCandidate(tx.op, reqEnv, hdrs, txt, true);
+              }
+            }
+          } catch (_) {
+          } finally {
+            releaseInflight();
+          }
+        }, () => {
+          releaseInflight();
+        });
+        return p;
+      };
+    }
+
+    if (typeof window.XMLHttpRequest === 'function') {
+      const xp = window.XMLHttpRequest.prototype;
+      const origOpen = xp.open;
+      const origSetHeader = xp.setRequestHeader;
+      const origSend = xp.send;
+      xp.open = function(method, url) {
+        try {
+          this.__museEvMeta = { method: String(method || 'GET').toUpperCase(), url: String(url || ''), headers: {} };
+        } catch (_) {}
+        return origOpen.apply(this, arguments);
+      };
+      xp.setRequestHeader = function(name, value) {
+        try {
+          if (this.__museEvMeta && name) this.__museEvMeta.headers[String(name).toLowerCase()] = String(value || '');
+        } catch (_) {}
+        return origSetHeader.apply(this, arguments);
+      };
+      xp.send = function(body) {
+        let tx = null;
+        let u = null;
+        let bodyTexts = [];
+        try {
+          const meta = this.__museEvMeta;
+          if (meta && meta.url) {
+            u = new URL(meta.url, location.origin);
+            tx = classifyTransactionStart(
+              meta.method,
+              u,
+              meta.headers['next-action'] || '',
+              meta.headers['rsc'] || ''
+            );
+            if (tx) bodyTexts = extractSyncBodyTexts(body);
+          }
+        } catch (_) { tx = null; }
+        if (tx && u) {
+          let released = false;
+          const release = () => {
+            if (released) return;
+            released = true;
+            if (tx.epoch !== trackedEpoch) return;
+            if (tx.role === 'submit' && inflightSubmitCount > 0) inflightSubmitCount--;
+            else if (tx.role === 'create_post' && inflightCreateCount > 0) inflightCreateCount--;
+          };
+          this.addEventListener('loadend', () => {
+            try {
+              const status = this.status || 0;
+              if (status >= 200 && status < 300 && isOpLive(tx.op)) {
+                const hdrs = readRespHeaders((k) => this.getResponseHeader(k));
+                const txt = typeof this.responseText === 'string' ? this.responseText : '';
+                if (tx.role === 'create_post' || tx.role === 'create_rsc_get') {
+                  finalizeCreationFromResponse(tx.op, this.__museEvMeta.method, u.pathname || '/', status, hdrs, txt);
+                } else if (tx.role === 'submit') {
+                  const reqEnv = parseRequestEnvelope(u, bodyTexts, tx.op.baselineSet);
+                  evaluateSubmissionCandidate(tx.op, reqEnv, hdrs, txt, true);
+                }
+              }
+            } catch (_) {
+            } finally {
+              release();
+            }
+          }, { once: true });
+        }
+        return origSend.apply(this, arguments);
+      };
+    }
+  })();
+  """#
+
   // Passive stream tracker injected ONLY into dedicated .group WebViews when
   // MUSE_SWITCHER_POC_STOP_MODE=abort_stream. Never sets an ambient action mode,
   // never stamps requests by time window, and never matches prompt text or
@@ -197,13 +1116,13 @@ enum MuseScripts {
       const s = String(v || '');
       const m1 = s.match(/^\/(?:thread|c|chat|s)\/([^/?#]+)\/?$/i);
       if (m1 && !isPlaceholder(m1[1])) return m1[1];
-      const m2 = s.match(/^\/api\/(?:conversations|threads|chats)\/([^/?#]+)/i);
+      const m2 = s.match(/^\/api\/(?:v\d+\/)?(?:side[-_]?chats?|conversations|threads|chats)\/([^/?#]+)/i);
       if (m2 && !isPlaceholder(m2[1])) return m2[1];
       return '';
     };
-    const ALLOW_GEN_PATH_RE = /^(?:\/api\/(?:chat|messages|responses|completions)(?:\/|$)|\/api\/(?:conversations|threads|chats)\/[^/?#]+(?:\/(?:chat|messages|stream|completions|runs|turns))?\/?$|\/(?:thread|c|chat|s)\/[^/?#]+\/?$)/i;
+    const ALLOW_GEN_PATH_RE = /^(?:\/api\/(?:v\d+\/)?(?:chat|messages|responses|completions)(?:\/|$)|\/api\/(?:v\d+\/)?(?:side[-_]?chats?|conversations|threads|chats)\/[^/?#]+(?:\/(?:chat|messages|stream|completions|runs|turns))?\/?$|\/(?:thread|c|chat|s)\/[^/?#]+\/?$)/i;
     const DENY_SUBPATH_RE = /\/(?:preferences?|settings?|rename|title|pin|archive|delete|feedback|rating|reaction|share|export|upload|files?|media|attachments?|auth|client-version|falco|marketing|logout|metaconfig)(?:\/|$)/i;
-    const THREAD_KEY_RE = /^(?:thread_?id|conversation_?id|chat_?id)$/i;
+    const THREAD_KEY_RE = /^(?:thread_?id|conversation_?id|chat_?id|side_?chat_?id)$/i;
     const USER_TURN_KEY_RE = /^(?:user_?message_?id|turn_?id|prompt_?id|request_?message_?id)$/i;
     const ASST_TURN_KEY_RE = /^(?:assistant_?message_?id|response_?message_?id|reply_?id)$/i;
     const SINGLE_MSG_OBJ_KEY_RE = /^(?:message|input_?message|new_?message|user_?message)$/i;
@@ -232,10 +1151,13 @@ enum MuseScripts {
       if (!rawBody) return { threadIds: [], userTurnIds: [], assistantTurnIds: [] };
       if (rawBody.length > 262144) return null;
       const trimmed = rawBody.trim();
-      if (!trimmed || trimmed[0] !== '{') return null;
-      let parsed;
-      try { parsed = JSON.parse(trimmed); } catch (_) { return null; }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null;
+      let rawParsed;
+      try { rawParsed = JSON.parse(trimmed); } catch (_) { return null; }
+      const roots = Array.isArray(rawParsed)
+        ? rawParsed.filter((x) => x && typeof x === 'object' && !Array.isArray(x)).slice(0, 4)
+        : (rawParsed && typeof rawParsed === 'object' ? [rawParsed] : []);
+      if (roots.length === 0) return null;
 
       const threadIds = [];
       const userTurnIds = [];
@@ -269,22 +1191,24 @@ enum MuseScripts {
           }
         }
       };
-      walkEnvelope(parsed, 0);
+      for (const parsed of roots) {
+        walkEnvelope(parsed, 0);
 
-      if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
-        const last = parsed.messages[parsed.messages.length - 1];
-        const lastId = readMsgId(last);
-        const lastRole = readMsgRole(last);
-        if (lastRole === 'assistant') {
-          if (lastId) pushUnique(assistantTurnIds, lastId);
-          if (parsed.messages.length >= 2) {
-            const prev = parsed.messages[parsed.messages.length - 2];
-            const prevId = readMsgId(prev);
-            const prevRole = readMsgRole(prev);
-            if (prevId && (!prevRole || prevRole === 'user')) pushUnique(userTurnIds, prevId);
+        if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
+          const last = parsed.messages[parsed.messages.length - 1];
+          const lastId = readMsgId(last);
+          const lastRole = readMsgRole(last);
+          if (lastRole === 'assistant') {
+            if (lastId) pushUnique(assistantTurnIds, lastId);
+            if (parsed.messages.length >= 2) {
+              const prev = parsed.messages[parsed.messages.length - 2];
+              const prevId = readMsgId(prev);
+              const prevRole = readMsgRole(prev);
+              if (prevId && (!prevRole || prevRole === 'user')) pushUnique(userTurnIds, prevId);
+            }
+          } else if (!lastRole || lastRole === 'user') {
+            if (lastId) pushUnique(userTurnIds, lastId);
           }
-        } else if (!lastRole || lastRole === 'user') {
-          if (lastId) pushUnique(userTurnIds, lastId);
         }
       }
 
@@ -2540,12 +3464,29 @@ enum MuseScripts {
 """#.replacingOccurrences(of: "__PAYLOAD__", with: payloadJson)
   }
 
-  static func buildGroupNewThreadClickJs(adapter: SiteAdapterConfig) -> String {
-    let payloadJson = "{\"adapter\":\(jsonString(adapter))}"
+  static func buildGroupNewThreadClickJs(
+    adapter: SiteAdapterConfig,
+    createAccountId: String = "",
+    createGroupId: String = "",
+    createTopicEpoch: Int = 0,
+    createSessionGen: Int = 0,
+    createActionId: String = "",
+    createDocumentBinding: String = "",
+    beforeThreadId: String = ""
+  ) -> String {
+    let createSpecJson: String
+    if !createActionId.isEmpty && !createAccountId.isEmpty && !createDocumentBinding.isEmpty {
+      createSpecJson = "{\"accountId\":\(jsonString(createAccountId)),\"groupId\":\(jsonString(createGroupId)),\"topicEpoch\":\(createTopicEpoch),\"sessionGen\":\(createSessionGen),\"createActionId\":\(jsonString(createActionId)),\"documentBinding\":\(jsonString(createDocumentBinding)),\"beforeThreadId\":\(jsonString(beforeThreadId))}"
+    } else {
+      createSpecJson = "null"
+    }
+    let payloadJson = "{\"adapter\":\(jsonString(adapter)),\"createSpec\":\(createSpecJson)}"
     return #"""
     (() => {
       try {
-        const adapter = (__PAYLOAD__).adapter;
+        const __payload = __PAYLOAD__;
+        const adapter = __payload.adapter;
+        const createSpec = __payload.createSpec || null;
         const beforeUrl = location.href;
         const clean = (v) => String(v || '').replace(/\s+/g, ' ').trim();
         const isVis = (el, minW = 14, minH = 14) => {
@@ -2612,6 +3553,12 @@ enum MuseScripts {
           }
           return JSON.stringify({ ok: true, clicked: false, beforeUrl, visibleButtonLabels, error: '未找到新对话入口' });
         }
+        if (createSpec && createSpec.createActionId && window.__museGroupEvidence &&
+            typeof window.__museGroupEvidence.armCreation === 'function') {
+          if (window.__museGroupEvidence.armCreation(createSpec) === false) {
+            return JSON.stringify({ ok: false, clicked: false, beforeUrl, error: '当前页面已存在未决创建或会话来源已变化' });
+          }
+        }
         const label = labelOf(target) || ariaOf(target);
         const rect = target.getBoundingClientRect();
         const clientX = rect.width > 0 ? Math.round(rect.left + rect.width / 2) : 1;
@@ -2660,8 +3607,14 @@ enum MuseScripts {
 """#.replacingOccurrences(of: "__PAYLOAD__", with: payloadJson)
   }
 
-  static func buildGroupSendJs(adapter: SiteAdapterConfig, jobId: String, promptText: String, attachments: [GroupChatAttachment] = [], recoverOnly: Bool = false, recoverLastText: String = "", strictGuard: Bool = false, expectedPath: String = "", sessionGen: Int = 0, baselineMessageIdsOverride: [String]? = nil, expectedBaselineRows: [[String: String]]? = nil, confirmedNewThreadPath: String = "", priorRowId: String = "", priorRowRole: String = "", requiredBaselineIds: [String] = [], recoverPinnedUserId: String = "", recoverFirstAssistantId: String = "", recoverTailRowId: String = "", recoverTailRowRole: String = "", recoverAssistantIds: [String] = []) -> String {
-    let payloadJson = "{\"adapter\":\(jsonString(adapter)),\"jobId\":\(jsonString(jobId)),\"promptText\":\(jsonString(promptText)),\"attachments\":\(jsonString(attachments)),\"recoverOnly\":\(recoverOnly ? "true" : "false"),\"recoverLastText\":\(jsonString(recoverLastText)),\"strictGuard\":\(strictGuard ? "true" : "false"),\"expectedPath\":\(jsonString(expectedPath)),\"sessionGen\":\(sessionGen),\"baselineMessageIdsOverride\":\(baselineMessageIdsOverride.map { jsonString($0) } ?? "null"),\"expectedBaselineRows\":\(expectedBaselineRows.map { jsonString($0) } ?? "null"),\"confirmedNewThreadPath\":\(jsonString(confirmedNewThreadPath)),\"priorRow\":{\"id\":\(jsonString(priorRowId)),\"role\":\(jsonString(priorRowRole))},\"requiredBaselineIds\":\(jsonString(requiredBaselineIds)),\"recoverTurn\":{\"userId\":\(jsonString(recoverPinnedUserId)),\"firstAssistantId\":\(jsonString(recoverFirstAssistantId)),\"tailId\":\(jsonString(recoverTailRowId)),\"tailRole\":\(jsonString(recoverTailRowRole)),\"assistantIds\":\(jsonString(recoverAssistantIds))}}"
+  static func buildGroupSendJs(adapter: SiteAdapterConfig, jobId: String, promptText: String, attachments: [GroupChatAttachment] = [], recoverOnly: Bool = false, recoverLastText: String = "", strictGuard: Bool = false, expectedPath: String = "", sessionGen: Int = 0, baselineMessageIdsOverride: [String]? = nil, expectedBaselineRows: [[String: String]]? = nil, confirmedNewThreadPath: String = "", priorRowId: String = "", priorRowRole: String = "", requiredBaselineIds: [String] = [], recoverPinnedUserId: String = "", recoverFirstAssistantId: String = "", recoverTailRowId: String = "", recoverTailRowRole: String = "", recoverAssistantIds: [String] = [], submitAccountId: String = "", submitGroupId: String = "", submitTopicEpoch: Int = 0, submitAttemptSeq: Int = 0, submitDocumentBinding: String = "", submitExpectedThreadId: String = "", submitCreateActionId: String = "") -> String {
+    let submitSpecJson: String
+    if strictGuard && !recoverOnly && !submitAccountId.isEmpty && !submitDocumentBinding.isEmpty {
+      submitSpecJson = "{\"accountId\":\(jsonString(submitAccountId)),\"groupId\":\(jsonString(submitGroupId)),\"topicEpoch\":\(submitTopicEpoch),\"sessionGen\":\(sessionGen),\"jobId\":\(jsonString(jobId)),\"attemptSeq\":\(submitAttemptSeq),\"documentBinding\":\(jsonString(submitDocumentBinding)),\"expectedThreadId\":\(jsonString(submitExpectedThreadId)),\"createActionId\":\(jsonString(submitCreateActionId))}"
+    } else {
+      submitSpecJson = "null"
+    }
+    let payloadJson = "{\"adapter\":\(jsonString(adapter)),\"jobId\":\(jsonString(jobId)),\"promptText\":\(jsonString(promptText)),\"attachments\":\(jsonString(attachments)),\"recoverOnly\":\(recoverOnly ? "true" : "false"),\"recoverLastText\":\(jsonString(recoverLastText)),\"strictGuard\":\(strictGuard ? "true" : "false"),\"expectedPath\":\(jsonString(expectedPath)),\"sessionGen\":\(sessionGen),\"baselineMessageIdsOverride\":\(baselineMessageIdsOverride.map { jsonString($0) } ?? "null"),\"expectedBaselineRows\":\(expectedBaselineRows.map { jsonString($0) } ?? "null"),\"confirmedNewThreadPath\":\(jsonString(confirmedNewThreadPath)),\"priorRow\":{\"id\":\(jsonString(priorRowId)),\"role\":\(jsonString(priorRowRole))},\"requiredBaselineIds\":\(jsonString(requiredBaselineIds)),\"recoverTurn\":{\"userId\":\(jsonString(recoverPinnedUserId)),\"firstAssistantId\":\(jsonString(recoverFirstAssistantId)),\"tailId\":\(jsonString(recoverTailRowId)),\"tailRole\":\(jsonString(recoverTailRowRole)),\"assistantIds\":\(jsonString(recoverAssistantIds))},\"submitSpec\":\(submitSpecJson)}"
     return #"""
     (() => {
       let mayHaveTouchedPage = false;
@@ -2973,7 +3926,7 @@ enum MuseScripts {
             for (const el of getSearchRoot().querySelectorAll(sel)) {
               if (strictGuard && !recoverOnly) baselineTailEl = el;
               const id = (el.getAttribute('data-message-id') || '').trim();
-              const role = (el.getAttribute('data-message-role') || '').trim().toLowerCase();
+              const role = (el.getAttribute('data-message-role') || el.getAttribute('data-message-author-role') || '').trim().toLowerCase();
               baselineMessageRows.push({ id, role });
               if (!id) continue;
               if (seen.has(id)) { baselineHasDuplicateIds = true; continue; }
@@ -3126,7 +4079,7 @@ enum MuseScripts {
             const uPos = rows.findIndex((el) => (el.getAttribute('data-message-id') || '').trim() === recUserId);
             if (uPos < 0) {
               const hasOtherPostBaseUser = rows.slice(prevBasePos + 1).some(
-                (el) => (el.getAttribute('data-message-role') || '').trim().toLowerCase() === 'user'
+                (el) => (el.getAttribute('data-message-role') || el.getAttribute('data-message-author-role') || '').trim().toLowerCase() === 'user'
               );
               return failRecover(hasOtherPostBaseUser ? 'recover_id_mismatch' : 'recover_hydrating', '本轮已确认用户行尚未渲染');
             }
@@ -3141,7 +4094,7 @@ enum MuseScripts {
               }
             }
             const uEl = rows[uPos];
-            const uRole = (uEl.getAttribute('data-message-role') || '').trim().toLowerCase();
+            const uRole = (uEl.getAttribute('data-message-role') || uEl.getAttribute('data-message-author-role') || '').trim().toLowerCase();
             const uId = (uEl.getAttribute('data-message-id') || '').trim();
             if (uRole !== 'user' || uId !== recUserId) {
               return failRecover('recover_id_mismatch', '重载后用户行 ID 或角色不匹配');
@@ -3149,7 +4102,7 @@ enum MuseScripts {
             const turnAsst = [];
             for (let k = uPos + 1; k < rows.length; k++) {
               const el = rows[k];
-              const rRole = (el.getAttribute('data-message-role') || '').trim().toLowerCase();
+              const rRole = (el.getAttribute('data-message-role') || el.getAttribute('data-message-author-role') || '').trim().toLowerCase();
               const rId = (el.getAttribute('data-message-id') || '').trim();
               if (rRole === 'user') break;
               if (rRole !== 'assistant' || !rId || baseOverride.includes(rId) || rId === recUserId) {
@@ -3298,12 +4251,12 @@ enum MuseScripts {
             const domRows = Array.from(getSearchRoot().querySelectorAll('[data-message-id], [data-message-role]'));
             const reqUserId = requiredBaselineIds[0];
             const reqUserPos = domRows.findIndex((el) => (el.getAttribute('data-message-id') || '').trim() === reqUserId);
-            if (reqUserPos < 0 || (domRows[reqUserPos].getAttribute('data-message-role') || '').trim().toLowerCase() !== 'user') {
+            if (reqUserPos < 0 || (domRows[reqUserPos].getAttribute('data-message-role') || domRows[reqUserPos].getAttribute('data-message-author-role') || '').trim().toLowerCase() !== 'user') {
               baselineOrderOk = false;
             } else {
               const reqTurnAsstIds = [];
               for (let k = reqUserPos + 1; k < domRows.length; k++) {
-                const rRole = (domRows[k].getAttribute('data-message-role') || '').trim().toLowerCase();
+                const rRole = (domRows[k].getAttribute('data-message-role') || domRows[k].getAttribute('data-message-author-role') || '').trim().toLowerCase();
                 const rId = (domRows[k].getAttribute('data-message-id') || '').trim();
                 if (rRole === 'user') break;
                 if (rRole !== 'assistant' || !rId || rId === reqUserId) {
@@ -3333,7 +4286,7 @@ enum MuseScripts {
             return JSON.stringify({ ok: false, status: 'retry_soon', error: '上次已确认消息边界尚未完整进入连续基线，等待历史到齐后再发送' });
           }
         }
-        if (strictGuard && __args.priorRow && __args.priorRow.id && (!baselineMessageIds.includes(__args.priorRow.id) || (__args.priorRow.role && !Array.from(getSearchRoot().querySelectorAll('[data-message-id], [data-message-role]')).some(el => (el.getAttribute('data-message-id') || '').trim() === __args.priorRow.id && (el.getAttribute('data-message-role') || '').toLowerCase() === __args.priorRow.role)))) {
+        if (strictGuard && __args.priorRow && __args.priorRow.id && (!baselineMessageIds.includes(__args.priorRow.id) || (__args.priorRow.role && !Array.from(getSearchRoot().querySelectorAll('[data-message-id], [data-message-role]')).some(el => (el.getAttribute('data-message-id') || '').trim() === __args.priorRow.id && (el.getAttribute('data-message-role') || el.getAttribute('data-message-author-role') || '').toLowerCase() === __args.priorRow.role)))) {
           try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
           delete window.__museGroupJobs[jobId];
           return JSON.stringify({ ok: false, status: 'retry_soon', error: '上次已确认尾行尚未出现，等待历史到齐后再发送' });
@@ -3477,8 +4430,19 @@ enum MuseScripts {
         };
         let submitClicked = false;
         const markJobSubmitted = () => {
+          if (strictGuard && __args.submitSpec && window.__museGroupEvidence &&
+              typeof window.__museGroupEvidence.armSubmission === 'function') {
+            const specWithBase = Object.assign({}, __args.submitSpec, {
+              baselineMessageIds: Array.isArray(jobRec.baselineMessageIds) ? jobRec.baselineMessageIds.slice() : []
+            });
+            if (window.__museGroupEvidence.armSubmission(specWithBase) === false) {
+              jobRec.cancelled = true;
+              return false;
+            }
+          }
           submitClicked = true;
           jobRec.submitted = true;
+          return true;
         };
         const trySubmit = (attempt) => {
           try {
@@ -3488,7 +4452,7 @@ enum MuseScripts {
               if (submitBlockedReason()) { jobRec.cancelled = true; return; }
             }
             if (adapter.preferEnterSubmit && attempt === 0) {
-              markJobSubmitted();
+              if (!markJobSubmitted()) return;
               dispatchEnter();
               if (strictGuard) return;
               setTimeout(() => {
@@ -3505,7 +4469,7 @@ enum MuseScripts {
             }
             const sendBtn = findSendBtn(attempt >= 8);
             if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') {
-              markJobSubmitted();
+              if (!markJobSubmitted()) return;
               composer.focus();
               clickSendButton(sendBtn);
               if (strictGuard) return;
@@ -3522,7 +4486,7 @@ enum MuseScripts {
             }
             if (attempt < 40) { setTimeout(() => trySubmit(attempt + 1), 100); return; }
             if (strictGuard && submitBlockedReason()) { jobRec.cancelled = true; return; }
-            markJobSubmitted();
+            if (!markJobSubmitted()) return;
             dispatchEnter();
           } catch (_) {}
         };
@@ -3637,7 +4601,7 @@ enum MuseScripts {
           }
           rows.push({
             id,
-            role: (el.getAttribute('data-message-role') || '').trim().toLowerCase(),
+            role: (el.getAttribute('data-message-role') || el.getAttribute('data-message-author-role') || '').trim().toLowerCase(),
             el
           });
         }
@@ -3860,7 +4824,7 @@ enum MuseScripts {
             if (!jobValid) return { state: 'unavailable', tail: null };
             const rows = Array.from(document.querySelectorAll(rowSelector));
             const id = el => el.getAttribute('data-message-id');
-            const role = el => el.getAttribute('data-message-role');
+            const role = el => (el.getAttribute('data-message-role') || el.getAttribute('data-message-author-role') || '').trim().toLowerCase();
             const ids = rows.map(id).filter(Boolean);
             if (new Set(ids).size !== ids.length) return { state: 'ambiguous', tail: null };
             const base = job.baselineMessageIds;
@@ -4968,7 +5932,7 @@ enum MuseScripts {
             const id = el.getAttribute('data-message-id');
             if (id && seen.has(id)) return null;
             if (id) seen.add(id);
-            messageRows.push({ id, role: (el.getAttribute('data-message-role') || '').toLowerCase(), el });
+            messageRows.push({ id, role: (el.getAttribute('data-message-role') || el.getAttribute('data-message-author-role') || '').toLowerCase(), el });
           }
           const base = job.baselineMessageIds;
           if (!Array.isArray(base)) return null;

@@ -2034,6 +2034,251 @@ enum GroupSessionTests {
       }
     }
 
+    run("LiveSiteEvidenceBook: unrecorded .unknown, verified direct/placeholder ingestion, and monotonic conflict latching") {
+      final class DummyView {}
+      let view = DummyView()
+      var session = GroupSession()
+      let doc1 = UUID()
+      let doc2 = UUID()
+      let src1 = session.source(view: view, document: doc1)
+      let src2 = session.source(view: view, document: doc2)
+      let liveBook = GroupSession.LiveSiteEvidenceBook()
+      let provider = liveBook.provider
+
+      let createOp1 = GroupSession.CreateOperationKey(
+        accountId: "acc_live",
+        groupId: "g_live",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        createActionId: "act_direct_1",
+        source: src1
+      )
+      let submitOp1 = GroupSession.SubmitOperationKey(
+        accountId: "acc_live",
+        groupId: "g_live",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        jobId: "job_live_1",
+        attemptSeq: 0
+      )
+
+      // 1. Unrecorded queries MUST return `.unknown`:
+      try check(provider.readCreation(GroupSession.CreationEvidenceQuery(
+        operation: createOp1,
+        currentSource: src1,
+        currentPathname: "/thread/side_live_1",
+        candidateFormalThreadId: "side_live_1"
+      )) == .unknown)
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: submitOp1,
+        expectedFormalThreadId: "side_live_1",
+        expectedCreateActionId: nil
+      )) == .unknown)
+
+      // 2. Reject wrong accountId, wrong documentBinding, or stale sessionGen:
+      try check(!liveBook.ingestPageMessage(
+        [
+          "kind": "creation_verified",
+          "accountId": "wrong_acc",
+          "groupId": "g_live",
+          "topicEpoch": 0,
+          "sessionGen": session.generation,
+          "createActionId": "act_direct_1",
+          "documentBinding": doc1.uuidString,
+          "targetKind": "direct_formal",
+          "formalThreadId": "side_live_1"
+        ],
+        accountId: "acc_live",
+        currentGeneration: session.generation,
+        verifiedSource: src1,
+        expectedDocumentBinding: doc1.uuidString
+      ))
+      try check(!liveBook.ingestPageMessage(
+        [
+          "kind": "creation_verified",
+          "accountId": "acc_live",
+          "groupId": "g_live",
+          "topicEpoch": 0,
+          "sessionGen": session.generation,
+          "createActionId": "act_direct_1",
+          "documentBinding": doc2.uuidString,
+          "targetKind": "direct_formal",
+          "formalThreadId": "side_live_1"
+        ],
+        accountId: "acc_live",
+        currentGeneration: session.generation,
+        verifiedSource: src1,
+        expectedDocumentBinding: doc1.uuidString
+      ))
+
+      // 3. Valid direct formal creation + idempotent duplicate:
+      try check(liveBook.ingestPageMessage(
+        [
+          "kind": "creation_verified",
+          "accountId": "acc_live",
+          "groupId": "g_live",
+          "topicEpoch": 0,
+          "sessionGen": session.generation,
+          "createActionId": "act_direct_1",
+          "documentBinding": doc1.uuidString,
+          "targetKind": "direct_formal",
+          "formalThreadId": "side_live_1"
+        ],
+        accountId: "acc_live",
+        currentGeneration: session.generation,
+        verifiedSource: src1,
+        expectedDocumentBinding: doc1.uuidString
+      ))
+      try check(provider.readCreation(GroupSession.CreationEvidenceQuery(
+        operation: createOp1,
+        currentSource: src1,
+        currentPathname: "/thread/side_live_1",
+        candidateFormalThreadId: "side_live_1"
+      )) == .verified(operation: createOp1, target: .directFormalThread("side_live_1")))
+      // Querying from rotated document `src2` must return `.mismatch`:
+      try check(provider.readCreation(GroupSession.CreationEvidenceQuery(
+        operation: createOp1,
+        currentSource: src2,
+        currentPathname: "/thread/side_live_1",
+        candidateFormalThreadId: "side_live_1"
+      )) == .mismatch)
+
+      // Conflicting second creation receipt for same `act_direct_1` monotonically latches `.mismatch`:
+      try check(!liveBook.ingestPageMessage(
+        [
+          "kind": "creation_verified",
+          "accountId": "acc_live",
+          "groupId": "g_live",
+          "topicEpoch": 0,
+          "sessionGen": session.generation,
+          "createActionId": "act_direct_1",
+          "documentBinding": doc1.uuidString,
+          "targetKind": "direct_formal",
+          "formalThreadId": "side_live_conflict"
+        ],
+        accountId: "acc_live",
+        currentGeneration: session.generation,
+        verifiedSource: src1,
+        expectedDocumentBinding: doc1.uuidString
+      ))
+      try check(provider.readCreation(GroupSession.CreationEvidenceQuery(
+        operation: createOp1,
+        currentSource: src1,
+        currentPathname: "/thread/side_live_1",
+        candidateFormalThreadId: "side_live_1"
+      )) == .mismatch)
+
+      // 4. Dedicated placeholder creation + first-send submission promotion:
+      let phOp = GroupSession.CreateOperationKey(
+        accountId: "acc_live",
+        groupId: "g_live",
+        topicEpoch: 1,
+        sessionGen: session.generation,
+        createActionId: "act_ph_1",
+        source: src1
+      )
+      try check(liveBook.ingestPageMessage(
+        [
+          "kind": "creation_verified",
+          "accountId": "acc_live",
+          "groupId": "g_live",
+          "topicEpoch": 1,
+          "sessionGen": session.generation,
+          "createActionId": "act_ph_1",
+          "documentBinding": doc1.uuidString,
+          "targetKind": "dedicated_placeholder",
+          "formalThreadId": ""
+        ],
+        accountId: "acc_live",
+        currentGeneration: session.generation,
+        verifiedSource: src1,
+        expectedDocumentBinding: doc1.uuidString
+      ))
+      try check(provider.readCreation(GroupSession.CreationEvidenceQuery(
+        operation: phOp,
+        currentSource: src1,
+        currentPathname: "/thread/new",
+        candidateFormalThreadId: nil
+      )) == .verified(operation: phOp, target: .dedicatedPlaceholder))
+
+      let phSubmitOp = GroupSession.SubmitOperationKey(
+        accountId: "acc_live",
+        groupId: "g_live",
+        topicEpoch: 1,
+        sessionGen: session.generation,
+        jobId: "job_ph_1",
+        attemptSeq: 0
+      )
+      try check(liveBook.ingestPageMessage(
+        [
+          "kind": "submission_verified",
+          "accountId": "acc_live",
+          "groupId": "g_live",
+          "topicEpoch": 1,
+          "sessionGen": session.generation,
+          "jobId": "job_ph_1",
+          "attemptSeq": 0,
+          "createActionId": "act_ph_1",
+          "documentBinding": doc1.uuidString,
+          "formalThreadId": "side_promoted_1",
+          "userId": "u_prom_1"
+        ],
+        accountId: "acc_live",
+        currentGeneration: session.generation,
+        verifiedSource: src1,
+        expectedDocumentBinding: doc1.uuidString
+      ))
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: phSubmitOp,
+        expectedFormalThreadId: "side_promoted_1",
+        expectedCreateActionId: "act_ph_1"
+      )) == .verified(GroupSession.VerifiedSubmission(
+        operation: phSubmitOp,
+        formalThreadId: "side_promoted_1",
+        userId: "u_prom_1",
+        createActionId: "act_ph_1"
+      )))
+      try check(provider.readCreation(GroupSession.CreationEvidenceQuery(
+        operation: phOp,
+        currentSource: src1,
+        currentPathname: "/thread/side_promoted_1",
+        candidateFormalThreadId: "side_promoted_1"
+      )) == .verified(operation: phOp, target: .directFormalThread("side_promoted_1")))
+
+      // Conflicting second submission receipt for `job_ph_1` monotonically latches `.mismatch`:
+      try check(!liveBook.ingestPageMessage(
+        [
+          "kind": "submission_verified",
+          "accountId": "acc_live",
+          "groupId": "g_live",
+          "topicEpoch": 1,
+          "sessionGen": session.generation,
+          "jobId": "job_ph_1",
+          "attemptSeq": 0,
+          "createActionId": "act_ph_1",
+          "documentBinding": doc1.uuidString,
+          "formalThreadId": "side_promoted_1",
+          "userId": "u_conflict"
+        ],
+        accountId: "acc_live",
+        currentGeneration: session.generation,
+        verifiedSource: src1,
+        expectedDocumentBinding: doc1.uuidString
+      ))
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: phSubmitOp,
+        expectedFormalThreadId: "side_promoted_1",
+        expectedCreateActionId: "act_ph_1"
+      )) == .mismatch)
+
+      liveBook.purgeAccount("acc_live")
+      try check(provider.readSubmission(GroupSession.SubmissionEvidenceQuery(
+        operation: phSubmitOp,
+        expectedFormalThreadId: "side_promoted_1",
+        expectedCreateActionId: "act_ph_1"
+      )) == .unknown)
+    }
+
     print("GroupSession: \(total - failed)/\(total) passed")
     if failed > 0 { exit(1) }
   }

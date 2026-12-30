@@ -719,5 +719,356 @@ struct GroupControllerWebKitTests {
       "Expected Turn 2 normal completion with 1 fill & 1 submit after restoring a2, got reply=\(String(describing: reply2)), fills=\(t2Fills), rawInputEvents=\(t2RawInputs), sends=\(t2Sends)"
     )
     print("PASS native runSingleMemberTurn: restoring [u1, a1, a2, a3] + cleanup retry recovered without exclusivity conflict, filled once, sent once, and completed Turn 2 cleanly")
+
+    // =========================================================================
+    // Scenario 3: Production `AppController.siteEvidenceProvider` end-to-end
+    //             verification (NO `MockSiteEvidenceBook` override!):
+    //             3A) Bare client `history.pushState('/thread/unverified_blank')`
+    //                 with 0 server creation receipts -> 1 click, 0 binds,
+    //                 0 composer fills, 0 raw inputs, 0 submits.
+    //             3B) Same document after retiring 3A's unconfirmed createAction:
+    //                 real `.atDocumentStart` fetch/SSE stack (`POST /api/conversations`
+    //                 201 JSON + `POST /api/chat` 200 `text/event-stream`) ->
+    //                 `museGroupEvidence` bridge -> `LiveSiteEvidenceBook` ->
+    //                 binds `side_live_real`, ignores same-text old row `X`,
+    //                 confirms `[u_live_1, a_live_1]`, and completes cleanly.
+    // =========================================================================
+    let liveController = AppController(userDataDir: tempRoot.appendingPathComponent("live-protocol-store", isDirectory: true))
+    liveController.groupWakeSettleDelayNs = 10_000_000
+    liveController.groupSendRetryDelayNs = 20_000_000
+    liveController.groupPollIntervalNs = 30_000_000
+    liveController.groupCreatePollIntervalNs = 15_000_000
+
+    let offlineFetchStubJs = #"""
+    (() => {
+      window.__mockProtocolMode = 'none';
+      window.fetch = async function(input, init) {
+        const rawUrl = typeof input === 'string' ? input : ((input && input.url) || '');
+        const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+        let pathname = '/';
+        try { pathname = new URL(rawUrl, location.origin).pathname; } catch (_) {}
+        if (pathname === '/api/client-version' || pathname === '/api/auth/check') {
+          return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (window.__mockProtocolMode === 'official' && method === 'POST' && pathname === '/api/conversations') {
+          return new Response(JSON.stringify({ id: 'side_live_real', messages: [] }), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        if (window.__mockProtocolMode === 'official' && method === 'POST' && pathname === '/api/chat') {
+          const enc = new TextEncoder();
+          const stream = new ReadableStream({
+            start(ctrl) {
+              ctrl.enqueue(enc.encode('data: {"thread_id":"side_live_real","user_message":{"id":"u_live_1","role":"user"}}\n\n'));
+              ctrl.enqueue(enc.encode('data: {"type":"content_block_delta","assistant_message_id":"a_live_1","delta":"ok"}\n\n'));
+              ctrl.close();
+            }
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          });
+        }
+        return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } });
+      };
+    })();
+    """#
+
+    let liveGroup = GroupChatRecord(
+      id: "g_live",
+      name: "Live Protocol Verification Group",
+      members: [memberKey],
+      createdAtMs: 1_700_000_001_000,
+      messages: [],
+      sharedContext: "",
+      sharedSkills: [],
+      memberRoles: [],
+      workflowMode: "parallel",
+      maxRelayHops: 2,
+      threadBindings: []
+    )
+    let liveDedicatedView = WarmMuseView(
+      accountId: account.id,
+      account: account,
+      frame: viewFrame,
+      controller: liveController,
+      role: .group,
+      websiteDataStoreOverride: .nonPersistent(),
+      preInitUserScriptForTesting: offlineFetchStubJs
+    )
+    hostWindow.contentView?.addSubview(liveDedicatedView.webView)
+
+    let liveBridge = OfflineEventBridge()
+    liveDedicatedView.webView.configuration.userContentController.add(liveBridge, name: "offlineEvent")
+    defer { liveDedicatedView.webView.configuration.userContentController.removeScriptMessageHandler(forName: "offlineEvent") }
+
+    liveController.configureOfflineTestEnvironment(
+      account: account,
+      group: liveGroup,
+      dedicatedView: liveDedicatedView
+    )
+
+    let liveProtocolHtml = #"""
+    <!doctype html>
+    <html>
+    <head>
+      <meta charset="utf-8">
+      <title>Live Protocol Offline Harness</title>
+      <style>
+        body { margin: 0; padding: 16px; font-family: sans-serif; width: 1040px; min-height: 800px; }
+        header { height: 48px; margin-bottom: 12px; }
+        #new-chat { width: 160px; height: 36px; display: inline-block; }
+        main { width: 1000px; min-height: 700px; display: block; }
+        #feed { width: 960px; min-height: 520px; display: block; padding: 8px; }
+        article { width: 900px; min-height: 44px; margin: 8px 0; padding: 8px; display: block; }
+        form { width: 960px; height: 96px; display: block; margin-top: 12px; }
+        #composer { width: 780px; height: 64px; display: inline-block; }
+        #send { width: 88px; height: 44px; display: inline-block; }
+      </style>
+    </head>
+    <body>
+      <header>
+        <button id="new-chat" type="button" aria-label="建立副聊天室">+ 副聊天室</button>
+      </header>
+      <main role="main">
+        <div id="feed" data-testid="message-list"></div>
+        <form onsubmit="return false;">
+          <textarea id="composer" placeholder="Message Muse"></textarea>
+          <button id="send" type="button" aria-label="Send">Send</button>
+        </form>
+      </main>
+      <script>
+        (() => {
+          let clockOffsetMs = 0;
+          const origDateNow = Date.now.bind(Date);
+          Date.now = () => origDateNow() + clockOffsetMs;
+          window.__testAdvanceClock = (ms) => { clockOffsetMs += Number(ms || 0); };
+
+          window.__testNewChatClicks = 0;
+          window.__testComposerFills = 0;
+          window.__testRawInputEvents = 0;
+          window.__testSendClicks = 0;
+          window.__testExpectedPrompt = '';
+
+          const feed = document.getElementById('feed');
+          const newBtn = document.getElementById('new-chat');
+          const composer = document.getElementById('composer');
+          const sendBtn = document.getElementById('send');
+
+          const mountRow = (id, role, text) => {
+            const art = document.createElement('article');
+            art.setAttribute('data-message-id', id);
+            art.setAttribute('data-message-author-role', role);
+            if (role === 'user') {
+              const p = document.createElement('p');
+              p.textContent = text;
+              art.appendChild(p);
+            } else {
+              const d = document.createElement('div');
+              d.className = 'prose';
+              d.textContent = text;
+              art.appendChild(d);
+            }
+            feed.appendChild(art);
+          };
+
+          let lastObservedVal = composer.value || '';
+          const recordTransition = (nextRaw) => {
+            const prevTrim = String(lastObservedVal || '').trim();
+            const nextTrim = String(nextRaw || '').trim();
+            lastObservedVal = String(nextRaw || '');
+            const want = String(window.__testExpectedPrompt || '').trim();
+            if (prevTrim.length === 0 && nextTrim.length > 0 && (!want || nextTrim.includes(want))) {
+              window.__testComposerFills += 1;
+            }
+          };
+          const taProto = HTMLTextAreaElement.prototype;
+          const origDesc = Object.getOwnPropertyDescriptor(taProto, 'value');
+          if (origDesc && typeof origDesc.get === 'function' && typeof origDesc.set === 'function') {
+            Object.defineProperty(composer, 'value', {
+              configurable: true,
+              enumerable: true,
+              get() { return origDesc.get.call(this); },
+              set(v) { origDesc.set.call(this, v); recordTransition(v); }
+            });
+            Object.defineProperty(taProto, 'value', {
+              configurable: true,
+              enumerable: origDesc.enumerable,
+              get() { return origDesc.get.call(this); },
+              set(v) { origDesc.set.call(this, v); if (this === composer) recordTransition(v); }
+            });
+          }
+
+          window.__testResetLiveTurn = (expectedPrompt, mode) => {
+            window.__testNewChatClicks = 0;
+            window.__testComposerFills = 0;
+            window.__testRawInputEvents = 0;
+            window.__testSendClicks = 0;
+            window.__testExpectedPrompt = String(expectedPrompt || '');
+            window.__mockProtocolMode = String(mode || 'none');
+            lastObservedVal = composer.value || '';
+          };
+
+          newBtn.addEventListener('click', () => {
+            window.__testNewChatClicks += 1;
+            if (window.__mockProtocolMode === 'official') {
+              window.fetch('/api/conversations', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: '{}'
+              }).then(() => {
+                history.pushState({}, '', '/thread/side_live_real');
+              });
+            } else {
+              history.pushState({}, '', '/thread/unverified_blank');
+            }
+          });
+
+          composer.addEventListener('input', () => {
+            window.__testRawInputEvents += 1;
+            recordTransition(composer.value || '');
+          });
+
+          sendBtn.addEventListener('click', () => {
+            window.__testSendClicks += 1;
+            const text = composer.value || '';
+            composer.value = '';
+            // Mount same-text old row X first (using data-message-author-role only!) to verify strict ID isolation:
+            mountRow('X', 'user', text);
+            mountRow('X_ans', 'assistant', 'OLD_ANSWER');
+            window.fetch('/api/chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ thread_id: 'side_live_real' })
+            }).then(() => {
+              mountRow('u_live_1', 'user', text);
+              mountRow('a_live_1', 'assistant', '官网协议端到端证据闭环成功。');
+              try {
+                window.webkit.messageHandlers.offlineEvent.postMessage({ type: 'live_rows_mounted' });
+              } catch (_) {}
+            });
+          });
+        })();
+      </script>
+    </body>
+    </html>
+    """#
+
+    liveDedicatedView.webView.loadHTMLString(liveProtocolHtml, baseURL: URL(string: "https://muse.ai/thread/main_1")!)
+    for _ in 0..<200 {
+      if liveDedicatedView.ready,
+         !liveDedicatedView.webView.isLoading,
+         liveController.sessionSourceForTesting(accountId: account.id, webView: liveDedicatedView.webView) != nil {
+        break
+      }
+      try await Task.sleep(nanoseconds: 25_000_000)
+    }
+    precondition(
+      liveDedicatedView.ready && liveController.sessionSourceForTesting(accountId: account.id, webView: liveDedicatedView.webView) != nil,
+      "Live protocol group view failed to bind GroupSessionObserver"
+    )
+
+    func evalLiveInt(_ expr: String) async throws -> Int {
+      if let n = try await liveDedicatedView.webView.evaluateJavaScript(expr) as? Int { return n }
+      if let num = try await liveDedicatedView.webView.evaluateJavaScript(expr) as? NSNumber { return num.intValue }
+      return -1
+    }
+
+    // 3A: Bare pushState without server creation receipt MUST fail closed (0 binds, 0 fills, 0 inputs, 0 sends):
+    _ = try await liveDedicatedView.webView.evaluateJavaScript(
+      "window.__testResetLiveTurn(\(jsQuoted("无服务端回执不应发出")), 'none'); true"
+    )
+    liveController.prepareOfflineTurnRowForTesting(
+      groupId: liveGroup.id,
+      message: GroupChatMessage(
+        id: "m_live_3a_blocked",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_001_010,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    let reply3A = await liveController.runOfflineSingleMemberTurnForTesting(
+      groupId: liveGroup.id,
+      member: eligibleMember,
+      msgId: "m_live_3a_blocked",
+      rawContent: "无服务端回执不应发出"
+    )
+    let clicks3A = try await evalLiveInt("window.__testNewChatClicks")
+    let fills3A = try await evalLiveInt("window.__testComposerFills")
+    let inputs3A = try await evalLiveInt("window.__testRawInputEvents")
+    let sends3A = try await evalLiveInt("window.__testSendClicks")
+    let bindings3A = liveController.currentStoreForTesting.groupChats
+      .first(where: { $0.id == liveGroup.id })?.threadBindings ?? []
+    precondition(
+      reply3A == nil && clicks3A == 1 && bindings3A.isEmpty && fills3A == 0 && inputs3A == 0 && sends3A == 0,
+      "Expected bare pushState without server creation receipt to fail closed (1 click, 0 binds/fills/inputs/sends), got reply=\(String(describing: reply3A)), clicks=\(clicks3A), bindings=\(bindings3A.count), fills=\(fills3A), inputs=\(inputs3A), sends=\(sends3A)"
+    )
+    print("PASS production siteEvidenceProvider: bare pushState without server creation receipt failed closed (clicks=1, binds=0, fills=0, inputs=0, sends=0)")
+
+    // 3B: Same document after retiring 3A's unconfirmed createAction -> real fetch/SSE protocol correlation:
+    liveBridge.onEvent = { body in
+      if (body["type"] as? String) == "live_rows_mounted" {
+        Task { @MainActor in
+          for _ in 0..<200 {
+            let tail = liveController.ledgerSnapshotForTesting.threads
+              .first(where: { $0.threadId == "side_live_real" })?.confirmedBoundary?.tailId
+            if tail == "a_live_1" { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+          }
+          _ = try? await liveDedicatedView.webView.evaluateJavaScript("window.__testAdvanceClock(25000); true")
+        }
+      }
+    }
+    _ = try await liveDedicatedView.webView.evaluateJavaScript(
+      "history.pushState({}, '', '/thread/main_1'); window.__testResetLiveTurn(\(jsQuoted("官网协议端到端核验")), 'official'); true"
+    )
+    liveController.prepareOfflineTurnRowForTesting(
+      groupId: liveGroup.id,
+      message: GroupChatMessage(
+        id: "m_live_3b_ok",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_001_020,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    let reply3B = await liveController.runOfflineSingleMemberTurnForTesting(
+      groupId: liveGroup.id,
+      member: eligibleMember,
+      msgId: "m_live_3b_ok",
+      rawContent: "官网协议端到端核验"
+    )
+    let clicks3B = try await evalLiveInt("window.__testNewChatClicks")
+    let fills3B = try await evalLiveInt("window.__testComposerFills")
+    let inputs3B = try await evalLiveInt("window.__testRawInputEvents")
+    let sends3B = try await evalLiveInt("window.__testSendClicks")
+    let boundUrl3B = liveController.currentStoreForTesting.groupChats
+      .first(where: { $0.id == liveGroup.id })?.threadBindings.first?.threadUrl ?? ""
+    let boundary3B = liveController.ledgerSnapshotForTesting.threads
+      .first(where: { $0.threadId == "side_live_real" })?.confirmedBoundary
+    precondition(
+      reply3B == "官网协议端到端证据闭环成功。" &&
+        clicks3B == 1 && fills3B == 1 && sends3B == 1 && inputs3B > 0 &&
+        boundUrl3B == "https://muse.ai/thread/side_live_real" &&
+        boundary3B?.userId == "u_live_1" && boundary3B?.assistantIds == ["a_live_1"],
+      "Expected production siteEvidenceProvider end-to-end SSE correlation to succeed cleanly, got reply=\(String(describing: reply3B)), clicks=\(clicks3B), fills=\(fills3B), sends=\(sends3B), boundUrl=\(boundUrl3B), boundary=\(String(describing: boundary3B))"
+    )
+    print("PASS production siteEvidenceProvider: end-to-end fetch/SSE creation & submission correlation succeeded without MockSiteEvidenceBook (clicks=1, fills=1, sends=1, data-message-author-role supported)")
   }
 }

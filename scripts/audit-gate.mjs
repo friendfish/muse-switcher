@@ -447,6 +447,25 @@ assert(
   "macOS PoC preserves exact page order on every attempt without requiredBaselineIds prepending, locks multi-row contiguous assistant chains, and maintains separate 53+15 offline suites"
 );
 
+const siteEvidenceBody = macScriptsGuard.slice(
+  macScriptsGuard.indexOf("static let groupSiteEvidenceInitJs:"),
+  macScriptsGuard.indexOf("static let groupStreamTrackerInitJs:")
+);
+assert(
+  siteEvidenceBody.length > 0 &&
+    !siteEvidenceBody.includes("promptText") &&
+    !siteEvidenceBody.includes("matchesPrompt") &&
+    !siteEvidenceBody.includes("promptFields") &&
+    macGroupSession.includes("final class LiveSiteEvidenceBook") &&
+    macGroupSession.includes("func ingestPageMessage(") &&
+    macApp.includes("private let liveSiteEvidenceBook = GroupSession.LiveSiteEvidenceBook()") &&
+    macApp.includes("self.siteEvidenceProvider = liveSiteEvidenceBook.provider") &&
+    macApp.includes("WeakGroupEvidenceBridgeHandler") &&
+    macApp.includes('removeScriptMessageHandler(forName: "museGroupEvidence")') &&
+    macApp.includes("fileprivate func handleGroupEvidenceBridgeMessage("),
+  "macOS PoC wires prose-free official-site protocol evidence collector exclusively on dedicated group WebViews with fail-closed .unknown fallback"
+);
+
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);
 if (errors.length > 0) {
   for (const e of errors) console.error("  " + e);
