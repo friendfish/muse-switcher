@@ -431,5 +431,206 @@ describe("PR #3 Review #6556286925 Behavioral Closure Suite", () => {
       assert.equal(retryUnsettled.sent, false);
       assert.equal(retryUnsettled.blockedReason, "pending_turn_unsettled");
     });
+
+    it("Review #6559232149 Item 5a: cleanup retry must NEVER change send decision (route_changed vs no_composer 2x2 matrix)", async () => {
+      async function runMatrixCell(params: {
+        mode: "route_changed" | "no_composer";
+        failCleanupOnAttempt0: boolean;
+      }) {
+        const h = createEndToEndFlowHarness({
+          initialPathname: "/thread/side_matrix",
+          initialHistory: [
+            { id: "u1", role: "user", text: "历史首问" },
+            { id: "a1", role: "assistant", text: "历史首答" },
+          ],
+          defaultGroupId: "gMatrix",
+          defaultBoundUrl: "https://muse.ai/thread/side_matrix",
+          siteEvidenceMode: "manual",
+        });
+
+        // Confirm Turn 1 `[u_seed, a_seed]` so the bound side thread has non-empty confirmed history:
+        const seed = await h.attemptSend("历史确认", { groupId: "gMatrix" });
+        assert.equal(seed.sent, true);
+        await h.flushMicrotasksAndTimers();
+        const seedOp = h.getActiveOperation()!;
+        h.evidenceBook.recordSubmission(seedOp, "side_matrix", "u_seed");
+        h.mountUserRow("u_seed", "历史确认", { skipAutoEvidence: true });
+        h.mountAssistantRow("a_seed", "历史确认答。", false);
+        h.pollActiveJob();
+        h.advanceTimeMs(25000);
+        assert.equal(h.pollActiveJob()?.state, "done");
+
+        const injectionsBefore = h.getComposerInjections();
+        const submitsBefore = h.submittedPrompts.length;
+
+        if (params.mode === "no_composer") {
+          h.setComposerVisible(false);
+        }
+
+        const res = await h.attemptSend("第二轮测试消息", {
+          groupId: "gMatrix",
+          maxAttempts: 2,
+          failUnsubmittedCleanupSaveOnAttempt: params.failCleanupOnAttempt0 ? 0 : undefined,
+          onBetweenProbeAndSend: (attemptSeq) => {
+            if (params.mode === "route_changed" && attemptSeq === 0) {
+              h.setRoutePath("/thread/other_thread", false);
+            }
+          },
+          onBeforeAttempt: (attemptSeq) => {
+            if (attemptSeq === 1) {
+              if (params.mode === "route_changed") {
+                h.setRoutePath("/thread/side_matrix", false);
+              } else {
+                h.setComposerVisible(true);
+              }
+            }
+          },
+        });
+        await h.flushMicrotasksAndTimers();
+
+        return {
+          res,
+          deltaInjections: h.getComposerInjections() - injectionsBefore,
+          deltaSubmits: h.submittedPrompts.length - submitsBefore,
+          pathnameAtEnd: h.probeCurrentPage().pathname,
+        };
+      }
+
+      // Row 1: `route_changed` MUST terminate immediately with 0 inputs and 0 submits in BOTH columns!
+      const routeNormal = await runMatrixCell({ mode: "route_changed", failCleanupOnAttempt0: false });
+      assert.equal(routeNormal.res.sent, false);
+      assert.equal(routeNormal.res.blockedReason, "route_changed");
+      assert.equal(routeNormal.deltaInjections, 0);
+      assert.equal(routeNormal.deltaSubmits, 0);
+
+      const routeFailCleanup = await runMatrixCell({ mode: "route_changed", failCleanupOnAttempt0: true });
+      assert.equal(routeFailCleanup.res.sent, false);
+      assert.equal(routeFailCleanup.res.blockedReason, "route_changed");
+      assert.equal(routeFailCleanup.deltaInjections, 0);
+      assert.equal(routeFailCleanup.deltaSubmits, 0);
+
+      // Row 2: `no_composer` followed by recovery MUST submit once in BOTH columns!
+      const transientNormal = await runMatrixCell({ mode: "no_composer", failCleanupOnAttempt0: false });
+      assert.equal(transientNormal.res.sent, true);
+      assert.equal(transientNormal.deltaInjections, 1);
+      assert.equal(transientNormal.deltaSubmits, 1);
+
+      const transientFailCleanup = await runMatrixCell({ mode: "no_composer", failCleanupOnAttempt0: true });
+      assert.equal(transientFailCleanup.res.sent, true);
+      assert.equal(transientFailCleanup.deltaInjections, 1);
+      assert.equal(transientFailCleanup.deltaSubmits, 1);
+    });
+
+    it("Review #6559232149 Item 5b: next full-snapshot save excludes explicitly-unsubmitted pending record across disk restart without restoring old privileges, while delivery_unknown stays blocked", async () => {
+      const h = createEndToEndFlowHarness({
+        initialPathname: "/thread/side_restore_hist",
+        initialHistory: [],
+        defaultGroupId: "gRestoreHist",
+        defaultBoundUrl: "https://muse.ai/thread/side_restore_hist",
+        siteEvidenceMode: "manual",
+      });
+      // Establish non-empty confirmed history `[u1, a1]`:
+      h.mountUserRow("u0", "首问", { skipAutoEvidence: true });
+      h.mountAssistantRow("a0", "首答。", false);
+      const t1 = await h.attemptSend("第一问", { groupId: "gRestoreHist" });
+      assert.equal(t1.sent, true);
+      await h.flushMicrotasksAndTimers();
+      const op1 = h.getActiveOperation()!;
+      h.evidenceBook.recordSubmission(op1, "side_restore_hist", "u1");
+      h.mountUserRow("u1", "第一问", { skipAutoEvidence: true });
+      h.mountAssistantRow("a1", "第一答。", false);
+      h.pollActiveJob();
+      h.advanceTimeMs(25000);
+      assert.equal(h.pollActiveJob()?.state, "done");
+
+      const submitsAfterT1 = h.submittedPrompts.length;
+
+      // Turn 2 hits explicit pre-submit `route_changed` while cleanup disk write fails:
+      const t2Unsub = await h.attemptSend("明确未发第二问", {
+        groupId: "gRestoreHist",
+        maxAttempts: 2,
+        failUnsubmittedCleanupSaveOnAttempt: 0,
+        onBetweenProbeAndSend: (seq) => {
+          if (seq === 0) h.setRoutePath("/thread/other_tmp", false);
+        },
+      });
+      assert.equal(t2Unsub.sent, false);
+      assert.equal(t2Unsub.blockedReason, "route_changed");
+      assert.equal(h.submittedPrompts.length, submitsAfterT1);
+
+      // Before storage saves a new snapshot, old disk snapshot still had `pendingAttempt != null`:
+      const oldDiskThread = h.getDiskSnapshot().threads.find((t) => t.threadId === "side_restore_hist");
+      assert.notEqual(oldDiskThread?.pendingAttempt, null);
+
+      // Storage recovers and saves a normal full snapshot BEFORE process restart from disk:
+      h.setDiskSaveShouldFail(false);
+      assert.equal(h.persistFullSnapshotToDisk(), true);
+      const savedDiskThread = h.getDiskSnapshot().threads.find((t) => t.threadId === "side_restore_hist");
+      assert.equal(savedDiskThread?.pendingAttempt, null);
+      assert.equal(savedDiskThread?.confirmedBoundary?.userId, "u1");
+
+      // Reconstruct from disk (`simulateProcessRestartFromDisk`) and align route back to `/thread/side_restore_hist`:
+      h.simulateProcessRestartFromDisk();
+      h.setRoutePath("/thread/side_restore_hist", false);
+
+      // User can now initiate 1 new send attempt cleanly!
+      const t2Retry = await h.attemptSend("重建后用户重新发起第二问", { groupId: "gRestoreHist" });
+      assert.equal(t2Retry.sent, true);
+      await h.flushMicrotasksAndTimers();
+      assert.equal(h.submittedPrompts.length, submitsAfterT1 + 1);
+
+      // Control 1: empty newly-bound thread does NOT restore `FirstSendPermit` after snapshot save + disk restart:
+      const hEmpty = createEndToEndFlowHarness({
+        initialPathname: "/thread/main_1",
+        initialHistory: [],
+        defaultGroupId: "gEmptyRestore",
+        defaultBoundUrl: null,
+        siteEvidenceMode: "manual",
+      });
+      hEmpty.mountNewChatButton({
+        onClick: () => hEmpty.setRoutePath("/thread/fresh_empty_restore", false),
+      });
+      await hEmpty.runPreClickCreationFlow({
+        groupId: "gEmptyRestore",
+        onWaitPoll: (_i, op) => hEmpty.evidenceBook.recordDirectCreation(op, "fresh_empty_restore"),
+      });
+      hEmpty.setComposerVisible(false);
+      await hEmpty.attemptSend("空线程未发", {
+        groupId: "gEmptyRestore",
+        failUnsubmittedCleanupSaveOnAttempt: 0,
+        stopDuringRetryWait: true,
+      });
+      hEmpty.setComposerVisible(true);
+      assert.equal(hEmpty.persistFullSnapshotToDisk(), true);
+      hEmpty.simulateProcessRestartFromDisk();
+      hEmpty.setRoutePath("/thread/fresh_empty_restore", false);
+      const emptyAfterRestart = await hEmpty.attemptSend("重启后无首轮许可不可盲发", { groupId: "gEmptyRestore" });
+      assert.equal(emptyAfterRestart.sent, false);
+      assert.equal(emptyAfterRestart.blockedReason, "retry_soon");
+      assert.equal(hEmpty.submittedPrompts.length, 0);
+
+      // Control 2: `delivery_unknown` remains unsettled across full-snapshot save + disk restart:
+      const hUnknown = createEndToEndFlowHarness({
+        initialPathname: "/thread/side_unk_restore",
+        initialHistory: [
+          { id: "hu", role: "user", text: "旧问" },
+          { id: "ha", role: "assistant", text: "旧答" },
+        ],
+        defaultGroupId: "gUnknownRestore",
+        defaultBoundUrl: "https://muse.ai/thread/side_unk_restore",
+        siteEvidenceMode: "manual",
+      });
+      const unkRes = await hUnknown.attemptSend("回执丢失", {
+        groupId: "gUnknownRestore",
+        dropScriptReturnOnAttempt: 0,
+      });
+      assert.equal(unkRes.blockedReason, "delivery_unknown");
+      assert.equal(hUnknown.persistFullSnapshotToDisk(), true);
+      hUnknown.simulateProcessRestartFromDisk();
+      hUnknown.setRoutePath("/thread/side_unk_restore", false);
+      const blockedAfterRestart = await hUnknown.attemptSend("重启后仍未决", { groupId: "gUnknownRestore" });
+      assert.equal(blockedAfterRestart.sent, false);
+      assert.equal(blockedAfterRestart.blockedReason, "pending_turn_unsettled");
+    });
   });
 });

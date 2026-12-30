@@ -1780,9 +1780,11 @@ enum GroupSessionTests {
       evidenceBook.recordSubmission(operation: op2, formalThreadId: "side_mid", userId: "u2")
       let reconcileDecision = ledger.applyFormalReconciliation(
         slot: slot, formalThreadId: "side_mid", jobId: "job_m2",
-        observation: .confirmedInDom(
-          currentThreadId: "side_mid", confirmedUserId: "u2", observedUserText: "第二问",
-          firstAssistantId: "b1", tailRowId: "b1", tailRowRole: "assistant", turnAssistantIds: ["b1"]
+        observation: .confirmedUserTurn(
+          userId: "u2", firstAssistantId: "b1",
+          tailRowId: "b1", tailRowRole: "assistant",
+          threadId: "side_mid", turnAssistantIds: ["b1"],
+          observedUserText: "第二问"
         ),
         currentSource: src, currentAccountGen: session.generation,
         evidenceProvider: evidenceBook.provider
@@ -1849,7 +1851,7 @@ enum GroupSessionTests {
       }
     }
 
-    test("Review #6556286925 Item 5: revokeExplicitlyUnsubmitted latches awaitingUnsubmittedCleanup on disk failure, blocks new attempts until saved, and preserves same-source FirstSendPermit") {
+    test("Review #6556286925 Item 5 & #6559232149: revokeExplicitlyUnsubmitted latches cleanup, excludes unsubmitted pending record on next snapshot save + file restore without restoring old privileges, and keeps delivery_unknown blocked") {
       var ledger = GroupSession.PendingTurnLedger()
       let session = GroupSession()
       let evidenceBook = GroupSession.MockSiteEvidenceBook()
@@ -1867,7 +1869,7 @@ enum GroupSessionTests {
         beforeThreadId: nil, evidenceProvider: evidenceBook.provider
       ) == .boundDirectFormalThread(threadId: "side_latch"))
 
-      // Attempt 0 writes pendingAttempt to disk, then hits explicit pre-submit `no_composer` while cleanup save fails:
+      // 1. In-process empty thread: attempt 0 writes pendingAttempt, hits explicit pre-submit `no_composer` while cleanup save fails:
       try check(ledger.beginFormalSendAttempt(
         slot: slot, formalThreadId: "side_latch", jobId: "job_nc_0", attemptSeq: 0,
         sessionGen: session.generation, baselineIds: [], knownEmptyThread: true,
@@ -1891,8 +1893,7 @@ enum GroupSessionTests {
         persist: { _ in false }
       ) == .blockedUnsettled)
 
-      // Once storage recovers, reconciliation cleans up the unsubmitted record without waiting for any user row,
-      // and same-source `src1` retains its 1-shot FirstSendPermit while different-source `src2` cannot use it:
+      // Once storage recovers in-process, reconciliation cleans up the unsubmitted record and preserves same-source 1-shot FirstSendPermit:
       if case .allow = ledger.applyFormalReconciliation(
         slot: slot, formalThreadId: "side_latch", jobId: "job_nc_0",
         observation: .unsettled, currentSource: src1, currentAccountGen: session.generation,
@@ -1910,6 +1911,89 @@ enum GroupSessionTests {
         sessionGen: session.generation, baselineIds: [], knownEmptyThread: true,
         sendSource: src1, persist: { _ in true }
       ))
+
+      // Confirm non-empty Turn 1 history `[u1, a1]` on `side_latch`:
+      let opHist = GroupSession.SubmitOperationKey(
+        accountId: "acc1", groupId: "gLatch", topicEpoch: 0,
+        sessionGen: session.generation, jobId: "job_nc_recovered", attemptSeq: 0
+      )
+      evidenceBook.recordSubmission(operation: opHist, formalThreadId: "side_latch", userId: "u1")
+      try check(ledger.notePollConfirmed(
+        slot: slot, formalThreadId: "side_latch", operation: opHist,
+        currentSource: src1, currentAccountGen: session.generation,
+        pinnedUserId: "u1", firstAssistantId: "a1", tailRowId: "a1", tailRowRole: "assistant",
+        turnAssistantIds: ["a1"], evidenceProvider: evidenceBook.provider
+      ))
+
+      // 2. Review #6559232149 snapshot save + file reconstruction with non-empty history `[u1, a1]`:
+      //    Turn 2 hits explicit pre-submit failure and cleanup disk save fails; simultaneously another slot `slotUnknown`
+      //    hits `delivery_unknown`. When storage recovers and saves a full snapshot to disk, reconstructing from that file
+      //    MUST allow 1 user-initiated send on `side_latch` without restoring old execution privileges, while keeping
+      //    `slotUnknown` (`delivery_unknown`) blocked as `.blockedUnsettled`.
+      let slotUnknown = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gUnknownCtrl", topicEpoch: 0)
+      try check(ledger.beginFormalSendAttempt(
+        slot: slotUnknown, formalThreadId: "side_unknown_ctrl", jobId: "job_unk_0", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: ["hu1", "ha1"], knownEmptyThread: false,
+        sendSource: src1, persist: { _ in true }
+      ))
+      ledger.markAttemptDeliveryUnknown(slot: slotUnknown, jobId: "job_unk_0", attemptSeq: 0)
+
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "side_latch", jobId: "job_turn2_unsub", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: ["u1", "a1"], knownEmptyThread: false,
+        sendSource: src1, persist: { _ in true }
+      ))
+      try check(!ledger.revokeExplicitlyUnsubmitted(
+        slot: slot, formalThreadId: "side_latch", jobId: "job_turn2_unsub", attemptSeq: 0,
+        persist: { _ in false }
+      ))
+      try check(ledger.hasPendingUnsubmittedCleanup(slot: slot, formalThreadId: "side_latch"))
+
+      // Storage recovers: write full snapshot to temporary file and reconstruct `PendingTurnLedger(restoring:)` from file:
+      let tempFile = FileManager.default.temporaryDirectory
+        .appendingPathComponent("muse-ledger-restore-\(UUID().uuidString).json")
+      defer { try? FileManager.default.removeItem(at: tempFile) }
+      let encodedSnap = try JSONEncoder().encode(ledger.snapshot())
+      try encodedSnap.write(to: tempFile, options: .atomic)
+      ledger.noteSnapshotPersisted()
+      try check(!ledger.hasPendingUnsubmittedCleanup(slot: slot, formalThreadId: "side_latch"))
+
+      let decodedFromDisk = try JSONDecoder().decode(GroupThreadLedgerSnapshot.self, from: Data(contentsOf: tempFile))
+      var restored = GroupSession.PendingTurnLedger(restoring: decodedFromDisk)
+
+      // Old execution leases and FirstSendPermits MUST NOT be restored after reconstruction:
+      try check(!restored.isExclusiveLeaseIntact(
+        jobId: "job_turn2_unsub", attemptSeq: 0,
+        currentSource: src1, currentAccountGen: session.generation, expectedSessionGen: session.generation
+      ))
+      try check(!restored.hasValidFirstSendPermit(
+        slot: slot, target: .directFormalThread("side_latch"),
+        currentSource: src1, currentAccountGen: session.generation
+      ))
+
+      // Reconstructed `side_latch` preserves `[u1, a1]` and allows the user to initiate a new send attempt:
+      if case .allow(let tid, let pId, let pRole, let reqIds) = restored.checkBeforeSend(slot: slot, boundFormalThreadId: "side_latch") {
+        try check(tid == "side_latch" && pId == "a1" && pRole == "assistant" && reqIds == ["u1", "a1"])
+      } else {
+        throw Failure(line: #line)
+      }
+      let srcAfterRestart = session.source(view: view, document: UUID())
+      try check(restored.beginFormalSendAttempt(
+        slot: slot, formalThreadId: "side_latch", jobId: "job_turn2_user_retry", attemptSeq: 0,
+        sessionGen: session.generation, baselineIds: ["u1", "a1"], knownEmptyThread: false,
+        sendSource: srcAfterRestart, persist: { _ in true }
+      ))
+
+      // Control: `delivery_unknown` on `slotUnknown` remains unsettled and continues returning `.blockedUnsettled`!
+      if case .needsFormalReconciliation(let unkTid, let unkPending, _) = restored.checkBeforeSend(slot: slotUnknown, boundFormalThreadId: "side_unknown_ctrl") {
+        try check(unkTid == "side_unknown_ctrl" && unkPending.jobId == "job_unk_0")
+        try check(restored.applyFormalReconciliation(
+          slot: slotUnknown, formalThreadId: "side_unknown_ctrl", jobId: "job_unk_0",
+          observation: .unsettled, currentSource: srcAfterRestart, currentAccountGen: session.generation
+        ) == .blockedUnsettled)
+      } else {
+        throw Failure(line: #line)
+      }
     }
 
     print("GroupSession: \(total - failed)/\(total) passed")

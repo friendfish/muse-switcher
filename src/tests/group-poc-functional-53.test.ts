@@ -552,9 +552,10 @@ describe("Offline Functional Regression [53/53] (原页面 18 + 原调度 10 + �
     it("[原调度-09] 外部成员自动路由输出中被删除：0 次自动转派备用成员，跨群受影响行同步终结", async () => {
       const d = createDispatchLifecycleHarness();
       d.addExternalAgent("extBackup");
-      d.addExternalAgent("extPrimary", "extBackup");
+      d.addExternalAgent("extPrimary");
       const pKey = { kind: "api" as const, id: "extPrimary" };
-      d.createGroup("g1", [pKey]);
+      const bKey = { kind: "api" as const, id: "extBackup" };
+      d.createGroup("g1", [pKey, bKey]);
       d.createGroup("g2", [pKey]);
 
       const snap1 = d.captureDispatchSnapshot("g1");
@@ -708,27 +709,26 @@ describe("Offline Functional Regression [53/53] (原页面 18 + 原调度 10 + �
       assert.deepEqual(d.externalTransportCalls, ["extRejoin"]);
     });
 
-    it("[调度对照-05] 原任务待发（queued）时手动改派到合格群外 Muse：旧待发任务唤醒后零执行零覆盖，自动备用仍仅选群内合格成员", async () => {
+    it("[调度对照-05] 原任务待发（queued）时手动改派到合格群外 Muse，且自动备用仅从群内同渠道合格成员中选择（移除或改派使旧任务失效时零自动转派）", async () => {
       const d = createDispatchLifecycleHarness();
-      d.addExternalAgent("extPrimaryOutBackup", "extBackupOut");
-      d.addExternalAgent("extBackupOut"); // Out-of-group backup: must NOT be picked by automatic failover!
-      d.addExternalAgent("extPrimaryInBackup", "extBackupIn");
-      d.addExternalAgent("extBackupIn"); // In-group backup: MUST be picked by automatic failover!
+      d.addExternalAgent("extPrimary"); // Primary API member in g1
+      d.addExternalAgent("extBackupIn"); // Same-channel qualified IN-GROUP backup in g1
+      d.addExternalAgent("extCandidateOut"); // Same-channel qualified OUT-OF-GROUP candidate (not in g1)
       d.addMuseAccount("museOutQualified"); // Out-of-group qualified Muse account
       d.addMuseAccount("museOutExpired");
       d.revokeMuseAccount("museOutExpired", "expiry");
 
-      const kPrimaryPending = { kind: "api" as const, id: "extPrimaryOutBackup" };
-      const kPrimaryAuto = { kind: "api" as const, id: "extPrimaryInBackup" };
+      const kPrimary = { kind: "api" as const, id: "extPrimary" };
       const kBackupIn = { kind: "api" as const, id: "extBackupIn" };
+      const kCandidateOut = { kind: "api" as const, id: "extCandidateOut" };
       const kMuseOutOk = { kind: "muse" as const, id: "museOutQualified" };
       const kMuseOutExpired = { kind: "muse" as const, id: "museOutExpired" };
 
-      d.createGroup("g1", [kPrimaryPending, kPrimaryAuto, kBackupIn]);
+      d.createGroup("g1", [kPrimary, kBackupIn]);
 
-      // 1. Expired out-of-group Muse and non-Muse targets are rejected by manual reroute:
+      // 1. Expired out-of-group Muse is rejected by manual reroute:
       const snap0 = d.captureDispatchSnapshot("g1");
-      const gen0 = d.enqueueAssistantRow("g1", "msg_pending_reroute", kPrimaryPending);
+      const gen0 = d.enqueueAssistantRow("g1", "msg_pending_reroute", kPrimary);
       const rejectExpired = await d.explicitRerouteMessage({
         groupId: "g1",
         msgId: "msg_pending_reroute",
@@ -737,13 +737,13 @@ describe("Offline Functional Regression [53/53] (原页面 18 + 原调度 10 + �
       assert.equal(rejectExpired.ok, false);
       assert.equal(rejectExpired.reason, "target_session_ineligible");
 
-      // 2. While original task is pending (`queued`), manually reroute to qualified OUT-OF-GROUP Muse;
-      //    when old pending task wakes up, it aborts with 0 transport calls and 0 overwrite:
+      // 2. Manual reroute positive case while `queued`: reroute to qualified out-of-group Muse;
+      //    when old pending task wakes up, 0 transport calls, 0 automatic failover, and 0 overwrite:
       const oldPendingRes = await d.executeScheduledTurn({
         groupId: "g1",
         msgId: "msg_pending_reroute",
         expectedMsgGen: gen0,
-        member: kPrimaryPending,
+        member: kPrimary,
         snap: snap0,
         duringQueueWait: async () => {
           const rerouted = await d.explicitRerouteMessage({
@@ -763,34 +763,85 @@ describe("Offline Functional Regression [53/53] (原页面 18 + 原调度 10 + �
       assert.deepEqual(d.getPersistedDiskRows("g1")[0].sender, kMuseOutOk);
       assert.equal(d.getPersistedDiskRows("g1")[0].content, "群外合格Muse接手成功");
 
-      // 3. Automatic backup failover still strictly requires IN-GROUP qualified members:
+      // 3. Normal automatic dispatch failure on `extPrimary`: selects ONLY in-group `extBackupIn` (never `extCandidateOut`):
       const snapAuto = d.captureDispatchSnapshot("g1");
-      const genOutFail = d.enqueueAssistantRow("g1", "msg_auto_out_backup", kPrimaryPending);
-      const autoOutRes = await d.executeScheduledTurn({
-        groupId: "g1",
-        msgId: "msg_auto_out_backup",
-        expectedMsgGen: genOutFail,
-        member: kPrimaryPending,
-        snap: snapAuto,
-        duringStreamingBeforeComplete: () => ({ failPrimary: true }),
-      });
-      assert.equal(autoOutRes.outcome, "failed_no_failover");
-      assert.equal((d.externalTransportCalls as string[]).includes("extBackupOut"), false);
-
-      const genInOk = d.enqueueAssistantRow("g1", "msg_auto_in_backup", kPrimaryAuto);
+      const genAutoOk = d.enqueueAssistantRow("g1", "msg_auto_in_backup", kPrimary);
       const autoInRes = await d.executeScheduledTurn({
         groupId: "g1",
         msgId: "msg_auto_in_backup",
-        expectedMsgGen: genInOk,
-        member: kPrimaryAuto,
+        expectedMsgGen: genAutoOk,
+        member: kPrimary,
         snap: snapAuto,
         duringStreamingBeforeComplete: () => ({ failPrimary: true }),
         replyText: "群内备用自动接管回复",
       });
       assert.equal(autoInRes.outcome, "failover_done");
-      assert.equal(d.getPersistedDiskRows("g1")[2].status, "done");
-      assert.deepEqual(d.getPersistedDiskRows("g1")[2].sender, kBackupIn);
-      assert.equal(d.getPersistedDiskRows("g1")[2].content, "群内备用自动接管回复");
+      assert.deepEqual(d.externalTransportCalls, ["extPrimary", "extBackupIn"]);
+      assert.equal((d.externalTransportCalls as string[]).includes(kCandidateOut.id), false);
+      assert.equal(d.getPersistedDiskRows("g1")[1].status, "done");
+      assert.deepEqual(d.getPersistedDiskRows("g1")[1].sender, kBackupIn);
+      assert.equal(d.getPersistedDiskRows("g1")[1].content, "群内备用自动接管回复");
+
+      // 4a. Old task invalidated by manual reroute mid-flight before `failPrimary: true`: 0 automatic failover!
+      const callsBeforeRerouteFail = d.externalTransportCalls.length;
+      const genRerouteMid = d.enqueueAssistantRow("g1", "msg_reroute_no_failover", kPrimary);
+      const rerouteMidRes = await d.executeScheduledTurn({
+        groupId: "g1",
+        msgId: "msg_reroute_no_failover",
+        expectedMsgGen: genRerouteMid,
+        member: kPrimary,
+        snap: snapAuto,
+        duringStreamingBeforeComplete: async () => {
+          const r = await d.explicitRerouteMessage({
+            groupId: "g1",
+            msgId: "msg_reroute_no_failover",
+            newTarget: kMuseOutOk,
+            replyText: "改派后零自动转派",
+          });
+          assert.equal(r.ok, true);
+          return { failPrimary: true };
+        },
+      });
+      assert.equal(rerouteMidRes.outcome, "aborted_disqualified");
+      assert.deepEqual(d.externalTransportCalls.slice(callsBeforeRerouteFail), ["extPrimary"]);
+      assert.deepEqual(d.getPersistedDiskRows("g1")[2].sender, kMuseOutOk);
+      assert.equal(d.getPersistedDiskRows("g1")[2].content, "改派后零自动转派");
+
+      // 4b. Old task invalidated by removing `extPrimary` from group mid-flight before `failPrimary: true`: 0 automatic failover!
+      const callsBeforeRemoveFail = d.externalTransportCalls.length;
+      const genRemoveMid = d.enqueueAssistantRow("g1", "msg_remove_no_failover", kPrimary);
+      const removeMidRes = await d.executeScheduledTurn({
+        groupId: "g1",
+        msgId: "msg_remove_no_failover",
+        expectedMsgGen: genRemoveMid,
+        member: kPrimary,
+        snap: snapAuto,
+        duringStreamingBeforeComplete: () => {
+          d.removeMemberFromGroup("g1", kPrimary);
+          return { failPrimary: true };
+        },
+      });
+      assert.equal(removeMidRes.outcome, "aborted_disqualified");
+      assert.deepEqual(d.externalTransportCalls.slice(callsBeforeRemoveFail), ["extPrimary"]);
+
+      // 5. When `extPrimary` re-joins and `extBackupIn` is removed so only out-of-group `extCandidateOut` remains qualified,
+      //    normal failure on `extPrimary` MUST NOT select `extCandidateOut` (`failed_no_failover`):
+      d.addMemberToGroup("g1", kPrimary);
+      d.removeMemberFromGroup("g1", kBackupIn);
+      const snapOnlyOutCandidate = d.captureDispatchSnapshot("g1");
+      const callsBeforeOutCheck = d.externalTransportCalls.length;
+      const genOutOnly = d.enqueueAssistantRow("g1", "msg_auto_out_excluded", kPrimary);
+      const autoOutRes = await d.executeScheduledTurn({
+        groupId: "g1",
+        msgId: "msg_auto_out_excluded",
+        expectedMsgGen: genOutOnly,
+        member: kPrimary,
+        snap: snapOnlyOutCandidate,
+        duringStreamingBeforeComplete: () => ({ failPrimary: true }),
+      });
+      assert.equal(autoOutRes.outcome, "failed_no_failover");
+      assert.deepEqual(d.externalTransportCalls.slice(callsBeforeOutCheck), ["extPrimary"]);
+      assert.equal((d.externalTransportCalls as string[]).includes(kCandidateOut.id), false);
     });
 
     it("[调度对照-06] 原任务输出中（streaming）手动改派到合格群外 Muse：旧任务迟到流式进度与最终答均不能覆盖新任务", async () => {

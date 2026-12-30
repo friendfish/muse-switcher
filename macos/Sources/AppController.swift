@@ -1832,8 +1832,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   @discardableResult
   func persistAndEmit() -> ManagerSnapshot {
-    store.groupThreadLedger = pendingTurnLedger.snapshot()
-    _ = StorePersistence.saveAtomic(store, to: storeUrl)
+    _ = persistThreadLedger(pendingTurnLedger.snapshot())
     let snap = makeSnapshot()
     emitSnapshot(snap)
     return snap
@@ -1844,6 +1843,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let previous = store.groupThreadLedger
       store.groupThreadLedger = snapshot
       if overridePersist(snapshot) && StorePersistence.saveAtomic(store, to: storeUrl) {
+        pendingTurnLedger.noteSnapshotPersisted()
         return true
       }
       store.groupThreadLedger = previous
@@ -1852,6 +1852,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let previous = store.groupThreadLedger
     store.groupThreadLedger = snapshot
     if StorePersistence.saveAtomic(store, to: storeUrl) {
+      pendingTurnLedger.noteSnapshotPersisted()
       return true
     }
     store.groupThreadLedger = previous
@@ -7478,10 +7479,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             break
           }
           if st != "delivery_unknown" {
-            // Explicitly unsubmitted: immediately revoke (jobId, attempt); if disk write fails, latch cleanup-pending and forbid new attempts.
+            // Compute retry eligibility strictly from the original pre-submit status BEFORE cleanup persistence:
+            // terminal statuses (`route_changed`, `needs_auth`, `logged_out`, `cancelled`, etc.) must exit immediately
+            // and never continue into another send attempt even if cleanup persistence failed or later recovers.
+            let canRetrySend = (st == "no_composer" || st == "retry_soon")
             var cleanupPersisted = true
             if pocMuseMember {
-              if st != "no_composer" && st != "retry_soon" {
+              if !canRetrySend {
                 pendingTurnLedger.consumeFirstSendPermit(slot: turnSlot)
               }
               cleanupPersisted = pendingTurnLedger.revokeExplicitlyUnsubmitted(
@@ -7492,18 +7496,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                 persist: persistThreadLedger
               )
               activeGroupJobByMsg.removeValue(forKey: msgId)
-              if !cleanupPersisted {
+              if !cleanupPersisted && canRetrySend {
                 sendObj = ["ok": false, "status": "cleanup_persist_failed", "error": "明确未发送记录清理写盘失败（PoC），写盘恢复前已阻止新发送尝试"]
               }
             }
             if abortIfCancelledOrDisqualified(nil) { return nil }
+            if !canRetrySend || attempt == 19 {
+              break
+            }
             if !cleanupPersisted {
-              if attempt == 19 { break }
               try? await Task.sleep(nanoseconds: groupSendRetryDelayNs)
               continue
-            }
-            if (st != "no_composer" && st != "retry_soon") || attempt == 19 {
-              break
             }
           } else {
             if pocMuseMember {

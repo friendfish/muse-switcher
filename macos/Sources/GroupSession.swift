@@ -940,18 +940,24 @@ struct GroupSession {
                 assistantIds: $0.assistantChainIds.isEmpty ? nil : $0.assistantChainIds
               )
             },
-            pendingAttempt: state.pendingAttempt.map {
-              PersistedPendingAttempt(
-                jobId: $0.jobId,
-                attemptSeq: $0.attemptSeq,
-                sessionGen: $0.sessionGen,
-                baselineIds: $0.baselineIds,
-                knownEmptyThread: $0.knownEmptyThread
-              )
-            }
+            // Once storage recovers and saves a full snapshot, explicitly-unsubmitted attempts
+            // awaiting cleanup are excluded so reconstruction from disk preserves the cleanup fact
+            // while keeping `delivery_unknown` (`awaitingUnsubmittedCleanup == false`) unsettled.
+            pendingAttempt: (state.pendingAttempt?.awaitingUnsubmittedCleanup == true)
+              ? nil
+              : state.pendingAttempt.map {
+                PersistedPendingAttempt(
+                  jobId: $0.jobId,
+                  attemptSeq: $0.attemptSeq,
+                  sessionGen: $0.sessionGen,
+                  baselineIds: $0.baselineIds,
+                  knownEmptyThread: $0.knownEmptyThread
+                )
+              }
           )
         }
       let persistedPlaceholders = placeholderBySlot
+        .filter { !$0.value.awaitingUnsubmittedCleanup }
         .sorted { ($0.key.accountId, $0.key.groupId, $0.key.topicEpoch) < ($1.key.accountId, $1.key.groupId, $1.key.topicEpoch) }
         .map { _, ph in
           PersistedPlaceholderCreateRecord(
@@ -977,6 +983,34 @@ struct GroupSession {
       )
     }
 
+    /// Clears in-memory `awaitingUnsubmittedCleanup` latches once a full `snapshot()` (which omits them)
+    /// has been durably written to disk. Does NOT restore or grant any runtime lease or first-send permit.
+    mutating func noteSnapshotPersisted() {
+      for (k, var st) in threadsByKey where st.pendingAttempt?.awaitingUnsubmittedCleanup == true {
+        if let p = st.pendingAttempt {
+          let lk = leaseKey(p.jobId, p.attemptSeq)
+          runtimeLeases.removeValue(forKey: lk)
+          runtimeSentPrompts.removeValue(forKey: lk)
+        }
+        st.pendingAttempt = nil
+        threadsByKey[k] = st
+      }
+      for (slot, ph) in placeholderBySlot where ph.awaitingUnsubmittedCleanup {
+        let lk = leaseKey(ph.jobId, ph.attemptSeq)
+        runtimeLeases.removeValue(forKey: lk)
+        runtimeSentPrompts.removeValue(forKey: lk)
+        placeholderBySlot.removeValue(forKey: slot)
+      }
+    }
+
+    private mutating func persistCurrentSnapshot(_ persist: (GroupThreadLedgerSnapshot) -> Bool) -> Bool {
+      guard persist(snapshot()) else {
+        return false
+      }
+      noteSnapshotPersisted()
+      return true
+    }
+
     private func leaseKey(_ jobId: String, _ attemptSeq: Int) -> String {
       "\(jobId)#\(attemptSeq)"
     }
@@ -1000,7 +1034,7 @@ struct GroupSession {
         threadsByKey[k] = v
       }
       placeholderBySlot = placeholderBySlot.filter { $0.key.groupId != groupId || $0.key.topicEpoch > oldEpoch }
-      guard persist(snapshot()) else {
+      guard persistCurrentSnapshot(persist) else {
         topicEpochsByGroup = prevTopics
         threadsByKey = prevThreads
         placeholderBySlot = prevPlaceholders
@@ -1409,7 +1443,7 @@ struct GroupSession {
         confirmedBoundary: nil,
         pendingAttempt: nil
       )
-      if !persist(snapshot()) {
+      if !persistCurrentSnapshot(persist) {
         threadsByKey = prevThreads
         return false
       }
@@ -1496,7 +1530,7 @@ struct GroupSession {
         let prevThreads = threadsByKey
         state.pendingAttempt = nil
         threadsByKey[key] = state
-        guard persist(snapshot()) else {
+        guard persistCurrentSnapshot(persist) else {
           threadsByKey = prevThreads
           return false
         }
@@ -1507,7 +1541,7 @@ struct GroupSession {
       }
       let prevPlaceholders = placeholderBySlot
       placeholderBySlot.removeValue(forKey: slot)
-      guard persist(snapshot()) else {
+      guard persistCurrentSnapshot(persist) else {
         placeholderBySlot = prevPlaceholders
         return false
       }
@@ -1540,7 +1574,7 @@ struct GroupSession {
         // Attempt was explicitly unsubmitted (`no_composer` / `retry_soon` / pre-call abort) and only awaits cleanup persistence.
         state.pendingAttempt = nil
         threadsByKey[key] = state
-        guard persist(snapshot()) else {
+        guard persistCurrentSnapshot(persist) else {
           threadsByKey = prevThreads
           return .blockedUnsettled
         }
@@ -1566,7 +1600,7 @@ struct GroupSession {
         }
         state.pendingAttempt = nil
         threadsByKey[key] = state
-        guard persist(snapshot()) else {
+        guard persistCurrentSnapshot(persist) else {
           threadsByKey = prevThreads
           return .blockedUnsettled
         }
@@ -1642,7 +1676,7 @@ struct GroupSession {
         state.confirmedBoundary = boundary
         state.pendingAttempt = nil
         threadsByKey[key] = state
-        guard persist(snapshot()) else {
+        guard persistCurrentSnapshot(persist) else {
           threadsByKey = prevThreads
           return .blockedUnsettled
         }
@@ -1684,7 +1718,7 @@ struct GroupSession {
       if ph.awaitingUnsubmittedCleanup {
         let prevPlaceholders = placeholderBySlot
         placeholderBySlot.removeValue(forKey: slot)
-        guard persist(snapshot()) else {
+        guard persistCurrentSnapshot(persist) else {
           placeholderBySlot = prevPlaceholders
           return .blockedUnsettled
         }
@@ -1706,7 +1740,7 @@ struct GroupSession {
         }
         let prevPlaceholders = placeholderBySlot
         placeholderBySlot.removeValue(forKey: slot)
-        guard persist(snapshot()) else {
+        guard persistCurrentSnapshot(persist) else {
           placeholderBySlot = prevPlaceholders
           return .blockedUnsettled
         }
@@ -1792,7 +1826,7 @@ struct GroupSession {
           pendingAttempt: nil
         )
         placeholderBySlot.removeValue(forKey: slot)
-        guard persist(snapshot()) else {
+        guard persistCurrentSnapshot(persist) else {
           threadsByKey = prevThreads
           placeholderBySlot = prevPlaceholders
           return .blockedUnsettled
@@ -1865,7 +1899,7 @@ struct GroupSession {
         knownEmptyThread: permittedEmpty
       )
       threadsByKey[key] = state
-      guard persist(snapshot()) else {
+      guard persistCurrentSnapshot(persist) else {
         threadsByKey = prevThreads
         return false
       }
@@ -1929,7 +1963,7 @@ struct GroupSession {
         observedTailRole: nil,
         observedAssistantIds: []
       )
-      guard persist(snapshot()) else {
+      guard persistCurrentSnapshot(persist) else {
         placeholderBySlot = prevPlaceholders
         return false
       }
@@ -1982,7 +2016,7 @@ struct GroupSession {
         let latchedThreads = threadsByKey
         state.pendingAttempt = nil
         threadsByKey[key] = state
-        guard persist(snapshot()) else {
+        guard persistCurrentSnapshot(persist) else {
           threadsByKey = latchedThreads
           return false
         }
@@ -1998,7 +2032,7 @@ struct GroupSession {
       placeholderBySlot[slot] = ph
       let latchedPlaceholders = placeholderBySlot
       placeholderBySlot.removeValue(forKey: slot)
-      guard persist(snapshot()) else {
+      guard persistCurrentSnapshot(persist) else {
         placeholderBySlot = latchedPlaceholders
         return false
       }
@@ -2033,6 +2067,7 @@ struct GroupSession {
             state.ownerGroupId == slot.groupId,
             state.ownerTopicEpoch == slot.topicEpoch,
             var pending = state.pendingAttempt,
+            !pending.awaitingUnsubmittedCleanup,
             pending.jobId == jobId,
             pending.attemptSeq == attemptSeq else {
         return false
@@ -2050,7 +2085,7 @@ struct GroupSession {
       }
       state.pendingAttempt = pending
       threadsByKey[key] = state
-      guard persist(snapshot()) else {
+      guard persistCurrentSnapshot(persist) else {
         // Post-submit receipt save failure keeps the pre-send pendingAttempt unsettled on memory & disk.
         threadsByKey = prevThreads
         return false
@@ -2078,6 +2113,7 @@ struct GroupSession {
       let cleanUser = pinnedUserId.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !cleanUser.isEmpty,
             var ph = placeholderBySlot[slot],
+            !ph.awaitingUnsubmittedCleanup,
             ph.jobId == jobId,
             let cleanActionId = ph.createActionId, !cleanActionId.isEmpty,
             isExclusiveLeaseIntact(
@@ -2144,7 +2180,7 @@ struct GroupSession {
       let prevPlaceholders = placeholderBySlot
       ph = nextPh
       placeholderBySlot[slot] = ph
-      guard persist(snapshot()) else {
+      guard persistCurrentSnapshot(persist) else {
         placeholderBySlot = prevPlaceholders
         return false
       }
@@ -2175,6 +2211,7 @@ struct GroupSession {
       let cleanUser = pinnedUserId.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !cleanUser.isEmpty,
             let ph = placeholderBySlot[slot],
+            !ph.awaitingUnsubmittedCleanup,
             ph.jobId == jobId,
             let cleanActionId = ph.createActionId, !cleanActionId.isEmpty,
             isExclusiveLeaseIntact(
@@ -2267,7 +2304,7 @@ struct GroupSession {
         pendingAttempt: nil
       )
       placeholderBySlot.removeValue(forKey: slot)
-      guard persist(snapshot()) else {
+      guard persistCurrentSnapshot(persist) else {
         threadsByKey = prevThreads
         placeholderBySlot = prevPlaceholders
         return false
@@ -2343,7 +2380,8 @@ struct GroupSession {
       }
 
       if let pending = state.pendingAttempt {
-        guard pending.jobId == jobId,
+        guard !pending.awaitingUnsubmittedCleanup,
+              pending.jobId == jobId,
               pending.attemptSeq == operation.attemptSeq,
               pending.sessionGen == operation.sessionGen else {
           return false
@@ -2400,7 +2438,7 @@ struct GroupSession {
       state.pendingAttempt = nil
       state.confirmedBoundary = nextBoundary
       threadsByKey[key] = state
-      guard persist(snapshot()) else {
+      guard persistCurrentSnapshot(persist) else {
         threadsByKey = prevThreads
         return false
       }

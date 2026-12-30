@@ -77,7 +77,25 @@ struct GroupControllerWebKitTests {
     controller.groupCreatePollIntervalNs = 25_000_000
 
     let evidenceBook = GroupSession.MockSiteEvidenceBook()
-    controller.siteEvidenceProvider = evidenceBook.provider
+    var creationUnknownReads = 0
+    var submissionUnknownReadsByJobId: [String: Int] = [:]
+    let baseProvider = evidenceBook.provider
+    controller.siteEvidenceProvider = GroupSession.SiteEvidenceProvider(
+      readCreation: { query in
+        let res = baseProvider.readCreation(query)
+        if case .unknown = res {
+          creationUnknownReads += 1
+        }
+        return res
+      },
+      readSubmission: { query in
+        let res = baseProvider.readSubmission(query)
+        if case .unknown = res {
+          submissionUnknownReadsByJobId[query.operation.jobId, default: 0] += 1
+        }
+        return res
+      }
+    )
 
     let account = MuseAccountRecord(
       id: "acc_offline",
@@ -181,9 +199,12 @@ struct GroupControllerWebKitTests {
           window.__testAdvanceClock = (ms) => { clockOffsetMs += Number(ms || 0); };
 
           window.__testNewChatClicks = 0;
-          window.__testComposerInputs = 0;
+          window.__testComposerFills = 0;
+          window.__testRawInputEvents = 0;
           window.__testSendClicks = 0;
-          window.__testUnknownCheckCount = 0;
+          window.__testExpectedPrompt = '';
+          window.__testFeedProbeCount = 0;
+          window.__testLastProbedIds = '';
 
           const post = (payload) => {
             try {
@@ -191,8 +212,26 @@ struct GroupControllerWebKitTests {
             } catch (_) {}
           };
 
+          const feed = document.getElementById('feed');
+          const origFeedQsa = feed.querySelectorAll.bind(feed);
+          feed.querySelectorAll = (sel) => {
+            const nodes = origFeedQsa(sel);
+            if (typeof sel === 'string' && sel.includes('data-message-id') && sel.includes('data-message-role')) {
+              window.__testFeedProbeCount += 1;
+              window.__testLastProbedIds = Array.from(nodes)
+                .map((el) => (el.getAttribute('data-message-id') || '').trim())
+                .filter(Boolean)
+                .join(',');
+            }
+            return nodes;
+          };
+
+          window.__testFeedIds = () => Array.from(origFeedQsa('[data-message-id]'))
+            .map((el) => (el.getAttribute('data-message-id') || '').trim())
+            .filter(Boolean)
+            .join(',');
+
           window.__testMountRow = (id, role, text) => {
-            const feed = document.getElementById('feed');
             const art = document.createElement('article');
             art.setAttribute('data-message-id', id);
             art.setAttribute('data-message-role', role);
@@ -211,7 +250,6 @@ struct GroupControllerWebKitTests {
           };
 
           window.__testInsertAssistantBefore = (id, text, beforeId) => {
-            const feed = document.getElementById('feed');
             const beforeEl = feed.querySelector('[data-message-id="' + beforeId + '"]');
             const art = document.createElement('article');
             art.setAttribute('data-message-id', id);
@@ -226,7 +264,7 @@ struct GroupControllerWebKitTests {
           };
 
           window.__testRemoveRow = (id) => {
-            const el = document.querySelector('#feed [data-message-id="' + id + '"]');
+            const el = feed.querySelector('[data-message-id="' + id + '"]');
             if (el) { el.remove(); return true; }
             return false;
           };
@@ -235,6 +273,54 @@ struct GroupControllerWebKitTests {
           const composer = document.getElementById('composer');
           const sendBtn = document.getElementById('send');
 
+          let lastObservedComposerValue = composer.value || '';
+          const recordComposerTransition = (nextRaw) => {
+            const prevTrim = String(lastObservedComposerValue || '').trim();
+            const nextTrim = String(nextRaw || '').trim();
+            lastObservedComposerValue = String(nextRaw || '');
+            const want = String(window.__testExpectedPrompt || '').trim();
+            if (prevTrim.length === 0 && nextTrim.length > 0 && (!want || nextTrim.includes(want))) {
+              window.__testComposerFills += 1;
+            }
+          };
+
+          const taProto = HTMLTextAreaElement.prototype;
+          const origValDesc = Object.getOwnPropertyDescriptor(taProto, 'value');
+          if (origValDesc && typeof origValDesc.get === 'function' && typeof origValDesc.set === 'function') {
+            Object.defineProperty(composer, 'value', {
+              configurable: true,
+              enumerable: true,
+              get() {
+                return origValDesc.get.call(this);
+              },
+              set(v) {
+                origValDesc.set.call(this, v);
+                recordComposerTransition(v);
+              }
+            });
+            Object.defineProperty(taProto, 'value', {
+              configurable: true,
+              enumerable: origValDesc.enumerable,
+              get() {
+                return origValDesc.get.call(this);
+              },
+              set(v) {
+                origValDesc.set.call(this, v);
+                if (this === composer) recordComposerTransition(v);
+              }
+            });
+          }
+
+          window.__testResetTurnCounters = (expectedPrompt) => {
+            window.__testComposerFills = 0;
+            window.__testRawInputEvents = 0;
+            window.__testSendClicks = 0;
+            window.__testFeedProbeCount = 0;
+            window.__testLastProbedIds = '';
+            window.__testExpectedPrompt = String(expectedPrompt || '');
+            lastObservedComposerValue = composer.value || '';
+          };
+
           newBtn.addEventListener('click', () => {
             window.__testNewChatClicks += 1;
             history.pushState({}, '', '/thread/side_offline');
@@ -242,9 +328,8 @@ struct GroupControllerWebKitTests {
           });
 
           composer.addEventListener('input', () => {
-            if ((composer.value || '').trim().length > 0) {
-              window.__testComposerInputs += 1;
-            }
+            window.__testRawInputEvents += 1;
+            recordComposerTransition(composer.value || '');
           });
 
           sendBtn.addEventListener('click', () => {
@@ -279,6 +364,16 @@ struct GroupControllerWebKitTests {
       return -1
     }
 
+    func evalBool(_ expr: String) async throws -> Bool {
+      if let b = try await dedicatedView.webView.evaluateJavaScript(expr) as? Bool { return b }
+      if let num = try await dedicatedView.webView.evaluateJavaScript(expr) as? NSNumber { return num.boolValue }
+      return false
+    }
+
+    func evalString(_ expr: String) async throws -> String {
+      (try await dedicatedView.webView.evaluateJavaScript(expr) as? String) ?? ""
+    }
+
     func jsQuoted(_ s: String) -> String {
       MuseScripts.jsonString(s)
     }
@@ -286,11 +381,18 @@ struct GroupControllerWebKitTests {
     // =========================================================================
     // Scenario 1: Pre-click delayed creation evidence (new-chat clicked ONCE)
     //             + 1-frame late submission evidence with same-text old row X
-    //             (asserts X is NEVER pinned and OLD_ANSWER NEVER leaks, then
-    //             learns [u1, a1, a2, a3] and completes Turn 1 cleanly).
+    //             (confirms X & job exist in page and `.unknown` was actually
+    //             polled before U arrives, asserts X is NEVER pinned and
+    //             OLD_ANSWER NEVER leaks, then learns [u1, a1, a2, a3] and
+    //             completes Turn 1 with 1 composer fill & 1 submit).
     // =========================================================================
     var currentPhase = "turn1"
+    var observedCreationUnknownBeforeEvidence = false
     var lateFrameCheckedWithoutPinningOldRow = false
+
+    _ = try await dedicatedView.webView.evaluateJavaScript(
+      "window.__testResetTurnCounters(\(jsQuoted("首轮离线核验问题"))); true"
+    )
 
     bridge.onEvent = { body in
       let eventType = (body["type"] as? String) ?? ""
@@ -299,34 +401,77 @@ struct GroupControllerWebKitTests {
         guard let createOp = controller.activeCreateOperationForTesting(accountId: account.id, groupId: group.id) else {
           fatalError("activeCreateOperation missing when #new-chat was clicked")
         }
-        // Delay creation evidence so at least one creation-wait poll observes `.unknown` without clicking `#new-chat` again:
+        // Deterministically wait until `evaluateCreationGate` has actually queried `.unknown` at least once
+        // after `#new-chat` was clicked, proving creation waits read-only without clicking `#new-chat` again:
         Task { @MainActor in
-          try? await Task.sleep(nanoseconds: 55_000_000)
+          for _ in 0..<200 {
+            if creationUnknownReads >= 1 {
+              observedCreationUnknownBeforeEvidence = true
+              break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+          }
           evidenceBook.recordDirectCreation(operation: createOp, formalThreadId: "side_offline")
         }
       } else if eventType == "send_clicked" {
         let submittedPrompt = (body["prompt"] as? String) ?? ""
         if currentPhase == "turn1" {
           Task { @MainActor in
-            guard let submitOp1 = controller.activeSubmitOperationForTesting(messageId: "m_turn1") else {
+            var activeOpOpt: GroupSession.SubmitOperationKey? = nil
+            for _ in 0..<100 {
+              if let op = controller.activeSubmitOperationForTesting(messageId: "m_turn1") {
+                activeOpOpt = op
+                break
+              }
+              try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            guard let submitOp1 = activeOpOpt else {
               fatalError("activeSubmitOperation missing after Turn 1 send click")
             }
-            // Mount same-text old user row X + OLD_ANSWER BEFORE recording submission evidence:
+
+            // Mount same-text old user row X + OLD_ANSWER BEFORE recording submission evidence,
+            // and deterministically confirm BOTH old row X and in-page job entry exist:
             _ = try? await dedicatedView.webView.evaluateJavaScript(
               "window.__testMountRow('X', 'user', \(jsQuoted(submittedPrompt))); window.__testMountRow('X_ans', 'assistant', 'OLD_ANSWER'); true"
             )
-            // Let >= 2 poll intervals run while SubmissionEvidence is `.unknown`:
-            try? await Task.sleep(nanoseconds: 95_000_000)
+            var oldRowAndJobReady = false
+            for _ in 0..<100 {
+              let ready = (try? await evalBool(
+                "Boolean(document.querySelector('#feed [data-message-id=\"X\"]') && document.querySelector('#feed [data-message-id=\"X_ans\"]') && window.__museGroupJobs && window.__museGroupJobs[\(jsQuoted(submitOp1.jobId))])"
+              )) ?? false
+              if ready {
+                oldRowAndJobReady = true
+                break
+              }
+              try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            precondition(oldRowAndJobReady, "Old row X / X_ans or in-page job was not present before checking late-evidence frame")
 
-            let pinnedOnUnknownFrame = (try? await dedicatedView.webView.evaluateJavaScript(
+            // Deterministically wait until `readSubmission` has actually been polled in `.unknown` state
+            // AFTER old row X and OLD_ANSWER were mounted in DOM:
+            let unknownBaseline = submissionUnknownReadsByJobId[submitOp1.jobId] ?? 0
+            var observedUnknownAfterOldRow = false
+            for _ in 0..<200 {
+              if (submissionUnknownReadsByJobId[submitOp1.jobId] ?? 0) >= unknownBaseline + 2 {
+                observedUnknownAfterOldRow = true
+                break
+              }
+              try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            precondition(observedUnknownAfterOldRow, "Did not observe >=2 .unknown submission polls after mounting old row X")
+
+            let jobStillPresent = (try? await evalBool(
+              "Boolean(window.__museGroupJobs && window.__museGroupJobs[\(jsQuoted(submitOp1.jobId))])"
+            )) ?? false
+            let pinnedOnUnknownFrame = (try? await evalString(
               "(window.__museGroupJobs && window.__museGroupJobs[\(jsQuoted(submitOp1.jobId))] && window.__museGroupJobs[\(jsQuoted(submitOp1.jobId))].pinnedUserId) || ''"
-            ) as? String) ?? ""
+            )) ?? ""
             let msgContentWhileUnknown = controller.currentStoreForTesting.groupChats
               .first(where: { $0.id == group.id })?
               .messages.first(where: { $0.id == "m_turn1" })?.content ?? ""
             precondition(
-              pinnedOnUnknownFrame.isEmpty && !msgContentWhileUnknown.contains("OLD_ANSWER"),
-              "Late-evidence unknown frame pinned old row '\(pinnedOnUnknownFrame)' or leaked OLD_ANSWER ('\(msgContentWhileUnknown)')"
+              jobStillPresent && pinnedOnUnknownFrame.isEmpty && !msgContentWhileUnknown.contains("OLD_ANSWER"),
+              "Late-evidence unknown frame lost job (\(jobStillPresent)), pinned old row '\(pinnedOnUnknownFrame)', or leaked OLD_ANSWER ('\(msgContentWhileUnknown)')"
             )
             lateFrameCheckedWithoutPinningOldRow = true
 
@@ -341,12 +486,25 @@ struct GroupControllerWebKitTests {
               true
               """
             )
-            try? await Task.sleep(nanoseconds: 85_000_000)
+            for _ in 0..<200 {
+              let tail = controller.ledgerSnapshotForTesting.threads
+                .first(where: { $0.threadId == "side_offline" })?.confirmedBoundary?.tailId
+              if tail == "a3" { break }
+              try? await Task.sleep(nanoseconds: 10_000_000)
+            }
             _ = try? await dedicatedView.webView.evaluateJavaScript("window.__testAdvanceClock(25000); true")
           }
         } else if currentPhase == "turn2_ok" {
           Task { @MainActor in
-            guard let submitOp2 = controller.activeSubmitOperationForTesting(messageId: "m_turn2_ok") else {
+            var activeOp2Opt: GroupSession.SubmitOperationKey? = nil
+            for _ in 0..<100 {
+              if let op = controller.activeSubmitOperationForTesting(messageId: "m_turn2_ok") {
+                activeOp2Opt = op
+                break
+              }
+              try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            guard let submitOp2 = activeOp2Opt else {
               fatalError("activeSubmitOperation missing after Turn 2 send click")
             }
             evidenceBook.recordSubmission(operation: submitOp2, formalThreadId: "side_offline", userId: "u2")
@@ -357,7 +515,12 @@ struct GroupControllerWebKitTests {
               true
               """
             )
-            try? await Task.sleep(nanoseconds: 85_000_000)
+            for _ in 0..<200 {
+              let tail = controller.ledgerSnapshotForTesting.threads
+                .first(where: { $0.threadId == "side_offline" })?.confirmedBoundary?.tailId
+              if tail == "b1" { break }
+              try? await Task.sleep(nanoseconds: 10_000_000)
+            }
             _ = try? await dedicatedView.webView.evaluateJavaScript("window.__testAdvanceClock(25000); true")
           }
         }
@@ -389,11 +552,16 @@ struct GroupControllerWebKitTests {
       rawContent: "首轮离线核验问题"
     )
     let newChatClicks = try await evalInt("window.__testNewChatClicks")
-    let t1Inputs = try await evalInt("window.__testComposerInputs")
+    let t1Fills = try await evalInt("window.__testComposerFills")
+    let t1RawInputs = try await evalInt("window.__testRawInputEvents")
     let t1Sends = try await evalInt("window.__testSendClicks")
+    precondition(observedCreationUnknownBeforeEvidence, "Did not observe .unknown creation poll before creation evidence arrived")
     precondition(lateFrameCheckedWithoutPinningOldRow, "Did not verify late-evidence unknown frame before U arrived")
     precondition(newChatClicks == 1, "Expected exactly 1 new-chat click under delayed creation evidence, got \(newChatClicks)")
-    precondition(t1Inputs == 1 && t1Sends == 1, "Expected 1 input and 1 send on Turn 1, got inputs=\(t1Inputs), sends=\(t1Sends)")
+    precondition(
+      t1Fills == 1 && t1Sends == 1 && t1RawInputs > 0,
+      "Expected 1 composer fill and 1 send on Turn 1, got fills=\(t1Fills), rawInputEvents=\(t1RawInputs), sends=\(t1Sends)"
+    )
     guard let r1 = reply1,
           r1.contains("第一段内容。") && r1.contains("第二段内容。") && r1.contains("第三段内容。"),
           !r1.contains("OLD_ANSWER") else {
@@ -404,17 +572,24 @@ struct GroupControllerWebKitTests {
       confirmedAfterT1?.userId == "u1" && confirmedAfterT1?.assistantIds == ["a1", "a2", "a3"],
       "Expected confirmed boundary [u1, a1, a2, a3], got \(String(describing: confirmedAfterT1))"
     )
-    print("PASS native runSingleMemberTurn: pre-click delayed creation (1 click) + late submission evidence did not pin old row X")
+    print("PASS native runSingleMemberTurn: pre-click delayed creation (1 click) + late submission evidence did not pin old row X (fills=1, sends=1)")
 
     // =========================================================================
     // Scenario 2: Remove middle assistant segment `a2` ([u1, a1, a3]) ->
-    //             assert actual composer inputs == 0, send clicks == 0, and
-    //             0 partial pendingAttempt snapshot; then restore `a2` ->
-    //             assert Turn 2 sends once and completes cleanly.
+    //             confirm `a2` removal succeeded, deterministically observe
+    //             pre-send probing against `[X,X_ans,u1,a1,a3]`, and assert
+    //             composer fills == 0, raw input events == 0, send clicks == 0,
+    //             and nil pendingAttempt; then restore `a2` -> assert Turn 2
+    //             fills once, sends once, and completes cleanly.
     // =========================================================================
     currentPhase = "turn2_blocked"
-    _ = try await dedicatedView.webView.evaluateJavaScript(
-      "window.__testComposerInputs = 0; window.__testSendClicks = 0; window.__testRemoveRow('a2')"
+    let removedA2 = try await evalBool(
+      "window.__testResetTurnCounters(\(jsQuoted("缺中间段时不应发出"))); window.__testRemoveRow('a2')"
+    )
+    let feedAfterRemove = try await evalString("window.__testFeedIds()")
+    precondition(
+      removedA2 && feedAfterRemove == "X,X_ans,u1,a1,a3",
+      "Expected removing middle segment a2 to succeed with feed X,X_ans,u1,a1,a3, got removed=\(removedA2), feed=\(feedAfterRemove)"
     )
 
     controller.prepareOfflineTurnRowForTesting(
@@ -443,29 +618,45 @@ struct GroupControllerWebKitTests {
         rawContent: "缺中间段时不应发出"
       )
     }
-    // Allow multiple pre-send probe retries while `a2` is missing:
-    try await Task.sleep(nanoseconds: 120_000_000)
-    let inputsWhileMissing = try await evalInt("window.__testComposerInputs")
+    var observedMissingSegmentProbes = false
+    for _ in 0..<200 {
+      let probes = try await evalInt("window.__testFeedProbeCount")
+      let lastProbed = try await evalString("window.__testLastProbedIds")
+      // 1 initial route probe + >= 2 send-loop probes observing missing `a2`
+      if probes >= 3 && lastProbed == "X,X_ans,u1,a1,a3" {
+        observedMissingSegmentProbes = true
+        break
+      }
+      try await Task.sleep(nanoseconds: 15_000_000)
+    }
+    precondition(observedMissingSegmentProbes, "Did not observe pre-send probes inspecting missing-middle-segment DOM [X,X_ans,u1,a1,a3]")
+
+    let fillsWhileMissing = try await evalInt("window.__testComposerFills")
+    let rawInputsWhileMissing = try await evalInt("window.__testRawInputEvents")
     let sendsWhileMissing = try await evalInt("window.__testSendClicks")
     let pendingWhileMissing = controller.ledgerSnapshotForTesting.threads
       .first(where: { $0.threadId == "side_offline" })?.pendingAttempt
     precondition(
-      inputsWhileMissing == 0 && sendsWhileMissing == 0 && pendingWhileMissing == nil,
-      "Missing middle segment a2 must produce 0 inputs, 0 submits, and nil pendingAttempt (got inputs=\(inputsWhileMissing), sends=\(sendsWhileMissing), pending=\(String(describing: pendingWhileMissing)))"
+      fillsWhileMissing == 0 && rawInputsWhileMissing == 0 && sendsWhileMissing == 0 && pendingWhileMissing == nil,
+      "Missing middle segment a2 must produce 0 fills, 0 raw inputs, 0 submits, and nil pendingAttempt (got fills=\(fillsWhileMissing), rawInputs=\(rawInputsWhileMissing), sends=\(sendsWhileMissing), pending=\(String(describing: pendingWhileMissing)))"
     )
 
     controller.stopOfflineMessageForTesting(groupId: group.id, messageId: "m_turn2_blocked")
     let blockedResult = await blockedTask.value
-    let inputsAfterStop = try await evalInt("window.__testComposerInputs")
+    let fillsAfterStop = try await evalInt("window.__testComposerFills")
+    let rawInputsAfterStop = try await evalInt("window.__testRawInputEvents")
     let sendsAfterStop = try await evalInt("window.__testSendClicks")
-    precondition(blockedResult == nil && inputsAfterStop == 0 && sendsAfterStop == 0)
-    print("PASS native runSingleMemberTurn: missing middle segment [u1, a1, a3] performed 0 composer inputs and 0 submits")
+    precondition(blockedResult == nil && fillsAfterStop == 0 && rawInputsAfterStop == 0 && sendsAfterStop == 0)
+    print("PASS native runSingleMemberTurn: missing middle segment [u1, a1, a3] observed by probe with 0 fills, 0 raw inputs, and 0 submits")
 
-    // Restore middle segment `a2` in order `[u1, a1, a2, a3]` and verify Turn 2 sends once and finishes normally:
+    // Restore middle segment `a2` in order `[u1, a1, a2, a3]` and verify Turn 2 fills once, sends once, and finishes normally:
     currentPhase = "turn2_ok"
     _ = try await dedicatedView.webView.evaluateJavaScript(
-      "window.__testInsertAssistantBefore('a2', '第二段内容。', 'a3'); true"
+      "window.__testResetTurnCounters(\(jsQuoted("恢复完整历史后的第二问"))); window.__testInsertAssistantBefore('a2', '第二段内容。', 'a3'); true"
     )
+    let feedAfterRestore = try await evalString("window.__testFeedIds()")
+    precondition(feedAfterRestore == "X,X_ans,u1,a1,a2,a3", "Expected restored feed X,X_ans,u1,a1,a2,a3, got \(feedAfterRestore)")
+
     controller.prepareOfflineTurnRowForTesting(
       groupId: group.id,
       message: GroupChatMessage(
@@ -490,12 +681,13 @@ struct GroupControllerWebKitTests {
       msgId: "m_turn2_ok",
       rawContent: "恢复完整历史后的第二问"
     )
-    let t2Inputs = try await evalInt("window.__testComposerInputs")
+    let t2Fills = try await evalInt("window.__testComposerFills")
+    let t2RawInputs = try await evalInt("window.__testRawInputEvents")
     let t2Sends = try await evalInt("window.__testSendClicks")
     precondition(
-      reply2 == "恢复中间段后第二轮正常完成。" && t2Inputs == 1 && t2Sends == 1,
-      "Expected Turn 2 normal completion with 1 input & 1 submit after restoring a2, got reply=\(String(describing: reply2)), inputs=\(t2Inputs), sends=\(t2Sends)"
+      reply2 == "恢复中间段后第二轮正常完成。" && t2Fills == 1 && t2Sends == 1 && t2RawInputs > 0,
+      "Expected Turn 2 normal completion with 1 fill & 1 submit after restoring a2, got reply=\(String(describing: reply2)), fills=\(t2Fills), rawInputEvents=\(t2RawInputs), sends=\(t2Sends)"
     )
-    print("PASS native runSingleMemberTurn: restoring [u1, a1, a2, a3] sent once and completed Turn 2 cleanly")
+    print("PASS native runSingleMemberTurn: restoring [u1, a1, a2, a3] filled once, sent once, and completed Turn 2 cleanly")
   }
 }

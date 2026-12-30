@@ -1202,14 +1202,18 @@ export function createEndToEndFlowHarness(opts?: {
     const epochsObj: Record<string, number> = {};
     for (const [g, ep] of topicEpochsByGroup.entries()) epochsObj[g] = ep;
     const diskThreads = Array.from(threadsById.values()).map((t) => {
-      if (!t.pendingAttempt) return t;
+      if (!t.pendingAttempt || t.pendingAttempt.awaitingUnsubmittedCleanup) {
+        return { ...t, pendingAttempt: null };
+      }
       const { awaitingUnsubmittedCleanup: _runtimeOnly, ...persistedPending } = t.pendingAttempt;
       return { ...t, pendingAttempt: persistedPending };
     });
-    const diskPlaceholders = Array.from(placeholdersBySlot.values()).map((p) => {
-      const { awaitingUnsubmittedCleanup: _runtimeOnly, ...persistedPh } = p;
-      return persistedPh;
-    });
+    const diskPlaceholders = Array.from(placeholdersBySlot.values())
+      .filter((p) => !p.awaitingUnsubmittedCleanup)
+      .map((p) => {
+        const { awaitingUnsubmittedCleanup: _runtimeOnly, ...persistedPh } = p;
+        return persistedPh;
+      });
     return JSON.parse(
       JSON.stringify({
         topicEpochs: epochsObj,
@@ -1221,9 +1225,29 @@ export function createEndToEndFlowHarness(opts?: {
 
   let lastSavedDiskJson = JSON.stringify(snapshotLedger());
 
+  function noteSnapshotPersisted() {
+    for (const t of threadsById.values()) {
+      if (t.pendingAttempt?.awaitingUnsubmittedCleanup) {
+        const lk = `${t.pendingAttempt.jobId}#${t.pendingAttempt.attemptSeq}`;
+        runtimeLeases.delete(lk);
+        runtimeSentPrompts.delete(lk);
+        t.pendingAttempt = null;
+      }
+    }
+    for (const [sk, p] of [...placeholdersBySlot.entries()]) {
+      if (p.awaitingUnsubmittedCleanup) {
+        const lk = `${p.jobId}#${p.attemptSeq}`;
+        runtimeLeases.delete(lk);
+        runtimeSentPrompts.delete(lk);
+        placeholdersBySlot.delete(sk);
+      }
+    }
+  }
+
   function persistLedger(): boolean {
     if (diskSaveShouldFail) return false;
     lastSavedDiskJson = JSON.stringify(snapshotLedger());
+    noteSnapshotPersisted();
     return true;
   }
 
@@ -2468,7 +2492,8 @@ export function createEndToEndFlowHarness(opts?: {
       if (!sendObj.ok) {
         lastStatus = String(sendObj.status || "error");
         if (lastStatus !== "delivery_unknown") {
-          if (lastStatus !== "no_composer" && lastStatus !== "retry_soon") {
+          const canRetrySend = lastStatus === "no_composer" || lastStatus === "retry_soon";
+          if (!canRetrySend) {
             firstSendPermitsBySlot.delete(sk);
           }
           runtimeLeases.delete(lk);
@@ -2500,7 +2525,10 @@ export function createEndToEndFlowHarness(opts?: {
           diskSaveShouldFail = prevFailFlag;
 
           activeTask = null;
-          if (sendOpts?.stopDuringRetryWait && (lastStatus === "retry_soon" || lastStatus === "no_composer")) {
+          if (!canRetrySend) {
+            return { sent: false, jobId, attemptSeq, blockedReason: lastStatus };
+          }
+          if (sendOpts?.stopDuringRetryWait) {
             return { sent: false, jobId, attemptSeq, blockedReason: `stopped_during_${lastStatus}_wait` };
           }
           if (!cleanupSaved) {
@@ -2508,7 +2536,7 @@ export function createEndToEndFlowHarness(opts?: {
             if (attemptSeq + 1 < maxAttempts) continue;
             return { sent: false, jobId, attemptSeq, blockedReason: "cleanup_persist_failed" };
           }
-          if ((lastStatus === "no_composer" || lastStatus === "retry_soon") && attemptSeq + 1 < maxAttempts) {
+          if (attemptSeq + 1 < maxAttempts) {
             continue;
           }
           return { sent: false, jobId, attemptSeq, blockedReason: lastStatus };
@@ -3107,6 +3135,7 @@ export function createEndToEndFlowHarness(opts?: {
     getGroupBoundUrl: (gid = defaultGroupId) => groupBoundUrls.get(gid) ?? null,
     getLastSavedDiskJson: () => lastSavedDiskJson,
     getDiskSnapshot: (): LedgerDiskSnapshot => JSON.parse(lastSavedDiskJson),
+    persistFullSnapshotToDisk: () => persistLedger(),
     setDiskSaveShouldFail: (v: boolean) => {
       diskSaveShouldFail = v;
     },
@@ -3164,7 +3193,7 @@ export function createDispatchLifecycleHarness() {
     string,
     { generation: number; awaitingRecovery: boolean; pendingLoginVerification: boolean; authState: string; hasPageError: boolean; deleted: boolean }
   >();
-  const externalAgents = new Map<string, { generation: number; deleted: boolean; backupId?: string }>();
+  const externalAgents = new Map<string, { generation: number; deleted: boolean }>();
   const groups = new Map<
     string,
     { id: string; members: SimMemberKey[]; memberEpochs: Map<string, number>; messages: SimGroupMessage[] }
@@ -3246,15 +3275,14 @@ export function createDispatchLifecycleHarness() {
     retireMemberTurns([{ kind: "muse", id }], null, "账号已删除，已停止本轮输出");
   }
 
-  function addExternalAgent(id: string, backupId?: string) {
+  function addExternalAgent(id: string) {
     const prev = externalAgents.get(id);
     if (prev) {
       prev.generation += 1;
       prev.deleted = false;
-      prev.backupId = backupId;
       return;
     }
-    externalAgents.set(id, { generation: 0, deleted: false, backupId });
+    externalAgents.set(id, { generation: 0, deleted: false });
   }
 
   function deleteExternalAgent(id: string) {
@@ -3472,17 +3500,20 @@ export function createDispatchLifecycleHarness() {
     }
 
     if (hookRes && hookRes.failPrimary && params.member.kind !== "muse") {
-      const ext = externalAgents.get(params.member.id);
-      const backupId = ext?.backupId;
-      if (backupId) {
-        const backupKey: SimMemberKey = { kind: params.member.kind, id: backupId };
-        // Checkpoint 4 (pre-automatic-failover): automatic backup failover MUST pick an in-group qualified member!
-        if (
-          (messageTurnGen.get(params.msgId) ?? 0) === params.expectedMsgGen &&
-          isDispatchQualified(params.groupId, params.member, params.snap, requireMembership) &&
-          isDispatchQualified(params.groupId, backupKey, params.snap, true)
-        ) {
-          externalTransportCalls.push(backupId);
+      // Checkpoint 4 (pre-automatic-failover): mirrors AppController.swift:6256-6262
+      // (`eligibleMembers(for: g).filter { isDispatchQualified(...) }` + `pickAutoChannel(..., excluded: [member.key])`).
+      if (
+        (messageTurnGen.get(params.msgId) ?? 0) === params.expectedMsgGen &&
+        isDispatchQualified(params.groupId, params.member, params.snap, requireMembership)
+      ) {
+        const backupKey = g.members.find(
+          (m) =>
+            m.kind === params.member.kind &&
+            m.id !== params.member.id &&
+            isDispatchQualified(params.groupId, m, params.snap, true)
+        );
+        if (backupKey) {
+          externalTransportCalls.push(backupKey.id);
           row.sender = backupKey;
           row.content = params.replyText ?? "备用成员回复";
           row.status = "done";
