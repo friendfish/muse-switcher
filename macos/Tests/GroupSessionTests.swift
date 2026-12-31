@@ -2898,6 +2898,432 @@ enum GroupSessionTests {
       }
     }
 
+    test("Review #6569963783 Item 1 & 2: PendingTurnLedger reuses one-time stop request across [a1]->[a1,a2]->[a1,a2,a3], gates allowComposerStop to unbroken send Source, and atomically consumes/tombstones once") {
+      let session = GroupSession()
+      let doc1 = UUID()
+      let doc2 = UUID()
+      let src1 = session.source(view: view, document: doc1)
+      let src2 = session.source(view: view, document: doc2)
+      var ledger = GroupSession.PendingTurnLedger()
+      let book = GroupSession.MockSiteEvidenceBook()
+      let provider = book.provider
+      let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc_stop", groupId: "g_stop", topicEpoch: 0)
+
+      try check(ledger.verifyOrBindFormalThread(slot: slot, threadId: "side_stop", persist: { _ in true }))
+      let op1 = GroupSession.SubmitOperationKey(
+        accountId: "acc_stop",
+        groupId: "g_stop",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        jobId: "job_stop_1",
+        attemptSeq: 0
+      )
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot,
+        formalThreadId: "side_stop",
+        jobId: op1.jobId,
+        attemptSeq: op1.attemptSeq,
+        sessionGen: op1.sessionGen,
+        baselineIds: ["hq", "ha"],
+        knownEmptyThread: false,
+        sendSource: src1,
+        persist: { _ in true }
+      ) == .proceed)
+      book.recordVerifiedSubmission(operation: op1, formalThreadId: "side_stop", userId: "u_stop_1", verifiedSource: src1)
+
+      // Frame 0: only u_stop_1 confirmed (no assistant row yet) -> request created with allowComposerStop == false:
+      try check(ledger.notePollConfirmed(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op1,
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        pinnedUserId: "u_stop_1",
+        firstAssistantId: nil,
+        tailRowId: "u_stop_1",
+        tailRowRole: "user",
+        turnAssistantIds: [],
+        evidenceProvider: provider,
+        persist: { _ in true }
+      ))
+      let snap0 = ledger.refreshTargetedStopRequest(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op1,
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        baselineIds: ["hq", "ha"],
+        composerStopEligibleOnPage: true,
+        evidenceProvider: provider
+      )
+      try check(snap0 != nil && snap0?.allowComposerStop == false && snap0?.tailRowRole == "user")
+
+      // Frame 1: [a1] confirmed on unbroken initial send Source -> SAME requestId reused, allowComposerStop == true!
+      try check(ledger.notePollConfirmed(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op1,
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        pinnedUserId: "u_stop_1",
+        firstAssistantId: "a1",
+        tailRowId: "a1",
+        tailRowRole: "assistant",
+        turnAssistantIds: ["a1"],
+        evidenceProvider: provider,
+        persist: { _ in true }
+      ))
+      let snap1 = ledger.refreshTargetedStopRequest(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op1,
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        baselineIds: ["hq", "ha"],
+        composerStopEligibleOnPage: true,
+        evidenceProvider: provider
+      )
+      try check(
+        snap1?.requestId == snap0?.requestId &&
+        snap1?.documentBinding == doc1.uuidString &&
+        snap1?.assistantIds == ["a1"] &&
+        snap1?.tailRowId == "a1" &&
+        snap1?.allowComposerStop == true
+      )
+
+      // Frame 2 & 3: multi-segment assistant growth [a1, a2] -> [a1, a2, a3] reuses the EXACT SAME requestId:
+      for chain in [["a1", "a2"], ["a1", "a2", "a3"]] {
+        let lastId = chain.last!
+        try check(ledger.notePollConfirmed(
+          slot: slot,
+          formalThreadId: "side_stop",
+          operation: op1,
+          currentSource: src1,
+          currentAccountGen: session.generation,
+          pinnedUserId: "u_stop_1",
+          firstAssistantId: "a1",
+          tailRowId: lastId,
+          tailRowRole: "assistant",
+          turnAssistantIds: chain,
+          evidenceProvider: provider,
+          persist: { _ in true }
+        ))
+        let refreshed = ledger.refreshTargetedStopRequest(
+          slot: slot,
+          formalThreadId: "side_stop",
+          operation: op1,
+          currentSource: src1,
+          currentAccountGen: session.generation,
+          baselineIds: ["hq", "ha"],
+          composerStopEligibleOnPage: true,
+          evidenceProvider: provider
+        )
+        try check(
+          refreshed?.requestId == snap0?.requestId &&
+          refreshed?.firstAssistantId == "a1" &&
+          refreshed?.assistantIds == chain &&
+          refreshed?.tailRowId == lastId &&
+          refreshed?.allowComposerStop == true
+        )
+      }
+
+      // Atomic consumeTargetedStopRequest ("取出并作废请求"): first consume returns snapshot, second consume & future refresh return nil!
+      let consumed1 = ledger.consumeTargetedStopRequest(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op1,
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        evidenceProvider: provider
+      )
+      try check(
+        consumed1?.requestId == snap0?.requestId &&
+        consumed1?.assistantIds == ["a1", "a2", "a3"] &&
+        consumed1?.tailRowId == "a3" &&
+        consumed1?.allowComposerStop == true
+      )
+      try check(ledger.activeTargetedStopRequest(forOperation: op1) == nil)
+      try check(ledger.consumeTargetedStopRequest(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op1,
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        evidenceProvider: provider
+      ) == nil)
+      try check(ledger.refreshTargetedStopRequest(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op1,
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        baselineIds: ["hq", "ha"],
+        composerStopEligibleOnPage: true,
+        evidenceProvider: provider
+      ) == nil)
+
+      // Turn 2: verify composerDisqualified latch & post-reload Source change (`src2 != src1`) disallowing composer stop,
+      // plus permanent invalidation preventing any future stop request on that operation:
+      let op2 = GroupSession.SubmitOperationKey(
+        accountId: "acc_stop",
+        groupId: "g_stop",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        jobId: "job_stop_2",
+        attemptSeq: 0
+      )
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot,
+        formalThreadId: "side_stop",
+        jobId: op2.jobId,
+        attemptSeq: op2.attemptSeq,
+        sessionGen: op2.sessionGen,
+        baselineIds: ["hq", "ha", "u_stop_1", "a1", "a2", "a3"],
+        knownEmptyThread: false,
+        sendSource: src1,
+        persist: { _ in true }
+      ) == .proceed)
+      book.recordVerifiedSubmission(operation: op2, formalThreadId: "side_stop", userId: "u_stop_2", verifiedSource: src1)
+      try check(ledger.notePollConfirmed(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op2,
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        pinnedUserId: "u_stop_2",
+        firstAssistantId: "b1",
+        tailRowId: "b1",
+        tailRowRole: "assistant",
+        turnAssistantIds: ["b1"],
+        evidenceProvider: provider,
+        persist: { _ in true }
+      ))
+      let t2Initial = ledger.refreshTargetedStopRequest(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op2,
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        baselineIds: ["hq", "ha", "u_stop_1", "a1", "a2", "a3"],
+        composerStopEligibleOnPage: true,
+        evidenceProvider: provider
+      )
+      try check(t2Initial?.allowComposerStop == true)
+
+      // Once composer eligibility drops on a frame, composerDisqualified latches even if page later claims eligible:
+      let t2Dropped = ledger.refreshTargetedStopRequest(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op2,
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        baselineIds: ["hq", "ha", "u_stop_1", "a1", "a2", "a3"],
+        composerStopEligibleOnPage: false,
+        evidenceProvider: provider
+      )
+      try check(t2Dropped?.requestId == t2Initial?.requestId && t2Dropped?.allowComposerStop == false)
+      let t2Reclaimed = ledger.refreshTargetedStopRequest(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op2,
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        baselineIds: ["hq", "ha", "u_stop_1", "a1", "a2", "a3"],
+        composerStopEligibleOnPage: true,
+        evidenceProvider: provider
+      )
+      try check(t2Reclaimed?.requestId == t2Initial?.requestId && t2Reclaimed?.allowComposerStop == false)
+
+      // After in-place reload (`src2 != src1`), old doc request is invalidated and refreshed request on `src2` keeps allowComposerStop == false:
+      ledger.noteViewNavigation(accountId: "acc_stop")
+      try check(ledger.activeTargetedStopRequest(forOperation: op2) == nil)
+      let t2AfterReload = ledger.refreshTargetedStopRequest(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op2,
+        currentSource: src2,
+        currentAccountGen: session.generation,
+        baselineIds: ["hq", "ha", "u_stop_1", "a1", "a2", "a3"],
+        composerStopEligibleOnPage: true,
+        evidenceProvider: provider
+      )
+      try check(t2AfterReload != nil && t2AfterReload?.requestId != t2Initial?.requestId && t2AfterReload?.allowComposerStop == false)
+
+      // Permanent invalidation (e.g. route_departed / regenerated / busy_idle_busy) kills the request permanently:
+      ledger.invalidateTargetedStopRequest(forOperation: op2, permanent: true)
+      try check(ledger.activeTargetedStopRequest(forOperation: op2) == nil)
+      try check(ledger.consumeTargetedStopRequest(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op2,
+        currentSource: src2,
+        currentAccountGen: session.generation,
+        evidenceProvider: provider
+      ) == nil)
+      try check(ledger.refreshTargetedStopRequest(
+        slot: slot,
+        formalThreadId: "side_stop",
+        operation: op2,
+        currentSource: src2,
+        currentAccountGen: session.generation,
+        baselineIds: ["hq", "ha", "u_stop_1", "a1", "a2", "a3"],
+        composerStopEligibleOnPage: true,
+        evidenceProvider: provider
+      ) == nil)
+    }
+
+    test("Review #6569963783 Item 3: beginStop & applyStopReceipt preserve 本地已停、远端未确认 semantics and reject stale stop callbacks after new turn starts") {
+      let session = GroupSession()
+      let doc1 = UUID()
+      let doc2 = UUID()
+      let src1 = session.source(view: view, document: doc1)
+      let src2 = session.source(view: view, document: doc2)
+      let member = MemberKey(kind: "muse", id: "acc_1")
+
+      var chats = [
+        GroupChatRecord(
+          id: "g_stop_sem",
+          name: "Stop Semantics",
+          members: [member],
+          createdAtMs: 1_700_000_000_000,
+          messages: [
+            GroupChatMessage(
+              id: "u_round_1",
+              role: "user",
+              sender: nil,
+              senderName: "User",
+              content: "问题 1",
+              createdAtMs: 1_700_000_000_001,
+              status: "done",
+              targets: [member],
+              error: nil,
+              stageLabel: nil,
+              hopDepth: 0,
+              autoRoutedChannel: nil
+            ),
+            GroupChatMessage(
+              id: "m_round_1",
+              role: "assistant",
+              sender: member,
+              senderName: "Muse",
+              content: "已采集到第 51 行",
+              createdAtMs: 1_700_000_000_002,
+              status: "streaming",
+              targets: [member],
+              error: nil,
+              stageLabel: nil,
+              hopDepth: 0,
+              autoRoutedChannel: nil
+            )
+          ],
+          sharedContext: "",
+          sharedSkills: [],
+          memberRoles: [],
+          workflowMode: "parallel",
+          maxRelayHops: 2,
+          threadBindings: []
+        )
+      ]
+
+      let initNotice = GroupSession.beginStop(groupId: "g_stop_sem", pocEnabled: true, in: &chats)
+      try check(initNotice == GroupSession.unconfirmedStopNotice)
+      try check(chats[0].messages[1].status == "stopped")
+      try check(chats[0].messages[1].error == GroupSession.unconfirmedStopMessageError)
+
+      let clickedJson = #"{"clicked":true,"cancelledJobs":0,"target":"current_turn","mode":"current_turn","abortedStreams":0}"#
+      let clickedReceipt = try JSONDecoder().decode(GroupSession.StopReceipt.self, from: Data(clickedJson.utf8))
+      let appliedNotice = GroupSession.applyStopReceipt(
+        clickedReceipt,
+        requestedMode: .currentTurn,
+        groupId: "g_stop_sem",
+        messageId: "m_round_1",
+        expectedRunGen: 1,
+        currentRunGen: 1,
+        expectedMsgGen: 0,
+        generations: ["m_round_1": 0],
+        expectedSource: src1,
+        currentSource: src1,
+        in: &chats
+      )
+      let expectedTriggeredWording = "已停止本地采集；已触发本轮停止控件（current_turn），服务端是否中断仍待刷新确认"
+      try check(appliedNotice == expectedTriggeredWording)
+      try check(chats[0].messages[1].error == expectedTriggeredWording)
+      try check(chats[0].messages[1].content == "已采集到第 51 行")
+
+      // Non-clicked classifications (`unscoped` / `ambiguous`) keep unconfirmed remote wording as well:
+      for targetStr in ["unscoped", "ambiguous"] {
+        let noClickJson = "{\"clicked\":false,\"cancelledJobs\":0,\"target\":\"\(targetStr)\",\"mode\":\"current_turn\",\"abortedStreams\":0}"
+        let noClickReceipt = try JSONDecoder().decode(GroupSession.StopReceipt.self, from: Data(noClickJson.utf8))
+        let noClickNotice = GroupSession.applyStopReceipt(
+          noClickReceipt,
+          requestedMode: .currentTurn,
+          groupId: "g_stop_sem",
+          messageId: "m_round_1",
+          expectedRunGen: 1,
+          currentRunGen: 1,
+          expectedMsgGen: 0,
+          generations: ["m_round_1": 0],
+          expectedSource: src1,
+          currentSource: src1,
+          in: &chats
+        )
+        let expectedUnclicked = "已停止本地采集；未触发停止控件（target=\(targetStr)），远端旁聊可能仍在生成"
+        try check(noClickNotice == expectedUnclicked && chats[0].messages[1].error == expectedUnclicked)
+      }
+
+      // Start a new turn (or retry `m_round_1` with bumped runGen / msgGen / streaming status):
+      // Any late stop callback from the old turn MUST be rejected (`nil`) and MUST NOT overwrite the new turn!
+      chats[0].messages[1].status = "streaming"
+      chats[0].messages[1].content = "新一轮正在生成的回复"
+      chats[0].messages[1].error = nil
+
+      // Reject on bumped runGen:
+      try check(GroupSession.applyStopReceipt(
+        clickedReceipt,
+        requestedMode: .currentTurn,
+        groupId: "g_stop_sem",
+        messageId: "m_round_1",
+        expectedRunGen: 1,
+        currentRunGen: 2,
+        expectedMsgGen: 0,
+        generations: ["m_round_1": 0],
+        expectedSource: src1,
+        currentSource: src1,
+        in: &chats
+      ) == nil)
+      // Reject on bumped msgGen even if status were stopped:
+      try check(GroupSession.applyStopReceipt(
+        clickedReceipt,
+        requestedMode: .currentTurn,
+        groupId: "g_stop_sem",
+        messageId: "m_round_1",
+        expectedRunGen: 2,
+        currentRunGen: 2,
+        expectedMsgGen: 0,
+        generations: ["m_round_1": 1],
+        expectedSource: src1,
+        currentSource: src1,
+        in: &chats
+      ) == nil)
+      // Reject on changed Source (`src2 != src1`):
+      try check(GroupSession.applyStopReceipt(
+        clickedReceipt,
+        requestedMode: .currentTurn,
+        groupId: "g_stop_sem",
+        messageId: "m_round_1",
+        expectedRunGen: 2,
+        currentRunGen: 2,
+        expectedMsgGen: 1,
+        generations: ["m_round_1": 1],
+        expectedSource: src1,
+        currentSource: src2,
+        in: &chats
+      ) == nil)
+      try check(chats[0].messages[1].status == "streaming")
+      try check(chats[0].messages[1].content == "新一轮正在生成的回复")
+      try check(chats[0].messages[1].error == nil)
+    }
+
     print("GroupSession: \(total - failed)/\(total) passed")
     if failed > 0 { exit(1) }
   }

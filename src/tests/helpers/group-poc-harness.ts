@@ -71,6 +71,25 @@ export function renderNewThreadClickJs(): string {
   return newThreadClickTemplate.replace("__PAYLOAD__", JSON.stringify({ adapter: DEFAULT_ADAPTER }));
 }
 
+export type TargetedStopSnapshotJson = {
+  requestId: string;
+  documentBinding: string;
+  accountId: string;
+  groupId: string;
+  topicEpoch: number;
+  sessionGen: number;
+  jobId: string;
+  attemptSeq: number;
+  formalThreadId: string;
+  baselineIds: string[];
+  pinnedUserId: string;
+  firstAssistantId: string;
+  assistantIds: string[];
+  tailRowId: string;
+  tailRowRole: string;
+  allowComposerStop: boolean;
+};
+
 export function renderSendJs(args: {
   jobId: string;
   promptText: string;
@@ -84,6 +103,17 @@ export function renderSendJs(args: {
   recoverOnly?: boolean;
   recoverLastText?: string;
   baselineMessageIdsOverride?: string[] | null;
+  submitSpec?: {
+    accountId: string;
+    groupId: string;
+    topicEpoch: number;
+    sessionGen: number;
+    jobId: string;
+    attemptSeq: number;
+    documentBinding: string;
+    expectedThreadId: string;
+    createActionId: string;
+  } | null;
   recoverTurn?: {
     userId?: string;
     firstAssistantId?: string;
@@ -107,6 +137,7 @@ export function renderSendJs(args: {
     confirmedNewThreadPath: args.confirmedNewThreadPath ?? "",
     priorRow: { id: args.priorRowId ?? "", role: args.priorRowRole ?? "" },
     requiredBaselineIds: args.requiredBaselineIds ?? [],
+    submitSpec: args.submitSpec ?? null,
     recoverTurn: {
       userId: args.recoverTurn?.userId ?? "",
       firstAssistantId: args.recoverTurn?.firstAssistantId ?? "",
@@ -165,9 +196,14 @@ export function renderTargetedStopJs(args: {
   expectedPath: string;
   sessionGen: number;
   experimentalAction: "none" | "current_turn" | "abort_stream";
+  stopAuthorization?: { authorized: boolean; snapshot: Record<string, any> | null } | null;
 }): string {
+  const adapterWithAuth =
+    args.stopAuthorization !== undefined && args.stopAuthorization !== null
+      ? { ...DEFAULT_ADAPTER, __museStopAuth: args.stopAuthorization }
+      : DEFAULT_ADAPTER;
   return stopBodyTemplate
-    .replace("\\(aJson)", JSON.stringify(DEFAULT_ADAPTER))
+    .replace("\\(aJson)", JSON.stringify(adapterWithAuth))
     .replace("\\(jobIdsJson)", JSON.stringify([args.jobId]))
     .replace("\\(expectedPathJson)", JSON.stringify(args.expectedPath))
     .replace("\\(sessionGen)", String(args.sessionGen))
@@ -592,6 +628,19 @@ export function createEndToEndFlowHarness(opts?: {
   const siteEvidenceMode = opts?.siteEvidenceMode ?? "auto_on_submit";
   const mainChatThreadIds = new Set<string>(opts?.mainChatThreadIds ?? []);
   const evidenceBook = new MockSiteEvidenceBook();
+  const activeObservers = new Set<{ target: MiniEl | null; cb: () => void }>();
+  function notifyDomMutated(node: MiniEl | null) {
+    if (!node || activeObservers.size === 0) return;
+    for (const obs of [...activeObservers]) {
+      if (obs.target && obs.target.contains(node)) {
+        try {
+          obs.cb();
+        } catch {
+          // ignore observer callback error
+        }
+      }
+    }
+  }
 
   class MiniEl {
     tagName: string;
@@ -601,12 +650,12 @@ export function createEndToEndFlowHarness(opts?: {
     attrs: Record<string, string> = {};
     children: MiniEl[] = [];
     parentElement: MiniEl | null = null;
-    textValue = "";
+    private _textValue = "";
     value?: string;
-    disabled = false;
+    private _disabled = false;
     readOnly = false;
     isConnected = true;
-    rect = { left: 20, top: 20, right: 760, bottom: 80, width: 740, height: 60 };
+    private _rect = { left: 20, top: 20, right: 760, bottom: 80, width: 740, height: 60 };
     private listeners: Array<{ type: string; fn: (ev: any) => void; capture: boolean; once: boolean }> = [];
     onNativeClick?: () => void;
 
@@ -615,13 +664,41 @@ export function createEndToEndFlowHarness(opts?: {
       this.attrs = { ...attrs };
       if (attrs.id) this.id = attrs.id;
       if (attrs.class) this.className = attrs.class;
-      if (rect) this.rect = { ...this.rect, ...rect };
+      if (rect) this._rect = { ...this._rect, ...rect };
+    }
+
+    get textValue(): string {
+      return this._textValue;
+    }
+
+    set textValue(v: string) {
+      this._textValue = v;
+      notifyDomMutated(this);
+    }
+
+    get disabled(): boolean {
+      return this._disabled;
+    }
+
+    set disabled(v: boolean) {
+      this._disabled = v;
+      notifyDomMutated(this);
+    }
+
+    get rect() {
+      return this._rect;
+    }
+
+    set rect(v: { left: number; top: number; right: number; bottom: number; width: number; height: number }) {
+      this._rect = v;
+      notifyDomMutated(this);
     }
 
     appendChild(child: MiniEl): MiniEl {
       child.parentElement = this;
       child.isConnected = true;
       this.children.push(child);
+      notifyDomMutated(this);
       return child;
     }
 
@@ -631,6 +708,7 @@ export function createEndToEndFlowHarness(opts?: {
         this.children.splice(idx, 1);
         child.parentElement = null;
         child.isConnected = false;
+        notifyDomMutated(this);
       }
     }
 
@@ -640,16 +718,18 @@ export function createEndToEndFlowHarness(opts?: {
         c.isConnected = false;
       }
       this.children = [];
+      notifyDomMutated(this);
     }
 
     get innerText(): string {
-      if (this.children.length === 0) return this.textValue;
+      if (this.children.length === 0) return this._textValue;
       return this.children.map((c) => c.innerText).filter(Boolean).join("\n");
     }
 
     set innerText(v: string) {
-      this.textValue = v;
+      this._textValue = v;
       this.children = [];
+      notifyDomMutated(this);
     }
 
     get textContent(): string {
@@ -661,11 +741,11 @@ export function createEndToEndFlowHarness(opts?: {
     }
 
     getBoundingClientRect() {
-      return this.rect;
+      return this._rect;
     }
 
     checkVisibility() {
-      return this.isConnected && this.rect.width > 0 && this.rect.height > 0;
+      return this.isConnected && this._rect.width > 0 && this._rect.height > 0;
     }
 
     getAttribute(k: string): string | null {
@@ -678,6 +758,7 @@ export function createEndToEndFlowHarness(opts?: {
       this.attrs[k] = v;
       if (k === "id") this.id = v;
       if (k === "class") this.className = v;
+      notifyDomMutated(this);
     }
 
     matches(sel: string): boolean {
@@ -833,6 +914,8 @@ export function createEndToEndFlowHarness(opts?: {
     assignedUserId: string | null;
   } | null = null;
 
+  let onAfterSendClickHook: (() => void) | null = null;
+
   sendBtn.onNativeClick = () => {
     submittedPrompts.push(composer.value ?? "");
     composer.value = "";
@@ -845,7 +928,27 @@ export function createEndToEndFlowHarness(opts?: {
         assignedUserId: null,
       };
     }
+    onAfterSendClickHook?.();
   };
+
+  function setSendButtonState(optsBtn: { visible?: boolean; disabled?: boolean; ariaDisabled?: string | null }) {
+    if (optsBtn.visible !== undefined) {
+      sendBtn.rect = optsBtn.visible
+        ? { left: 770, top: 670, right: 820, bottom: 710, width: 50, height: 40 }
+        : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    }
+    if (optsBtn.disabled !== undefined) {
+      sendBtn.disabled = optsBtn.disabled;
+    }
+    if (optsBtn.ariaDisabled !== undefined) {
+      if (optsBtn.ariaDisabled === null) {
+        delete sendBtn.attrs["aria-disabled"];
+        notifyDomMutated(sendBtn);
+      } else {
+        sendBtn.setAttribute("aria-disabled", optsBtn.ariaDisabled);
+      }
+    }
+  }
 
   function maybeAutoAssignServerSubmission(userRowId: string) {
     if (siteEvidenceMode !== "auto_on_submit" || !pendingAutoServerSubmission) return;
@@ -1026,6 +1129,116 @@ export function createEndToEndFlowHarness(opts?: {
     };
   }
 
+  function replaceMessageRowInPlace(
+    targetId: string,
+    newSpec: {
+      id: string;
+      role: "user" | "assistant";
+      text: string;
+      withStopButton?: boolean | StopButtonCustomSpec;
+    }
+  ): { rowEl: MiniEl; stopClicks: () => number } | null {
+    const idx = feed.children.findIndex((c) => c.getAttribute("data-message-id") === targetId);
+    if (idx < 0) return null;
+    const oldEl = feed.children[idx];
+    oldEl.parentElement = null;
+    oldEl.isConnected = false;
+
+    const r = new MiniEl("ARTICLE", { "data-message-id": newSpec.id, "data-message-role": newSpec.role });
+    let totalClicks = 0;
+    if (newSpec.role === "user") {
+      const p = r.appendChild(new MiniEl("P"));
+      p.textValue = newSpec.text;
+    } else {
+      const prose = r.appendChild(new MiniEl("DIV", { class: "prose" }));
+      prose.textValue = newSpec.text;
+      if (newSpec.withStopButton) {
+        const created = createStopButtonEl(
+          typeof newSpec.withStopButton === "object" ? newSpec.withStopButton : undefined
+        );
+        created.btn.onNativeClick = () => {
+          totalClicks++;
+        };
+        r.appendChild(created.btn);
+      }
+    }
+    r.parentElement = feed;
+    r.isConnected = true;
+    feed.children.splice(idx, 1, r);
+    notifyDomMutated(feed);
+    return {
+      rowEl: r,
+      stopClicks: () => totalClicks,
+    };
+  }
+
+  function enableAutoComposerGeneratingOnSubmit(defaultSpec?: StopButtonCustomSpec) {
+    let currentStopBtn: MiniEl | null = null;
+    let currentBtnClicks = 0;
+    let totalStopClicks = 0;
+
+    const mountComposerStop = (specArg?: StopButtonCustomSpec) => {
+      const effectiveSpec: StopButtonCustomSpec = specArg ?? defaultSpec ?? {
+        label: "停止生成",
+        testId: "stop-generating-button",
+      };
+      const created = createStopButtonEl(effectiveSpec);
+      let thisBtnClicks = 0;
+      created.btn.onNativeClick = () => {
+        thisBtnClicks++;
+        currentBtnClicks = thisBtnClicks;
+        totalStopClicks++;
+      };
+      currentBtnClicks = 0;
+      currentStopBtn = created.btn;
+      form.appendChild(created.btn);
+      return { btnEl: created.btn, getClicks: () => thisBtnClicks };
+    };
+
+    const transitionToGenerating = (specArg?: StopButtonCustomSpec) => {
+      setSendButtonState({ visible: false });
+      if (currentStopBtn && currentStopBtn.parentElement === form) {
+        form.removeChild(currentStopBtn);
+      }
+      return mountComposerStop(specArg);
+    };
+
+    const transitionToIdle = () => {
+      if (currentStopBtn && currentStopBtn.parentElement === form) {
+        form.removeChild(currentStopBtn);
+      }
+      currentStopBtn = null;
+      setSendButtonState({ visible: true, disabled: false, ariaDisabled: null });
+    };
+
+    const replaceStopButtonInPlace = (specArg?: StopButtonCustomSpec) => {
+      const prev = currentStopBtn;
+      const next = mountComposerStop(specArg);
+      if (prev && prev.parentElement === form) {
+        form.removeChild(prev);
+      }
+      return next;
+    };
+
+    onAfterSendClickHook = () => {
+      transitionToGenerating();
+    };
+
+    return {
+      getCurrentStopClicks: () => currentBtnClicks,
+      getTotalStopClicks: () => totalStopClicks,
+      getCurrentButtonEl: () => currentStopBtn,
+      transitionToIdle,
+      transitionToGenerating,
+      replaceStopButtonInPlace,
+      mountExtraComposerStopButton: (extraSpec?: StopButtonCustomSpec) =>
+        mountUnscopedStopButton(extraSpec ?? { label: "停止生成", testId: "stop-generating-button" }),
+      disableAuto: () => {
+        onAfterSendClickHook = null;
+      },
+    };
+  }
+
   const initHistory = opts?.initialHistory ?? [
     { id: "hq", role: "user" as const, text: "历史问题" },
     { id: "ha", role: "assistant" as const, text: "历史回答" },
@@ -1075,6 +1288,7 @@ export function createEndToEndFlowHarness(opts?: {
 
   const pendingTimers: Array<() => void> = [];
   const streamCalls: Array<{ url: string; body: string; signal?: AbortSignal }> = [];
+  const windowListeners: Array<{ type: string; fn: (ev: any) => void }> = [];
   let viewId = 1;
   let docRevision = 1;
   let currentAccountGen = 1;
@@ -1082,6 +1296,30 @@ export function createEndToEndFlowHarness(opts?: {
 
   function currentSource(): SourceRef {
     return { viewId, docRevision, generation: currentAccountGen };
+  }
+
+  function docBindingOf(src: SourceRef = currentSource()): string {
+    return `doc-${src.viewId}-${src.docRevision}`;
+  }
+
+  function createBaseHistory() {
+    const applyUrl = (url?: string | URL | null) => {
+      if (url !== undefined && url !== null) {
+        const u = new URL(String(url), location.origin);
+        location.pathname = u.pathname;
+        location.search = u.search;
+        location.hash = u.hash;
+        location.href = u.href;
+      }
+    };
+    return {
+      pushState(_state: any, _title: string, url?: string | URL | null) {
+        applyUrl(url);
+      },
+      replaceState(_state: any, _title: string, url?: string | URL | null) {
+        applyUrl(url);
+      },
+    };
   }
 
   const baseFetch = (input: string, init?: RequestInit) => {
@@ -1096,9 +1334,29 @@ export function createEndToEndFlowHarness(opts?: {
   const window: Record<string, any> = {
     innerHeight: 800,
     fetch: baseFetch,
-    __museGroupSession: { epoch: 1, blocked: false },
+    __museGroupSession: { epoch: 1, blocked: false, binding: docBindingOf() },
     __museInvalidatedThroughGen: 0,
     getSelection: () => null,
+    history: createBaseHistory(),
+    addEventListener: (type: string, fn: (ev: any) => void) => {
+      windowListeners.push({ type, fn });
+    },
+    removeEventListener: (type: string, fn: (ev: any) => void) => {
+      const idx = windowListeners.findIndex((l) => l.type === type && l.fn === fn);
+      if (idx >= 0) windowListeners.splice(idx, 1);
+    },
+    dispatchEvent: (ev: { type: string }) => {
+      for (const l of [...windowListeners]) {
+        if (l.type === ev.type) {
+          try {
+            l.fn(ev);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return true;
+    },
   };
   window.top = window;
 
@@ -1108,6 +1366,19 @@ export function createEndToEndFlowHarness(opts?: {
       constructor(type: string, init?: Record<string, any>) {
         this.type = type;
         if (init) Object.assign(this, init);
+      }
+    }
+    class FakeMutationObserver {
+      private entry: { target: MiniEl | null; cb: () => void };
+      constructor(cb: () => void) {
+        this.entry = { target: null, cb };
+      }
+      observe(target: MiniEl) {
+        this.entry.target = target;
+        activeObservers.add(this.entry);
+      }
+      disconnect() {
+        activeObservers.delete(this.entry);
       }
     }
     const FakeDate: any = function (...args: any[]) {
@@ -1121,11 +1392,13 @@ export function createEndToEndFlowHarness(opts?: {
     });
     return {
       window,
+      history: window.history,
       document,
       location,
       URL,
       Date: FakeDate,
       AbortController,
+      MutationObserver: FakeMutationObserver,
       getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
       HTMLTextAreaElement: { prototype: textareaProto },
       HTMLInputElement: { prototype: {} },
@@ -1174,6 +1447,39 @@ export function createEndToEndFlowHarness(opts?: {
   const pendingCreateBySlot = new Map<string, CreateOperationKey>();
   const runtimeSentPrompts = new Map<string, string>();
   const groupContextSynced = new Map<string, string>();
+
+  // Runtime-only reusable one-time targeted stop request state (mirrors GroupSession.PendingTurnLedger):
+  const initialSendSourcesByOp = new Map<string, SourceRef>();
+  const activeStopRequestsByOp = new Map<
+    string,
+    {
+      requestId: string;
+      slotKey: string;
+      operation: SubmitOperationKey;
+      source: SourceRef;
+      composerDisqualified: boolean;
+      snapshot: TargetedStopSnapshotJson;
+    }
+  >();
+  const permanentlyInvalidatedStopOps = new Set<string>();
+  const consumedStopRequestIds = new Set<string>();
+  let nextStopRequestSeq = 1;
+
+  function opStopKey(op: SubmitOperationKey): string {
+    return `${op.accountId}::${op.groupId}::${op.topicEpoch}::${op.sessionGen}::${op.jobId}#${op.attemptSeq}`;
+  }
+
+  function invalidateTargetedStopRequestForOp(op: SubmitOperationKey, permanent = true) {
+    const key = opStopKey(op);
+    const existing = activeStopRequestsByOp.get(key);
+    if (existing) {
+      consumedStopRequestIds.add(existing.requestId);
+      activeStopRequestsByOp.delete(key);
+    }
+    if (permanent) {
+      permanentlyInvalidatedStopOps.add(key);
+    }
+  }
 
   function slotKey(groupId: string, topicEpoch = topicEpochsByGroup.get(groupId) ?? 0): string {
     return `${accountId}::${groupId}::${topicEpoch}`;
@@ -1252,17 +1558,43 @@ export function createEndToEndFlowHarness(opts?: {
   }
 
   function setRoutePath(pathname: string, isNavigation = true) {
-    location.pathname = pathname;
-    location.href = `https://muse.ai${pathname}`;
+    if (activeTask?.boundFormalTid) {
+      const nextTid = extractFormalTid(pathname);
+      if (nextTid !== activeTask.boundFormalTid) {
+        invalidateTargetedStopRequestForOp(
+          {
+            accountId,
+            groupId: activeTask.groupId,
+            topicEpoch: activeTask.topicEpoch,
+            sessionGen: activeTask.sessionGen,
+            jobId: activeTask.jobId,
+            attemptSeq: activeTask.attemptSeq,
+          },
+          true
+        );
+      }
+    }
     if (isNavigation) {
+      location.pathname = pathname;
+      location.href = `https://muse.ai${pathname}`;
       docRevision++;
+      window.__museGroupSession = { epoch: docRevision, blocked: false, binding: docBindingOf() };
       for (const lease of runtimeLeases.values()) {
         lease.exclusiveViewUnbroken = false;
       }
+      for (const [key, req] of [...activeStopRequestsByOp.entries()]) {
+        if (!sameSource(req.source, currentSource())) {
+          consumedStopRequestIds.add(req.requestId);
+          activeStopRequestsByOp.delete(key);
+        }
+      }
       firstSendPermitsBySlot.clear();
       pendingCreateBySlot.clear();
-    } else if (siteEvidenceMode === "auto_on_submit" && pendingAutoServerSubmission?.assignedUserId) {
-      maybeAutoAssignServerSubmission(pendingAutoServerSubmission.assignedUserId);
+    } else {
+      window.history.pushState({}, "", pathname);
+      if (siteEvidenceMode === "auto_on_submit" && pendingAutoServerSubmission?.assignedUserId) {
+        maybeAutoAssignServerSubmission(pendingAutoServerSubmission.assignedUserId);
+      }
     }
   }
 
@@ -1300,6 +1632,19 @@ export function createEndToEndFlowHarness(opts?: {
   }
 
   function simulatePageReload(nextPathname?: string) {
+    if (nextPathname && activeTask?.boundFormalTid && extractFormalTid(nextPathname) !== activeTask.boundFormalTid) {
+      invalidateTargetedStopRequestForOp(
+        {
+          accountId,
+          groupId: activeTask.groupId,
+          topicEpoch: activeTask.topicEpoch,
+          sessionGen: activeTask.sessionGen,
+          jobId: activeTask.jobId,
+          attemptSeq: activeTask.attemptSeq,
+        },
+        true
+      );
+    }
     docRevision++;
     if (nextPathname) {
       location.pathname = nextPathname;
@@ -1308,13 +1653,24 @@ export function createEndToEndFlowHarness(opts?: {
     for (const lease of runtimeLeases.values()) {
       lease.exclusiveViewUnbroken = false;
     }
+    for (const [key, req] of [...activeStopRequestsByOp.entries()]) {
+      if (!sameSource(req.source, currentSource())) {
+        consumedStopRequestIds.add(req.requestId);
+        activeStopRequestsByOp.delete(key);
+      }
+    }
     firstSendPermitsBySlot.clear();
     pendingCreateBySlot.clear();
+    activeObservers.clear();
+    windowListeners.length = 0;
     delete window.__museGroupJobs;
     delete window.__museCancelGroupJobs;
     delete window.__museGroupStreams;
+    delete window.__museStopRouteWatcherInstalled;
+    delete window.__museConsumedStopRequestIds;
+    window.history = createBaseHistory();
     window.fetch = baseFetch;
-    window.__museGroupSession = { epoch: docRevision, blocked: false };
+    window.__museGroupSession = { epoch: docRevision, blocked: false, binding: docBindingOf() };
     vm.runInNewContext(streamTrackerInitScript, makeVmGlobals());
   }
 
@@ -1401,6 +1757,7 @@ export function createEndToEndFlowHarness(opts?: {
   };
 
   let activeTask: ActiveTaskState | null = null;
+  let lastStoppedTask: ActiveTaskState | null = null;
   let nextJobSeq = 1;
   let nextCreateSeq = 1;
   let probeShouldFail = false;
@@ -1411,6 +1768,13 @@ export function createEndToEndFlowHarness(opts?: {
     const ep = topicEpochOf(groupId);
     for (const lease of runtimeLeases.values()) {
       if (lease.groupId !== groupId || lease.topicEpoch !== ep) lease.exclusiveViewUnbroken = false;
+    }
+    for (const [key, req] of [...activeStopRequestsByOp.entries()]) {
+      if (req.slotKey !== slotKey(groupId, ep)) {
+        consumedStopRequestIds.add(req.requestId);
+        activeStopRequestsByOp.delete(key);
+        permanentlyInvalidatedStopOps.add(key);
+      }
     }
     for (const sk of [...firstSendPermitsBySlot.keys()]) {
       if (sk !== slotKey(groupId, ep)) firstSendPermitsBySlot.delete(sk);
@@ -1460,6 +1824,13 @@ export function createEndToEndFlowHarness(opts?: {
     for (const [lk, lease] of runtimeLeases.entries()) {
       if (lease.groupId === groupId && lease.topicEpoch <= oldEp) runtimeLeases.delete(lk);
     }
+    for (const [key, req] of [...activeStopRequestsByOp.entries()]) {
+      if (req.operation.groupId === groupId && req.operation.topicEpoch <= oldEp) {
+        consumedStopRequestIds.add(req.requestId);
+        activeStopRequestsByOp.delete(key);
+        permanentlyInvalidatedStopOps.add(key);
+      }
+    }
     for (const sk of [...firstSendPermitsBySlot.keys()]) {
       if (sk.startsWith(`${accountId}::${groupId}::`)) firstSendPermitsBySlot.delete(sk);
     }
@@ -1487,6 +1858,11 @@ export function createEndToEndFlowHarness(opts?: {
     currentAccountGen++;
     window.__museInvalidatedThroughGen = currentAccountGen - 1;
     runtimeLeases.clear();
+    for (const [key, req] of [...activeStopRequestsByOp.entries()]) {
+      consumedStopRequestIds.add(req.requestId);
+      activeStopRequestsByOp.delete(key);
+      permanentlyInvalidatedStopOps.add(key);
+    }
     firstSendPermitsBySlot.clear();
     pendingCreateBySlot.clear();
     activeTask = null;
@@ -1498,11 +1874,16 @@ export function createEndToEndFlowHarness(opts?: {
     const parsed: LedgerDiskSnapshot = JSON.parse(lastSavedDiskJson);
     restoreFromSnapshotObj(parsed);
     runtimeLeases.clear();
+    initialSendSourcesByOp.clear();
+    activeStopRequestsByOp.clear();
+    permanentlyInvalidatedStopOps.clear();
+    consumedStopRequestIds.clear();
     firstSendPermitsBySlot.clear();
     pendingCreateBySlot.clear();
     runtimeSentPrompts.clear();
     viewId++;
     activeTask = null;
+    lastStoppedTask = null;
     simulatePageReload();
   }
 
@@ -2440,6 +2821,24 @@ export function createEndToEndFlowHarness(opts?: {
         }
       }
 
+      for (const [key, req] of [...activeStopRequestsByOp.entries()]) {
+        if (req.slotKey === sk) {
+          consumedStopRequestIds.add(req.requestId);
+          activeStopRequestsByOp.delete(key);
+          permanentlyInvalidatedStopOps.add(key);
+        }
+      }
+
+      const attemptOp: SubmitOperationKey = {
+        accountId,
+        groupId,
+        topicEpoch,
+        sessionGen: currentAccountGen,
+        jobId,
+        attemptSeq,
+      };
+      initialSendSourcesByOp.set(opStopKey(attemptOp), { ...sendSrc });
+
       runtimeLeases.set(lk, {
         groupId,
         topicEpoch,
@@ -2452,14 +2851,7 @@ export function createEndToEndFlowHarness(opts?: {
       if (normSent) runtimeSentPrompts.set(lk, normSent);
 
       inFlightAttemptContext = {
-        operation: {
-          accountId,
-          groupId,
-          topicEpoch,
-          sessionGen: currentAccountGen,
-          jobId,
-          attemptSeq,
-        },
+        operation: attemptOp,
         createActionId: activeCreateActionId,
         formalTidAtSend: boundTid,
         baselineIdsAtSend: new Set([...sanitizedProbed, ...requiredBaselineIds]),
@@ -2480,6 +2872,17 @@ export function createEndToEndFlowHarness(opts?: {
           requiredBaselineIds,
           expectedBaselineRows,
           confirmedNewThreadPath,
+          submitSpec: {
+            accountId,
+            groupId,
+            topicEpoch,
+            sessionGen: currentAccountGen,
+            jobId,
+            attemptSeq,
+            documentBinding: docBindingOf(sendSrc),
+            expectedThreadId: boundTid ?? "",
+            createActionId: activeCreateActionId ?? "",
+          },
         }),
         makeVmGlobals()
       );
@@ -2731,31 +3134,209 @@ export function createEndToEndFlowHarness(opts?: {
     };
   }
 
-  function canExecuteTargetedStopForActiveTask(): boolean {
-    if (!activeTask || !activeTask.lastFrameLedgerConfirmed) return false;
-    const tid = activeTask.boundFormalTid ?? extractFormalTid(activeTask.boundThreadUrl);
-    if (!tid) return false;
+  function verifiedConfirmedBoundaryForTask(task: ActiveTaskState): {
+    tid: string;
+    op: SubmitOperationKey;
+    confirmed: PersistedBoundaryJson;
+  } | null {
+    const tid = task.boundFormalTid ?? extractFormalTid(task.boundThreadUrl);
+    if (!tid) return null;
+    const op: SubmitOperationKey = {
+      accountId,
+      groupId: task.groupId,
+      topicEpoch: task.topicEpoch,
+      sessionGen: task.sessionGen,
+      jobId: task.jobId,
+      attemptSeq: task.attemptSeq,
+    };
+    if (permanentlyInvalidatedStopOps.has(opStopKey(op))) return null;
     const src = currentSource();
-    if (src.generation !== currentAccountGen || activeTask.sessionGen !== currentAccountGen) return false;
+    if (src.generation !== currentAccountGen || task.sessionGen !== currentAccountGen) return null;
     const state = threadsById.get(tid);
     if (
       !state ||
       state.retired ||
-      state.ownerGroupId !== activeTask.groupId ||
-      state.ownerTopicEpoch !== activeTask.topicEpoch ||
+      state.ownerGroupId !== task.groupId ||
+      state.ownerTopicEpoch !== task.topicEpoch ||
       state.pendingAttempt !== null ||
       !state.confirmedBoundary ||
-      state.confirmedBoundary.jobId !== activeTask.jobId
+      state.confirmedBoundary.jobId !== task.jobId
     ) {
-      return false;
+      return null;
     }
-    const op = currentActiveOperation()!;
     const subEv = evidenceBook.readSubmission({
       operation: op,
       expectedFormalThreadId: tid,
       expectedCreateActionId: null,
     });
-    return subEv.kind === "verified" && subEv.record.userId === state.confirmedBoundary.userId;
+    if (subEv.kind !== "verified" || subEv.record.userId !== state.confirmedBoundary.userId) return null;
+    return { tid, op, confirmed: state.confirmedBoundary };
+  }
+
+  function refreshTargetedStopRequestForTask(
+    task: ActiveTaskState,
+    composerStopEligibleOnPage: boolean
+  ): TargetedStopSnapshotJson | null {
+    const verified = verifiedConfirmedBoundaryForTask(task);
+    const opForCleanup: SubmitOperationKey = {
+      accountId,
+      groupId: task.groupId,
+      topicEpoch: task.topicEpoch,
+      sessionGen: task.sessionGen,
+      jobId: task.jobId,
+      attemptSeq: task.attemptSeq,
+    };
+    const key = opStopKey(opForCleanup);
+    if (!verified) {
+      const old = activeStopRequestsByOp.get(key);
+      if (old) {
+        consumedStopRequestIds.add(old.requestId);
+        activeStopRequestsByOp.delete(key);
+      }
+      return null;
+    }
+    const { tid, op, confirmed } = verified;
+    const src = currentSource();
+    const sk = slotKey(task.groupId, task.topicEpoch);
+    const initSrc = initialSendSourcesByOp.get(key);
+    const unbrokenInitialDoc = Boolean(initSrc && sameSource(initSrc, src));
+    const cleanBase = sanitizePageOrderIds(task.sentBaselineIds) ?? [];
+    const chain = confirmed.tailRole === "assistant" ? boundaryAssistantChain(confirmed) : [];
+    const firstAsst = confirmed.tailRole === "assistant" ? (confirmed.firstAssistantId ?? confirmed.tailId) : "";
+
+    const existing = activeStopRequestsByOp.get(key);
+    if (
+      existing &&
+      sameSource(existing.source, src) &&
+      existing.slotKey === sk &&
+      !consumedStopRequestIds.has(existing.requestId)
+    ) {
+      if (existing.snapshot.allowComposerStop && (!unbrokenInitialDoc || !composerStopEligibleOnPage)) {
+        existing.composerDisqualified = true;
+      }
+      const allowComposer =
+        !existing.composerDisqualified &&
+        unbrokenInitialDoc &&
+        composerStopEligibleOnPage &&
+        confirmed.tailRole === "assistant";
+      const updatedSnapshot: TargetedStopSnapshotJson = {
+        requestId: existing.requestId,
+        documentBinding: docBindingOf(src),
+        accountId: op.accountId,
+        groupId: op.groupId,
+        topicEpoch: op.topicEpoch,
+        sessionGen: op.sessionGen,
+        jobId: op.jobId,
+        attemptSeq: op.attemptSeq,
+        formalThreadId: tid,
+        baselineIds: cleanBase,
+        pinnedUserId: confirmed.userId,
+        firstAssistantId: firstAsst,
+        assistantIds: chain,
+        tailRowId: confirmed.tailId,
+        tailRowRole: confirmed.tailRole,
+        allowComposerStop: allowComposer,
+      };
+      existing.snapshot = updatedSnapshot;
+      return updatedSnapshot;
+    }
+
+    if (existing) {
+      consumedStopRequestIds.add(existing.requestId);
+      activeStopRequestsByOp.delete(key);
+    }
+    const requestId = `stopreq_${op.jobId}_${op.attemptSeq}_${nextStopRequestSeq++}`;
+    const allowComposer = unbrokenInitialDoc && composerStopEligibleOnPage && confirmed.tailRole === "assistant";
+    const snapshot: TargetedStopSnapshotJson = {
+      requestId,
+      documentBinding: docBindingOf(src),
+      accountId: op.accountId,
+      groupId: op.groupId,
+      topicEpoch: op.topicEpoch,
+      sessionGen: op.sessionGen,
+      jobId: op.jobId,
+      attemptSeq: op.attemptSeq,
+      formalThreadId: tid,
+      baselineIds: cleanBase,
+      pinnedUserId: confirmed.userId,
+      firstAssistantId: firstAsst,
+      assistantIds: chain,
+      tailRowId: confirmed.tailId,
+      tailRowRole: confirmed.tailRole,
+      allowComposerStop: allowComposer,
+    };
+    activeStopRequestsByOp.set(key, {
+      requestId,
+      slotKey: sk,
+      operation: op,
+      source: { ...src },
+      composerDisqualified: false,
+      snapshot,
+    });
+    return snapshot;
+  }
+
+  function consumeTargetedStopRequestForTask(task: ActiveTaskState): TargetedStopSnapshotJson | null {
+    const op: SubmitOperationKey = {
+      accountId,
+      groupId: task.groupId,
+      topicEpoch: task.topicEpoch,
+      sessionGen: task.sessionGen,
+      jobId: task.jobId,
+      attemptSeq: task.attemptSeq,
+    };
+    const key = opStopKey(op);
+    const wasTombstoned = permanentlyInvalidatedStopOps.has(key);
+    const removed = activeStopRequestsByOp.get(key);
+    activeStopRequestsByOp.delete(key);
+    if (removed) {
+      consumedStopRequestIds.add(removed.requestId);
+    }
+    if (wasTombstoned) {
+      permanentlyInvalidatedStopOps.add(key);
+      return null;
+    }
+    const verified = verifiedConfirmedBoundaryForTask(task);
+    permanentlyInvalidatedStopOps.add(key);
+    if (!removed || !verified) return null;
+    const src = currentSource();
+    const sk = slotKey(task.groupId, task.topicEpoch);
+    if (
+      !sameSource(removed.source, src) ||
+      removed.slotKey !== sk ||
+      removed.snapshot.documentBinding !== docBindingOf(src)
+    ) {
+      return null;
+    }
+    const { tid, confirmed } = verified;
+    const expectedFirst = confirmed.tailRole === "assistant" ? (confirmed.firstAssistantId ?? confirmed.tailId) : "";
+    const expectedChain = confirmed.tailRole === "assistant" ? boundaryAssistantChain(confirmed) : [];
+    if (
+      removed.snapshot.formalThreadId !== tid ||
+      removed.snapshot.pinnedUserId !== confirmed.userId ||
+      removed.snapshot.firstAssistantId !== expectedFirst ||
+      JSON.stringify(removed.snapshot.assistantIds) !== JSON.stringify(expectedChain) ||
+      removed.snapshot.tailRowId !== confirmed.tailId ||
+      removed.snapshot.tailRowRole !== confirmed.tailRole
+    ) {
+      return null;
+    }
+    return removed.snapshot;
+  }
+
+  function canExecuteTargetedStopForActiveTask(): boolean {
+    if (!activeTask || !activeTask.lastFrameLedgerConfirmed) return false;
+    return verifiedConfirmedBoundaryForTask(activeTask) !== null;
+  }
+
+  function getActiveStopRequestSnapshot(): TargetedStopSnapshotJson | null {
+    const op = currentActiveOperation();
+    if (!op) return null;
+    const key = opStopKey(op);
+    if (permanentlyInvalidatedStopOps.has(key)) return null;
+    const req = activeStopRequestsByOp.get(key);
+    if (!req || consumedStopRequestIds.has(req.requestId)) return null;
+    return JSON.parse(JSON.stringify(req.snapshot));
   }
 
   function tryRecoverActiveJob(): string {
@@ -2830,6 +3411,7 @@ export function createEndToEndFlowHarness(opts?: {
       expectedCreateActionId: activeTask.boundFormalTid ? null : phBeforePoll?.createActionId ?? null,
     });
     if (pollSubEv.kind === "mismatch") {
+      invalidateTargetedStopRequestForOp(op, true);
       return { state: "rejected_poll", text: "" };
     }
     if (pollSubEv.kind === "unknown") {
@@ -2893,7 +3475,13 @@ export function createEndToEndFlowHarness(opts?: {
     }
 
     const diag = pObj.diag ?? {};
+    const stopEpisodeInvalidated = diag.stopEpisodeInvalidated === true;
+    const composerStopEligibleOnPage = diag.composerStopEligible === true;
+    if (stopEpisodeInvalidated) {
+      invalidateTargetedStopRequestForOp(op, true);
+    }
     if (diag.tailVerifyFailed || diag.tailMissingInDom) {
+      invalidateTargetedStopRequestForOp(op, true);
       return { state: "rejected_poll", text: "" };
     }
 
@@ -2920,15 +3508,19 @@ export function createEndToEndFlowHarness(opts?: {
             turnAsstIds
           );
           if (!accepted) {
+            invalidateTargetedStopRequestForOp(op, true);
             return { state: "rejected_poll", text: "" };
           }
           currentFrameLedgerConfirmed = true;
         } else {
           const st = threadsById.get(activeTask.boundFormalTid);
           if (st?.confirmedBoundary?.jobId === activeTask.jobId) {
+            invalidateTargetedStopRequestForOp(op, true);
             return { state: "rejected_poll", text: "" };
           }
         }
+      } else {
+        invalidateTargetedStopRequestForOp(op, true);
       }
     } else {
       const ph = placeholdersBySlot.get(sk);
@@ -2946,6 +3538,7 @@ export function createEndToEndFlowHarness(opts?: {
       if (jsTid) {
         if (!pinnedId) {
           if (!leaseOk || !canClaimNewFormalThread(activeTask.groupId, activeTask.topicEpoch, jsTid, ph?.beforeThreadId ?? null)) {
+            invalidateTargetedStopRequestForOp(op, true);
             activeTask = null;
             return null;
           }
@@ -2964,11 +3557,13 @@ export function createEndToEndFlowHarness(opts?: {
           !canClaimNewFormalThread(activeTask.groupId, activeTask.topicEpoch, jsTid, ph.beforeThreadId) ||
           (ph.observedUserId && ph.observedUserId !== pinnedId)
         ) {
+          invalidateTargetedStopRequestForOp(op, true);
           activeTask = null;
           return null;
         }
         const resolved = resolveContiguousChain(pinnedId, firstAsstId, tailId, tailRole, turnAsstIds);
         if (!resolved) {
+          invalidateTargetedStopRequestForOp(op, true);
           activeTask = null;
           return null;
         }
@@ -2980,6 +3575,7 @@ export function createEndToEndFlowHarness(opts?: {
             (ph.observedTailId && !resolved.chain.includes(ph.observedTailId)) ||
             !isOrderedSubsequence(prevPhChain, resolved.chain)
           ) {
+            invalidateTargetedStopRequestForOp(op, true);
             return { state: "rejected_poll", text: "" };
           }
         }
@@ -3013,10 +3609,14 @@ export function createEndToEndFlowHarness(opts?: {
         currentFrameLedgerConfirmed = true;
       } else if (pinnedId) {
         if (!leaseOk || !ph || pollSubEv.record.userId !== pinnedId || (ph.observedUserId && ph.observedUserId !== pinnedId)) {
+          invalidateTargetedStopRequestForOp(op, true);
           return { state: "rejected_poll", text: "" };
         }
         const resolved = resolveContiguousChain(pinnedId, firstAsstId, tailId, tailRole, turnAsstIds);
-        if (!resolved) return { state: "rejected_poll", text: "" };
+        if (!resolved) {
+          invalidateTargetedStopRequestForOp(op, true);
+          return { state: "rejected_poll", text: "" };
+        }
         if (ph.observedTailRole === "assistant") {
           const prevPhChain = ph.observedAssistantIds ?? [];
           if (
@@ -3025,6 +3625,7 @@ export function createEndToEndFlowHarness(opts?: {
             (ph.observedTailId && !resolved.chain.includes(ph.observedTailId)) ||
             !isOrderedSubsequence(prevPhChain, resolved.chain)
           ) {
+            invalidateTargetedStopRequestForOp(op, true);
             return { state: "rejected_poll", text: "" };
           }
         }
@@ -3039,6 +3640,11 @@ export function createEndToEndFlowHarness(opts?: {
     }
 
     activeTask.lastFrameLedgerConfirmed = currentFrameLedgerConfirmed;
+    if (currentFrameLedgerConfirmed && !stopEpisodeInvalidated && (activeTask.boundFormalTid ?? extractFormalTid(activeTask.boundThreadUrl))) {
+      refreshTargetedStopRequestForTask(activeTask, composerStopEligibleOnPage);
+    } else if (!currentFrameLedgerConfirmed) {
+      invalidateTargetedStopRequestForOp(op, false);
+    }
     if (!currentFrameLedgerConfirmed) {
       return { state: pObj.state === "done" ? "streaming" : pObj.state, text: "" };
     }
@@ -3054,7 +3660,10 @@ export function createEndToEndFlowHarness(opts?: {
 
   function stopLocalOnlyForRetry() {
     if (!activeTask) return;
+    const op = currentActiveOperation()!;
+    invalidateTargetedStopRequestForOp(op, true);
     const task = activeTask;
+    lastStoppedTask = task;
     activeTask = null;
     vm.runInNewContext(
       renderTargetedStopJs({
@@ -3062,6 +3671,7 @@ export function createEndToEndFlowHarness(opts?: {
         expectedPath: task.expectedPath,
         sessionGen: task.sessionGen,
         experimentalAction: "none",
+        stopAuthorization: { authorized: false, snapshot: null },
       }),
       makeVmGlobals()
     );
@@ -3071,8 +3681,12 @@ export function createEndToEndFlowHarness(opts?: {
     if (!activeTask) {
       return { clicked: false, abortedStreams: 0, skippedNoActiveJob: true, blocked: "no_active_job", target: "unavailable" };
     }
-    const allowedAction = canExecuteTargetedStopForActiveTask() ? mode : "none";
     const task = activeTask;
+    const op = currentActiveOperation()!;
+    const consumedSnapshot = task.lastFrameLedgerConfirmed
+      ? consumeTargetedStopRequestForTask(task)
+      : (invalidateTargetedStopRequestForOp(op, true), null);
+    lastStoppedTask = task;
     activeTask = null;
     const parsed = JSON.parse(
       vm.runInNewContext(
@@ -3080,7 +3694,11 @@ export function createEndToEndFlowHarness(opts?: {
           jobId: task.jobId,
           expectedPath: task.expectedPath,
           sessionGen: task.sessionGen,
-          experimentalAction: allowedAction,
+          experimentalAction: mode,
+          stopAuthorization: {
+            authorized: consumedSnapshot !== null,
+            snapshot: consumedSnapshot,
+          },
         }),
         makeVmGlobals()
       )
@@ -3088,7 +3706,36 @@ export function createEndToEndFlowHarness(opts?: {
     return {
       ...parsed,
       abortedStreams: parsed.abortedStreams ?? 0,
-      gatedByEvidence: allowedAction === "none",
+      gatedByEvidence: consumedSnapshot === null,
+    };
+  }
+
+  function repeatExplicitStopAfterStopped(mode: "current_turn" | "abort_stream", replaySnapshot?: TargetedStopSnapshotJson | null) {
+    const task = lastStoppedTask;
+    if (!task) {
+      return { clicked: false, abortedStreams: 0, skippedNoActiveJob: true, blocked: "no_active_job", target: "unavailable" };
+    }
+    const reConsumed = consumeTargetedStopRequestForTask(task);
+    const effectiveSnap = replaySnapshot !== undefined ? replaySnapshot : reConsumed;
+    const parsed = JSON.parse(
+      vm.runInNewContext(
+        renderTargetedStopJs({
+          jobId: task.jobId,
+          expectedPath: task.expectedPath,
+          sessionGen: task.sessionGen,
+          experimentalAction: mode,
+          stopAuthorization: {
+            authorized: effectiveSnap !== null,
+            snapshot: effectiveSnap,
+          },
+        }),
+        makeVmGlobals()
+      )
+    );
+    return {
+      ...parsed,
+      abortedStreams: parsed.abortedStreams ?? 0,
+      gatedByEvidence: reConsumed === null,
     };
   }
 
@@ -3096,7 +3743,11 @@ export function createEndToEndFlowHarness(opts?: {
     if (!activeTask) {
       return { clicked: false, abortedStreams: 0, skippedNoActiveJob: true, blocked: "no_active_job", target: "unavailable" };
     }
-    const allowedAction = canExecuteTargetedStopForActiveTask() ? mode : "none";
+    const canExec = canExecuteTargetedStopForActiveTask();
+    const allowedAction = canExec ? mode : "none";
+    const jobObj = window.__museGroupJobs?.[activeTask.jobId];
+    const savedReq = jobObj ? jobObj.stopRequest : undefined;
+    const savedConsumed = jobObj ? jobObj.stopRequestConsumed : undefined;
     const parsed = JSON.parse(
       vm.runInNewContext(
         renderTargetedStopJs({
@@ -3104,14 +3755,21 @@ export function createEndToEndFlowHarness(opts?: {
           expectedPath: activeTask.expectedPath,
           sessionGen: activeTask.sessionGen,
           experimentalAction: allowedAction,
+          stopAuthorization: canExec
+            ? { authorized: getActiveStopRequestSnapshot() !== null, snapshot: getActiveStopRequestSnapshot() }
+            : { authorized: false, snapshot: null },
         }),
         makeVmGlobals()
       )
     );
+    if (!canExec && jobObj) {
+      jobObj.stopRequest = savedReq;
+      jobObj.stopRequestConsumed = savedConsumed;
+    }
     return {
       ...parsed,
       abortedStreams: parsed.abortedStreams ?? 0,
-      gatedByEvidence: allowedAction === "none",
+      gatedByEvidence: !canExec,
     };
   }
 
@@ -3128,11 +3786,13 @@ export function createEndToEndFlowHarness(opts?: {
     displayedAnswers,
     persistedAnswers,
     setComposerVisible,
+    setSendButtonState,
     setProbeShouldFail: (v: boolean) => {
       probeShouldFail = v;
     },
     clearFeed,
     removeMessageRow,
+    replaceMessageRowInPlace,
     insertAssistantRowBefore,
     mountNewChatButton,
     setRoutePath,
@@ -3152,6 +3812,7 @@ export function createEndToEndFlowHarness(opts?: {
     mountUserRow,
     mountAssistantRow,
     mountUnscopedStopButton,
+    enableAutoComposerGeneratingOnSubmit,
     startStream,
     flushMicrotasksAndTimers,
     simulatePageReload,
@@ -3163,7 +3824,9 @@ export function createEndToEndFlowHarness(opts?: {
     tryRecoverActiveJob,
     stopLocalOnlyForRetry,
     triggerExplicitStop,
+    repeatExplicitStopAfterStopped,
     peekExplicitStopWithoutClearing,
+    getActiveStopRequestSnapshot,
     getActiveOperation: currentActiveOperation,
     inspectPageJobPinnedUserId: (jobId: string): string | null => {
       const jobs = window.__museGroupJobs;

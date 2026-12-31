@@ -1133,5 +1133,617 @@ struct GroupControllerWebKitTests {
       "Expected consecutive Turn 2 on same side-chat with attemptSeq 0 to complete cleanly without conflicting with Turn 1, got reply=\(String(describing: reply3C)), clicks=\(clicks3C), fills=\(fills3C), sends=\(sends3C), boundary=\(String(describing: boundary3C))"
     )
     print("PASS production siteEvidenceProvider: consecutive Turn 2 on same side-chat (attemptSeq=0, cached Turn 1 preserved) completed cleanly (clicks=0, fills=1, sends=1)")
+
+    // 4. Review #6569963783 end-to-end WKWebView stop verification (tail_row, proven composer, unscoped composer,
+    //    dual candidates, reusable one-time stop request, 6 invalidations, repeated stop, & 本地已停、远端未确认):
+    let stopController = AppController(userDataDir: tempRoot.appendingPathComponent("stop-protocol-store", isDirectory: true))
+    stopController.groupWakeSettleDelayNs = 10_000_000
+    stopController.groupSendRetryDelayNs = 20_000_000
+    stopController.groupPollIntervalNs = 25_000_000
+    stopController.groupCreatePollIntervalNs = 20_000_000
+    stopController.pocStopModeOverrideForTesting = .currentTurn
+
+    let stopFetchStubJs = #"""
+    (() => {
+      window.__openStopStreams = [];
+      window.fetch = async (input, init) => {
+        const rawUrl = typeof input === 'string' ? input : ((input && input.url) || '');
+        const u = new URL(rawUrl || '/', location.href);
+        const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+        if (method === 'POST' && u.pathname === '/api/conversations') {
+          return new Response(JSON.stringify({ id: 'side_stop_real', messages: [] }), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        if (method === 'POST' && u.pathname === '/api/chat') {
+          const enc = new TextEncoder();
+          const turnNum = Number(window.__stopTurnNum || 1);
+          const uid = 'u_s4_' + turnNum;
+          const aid = 'a_s4_' + turnNum + '_1';
+          const priorHistory = Array.isArray(window.__canonicalHistoryMeta) ? window.__canonicalHistoryMeta.slice() : [];
+          const stream = new ReadableStream({
+            start(ctrl) {
+              const msgs = priorHistory.concat([{ id: uid, role: 'user' }]);
+              ctrl.enqueue(enc.encode('data: ' + JSON.stringify({ thread_id: 'side_stop_real', messages: msgs }) + '\n\n'));
+              ctrl.enqueue(enc.encode('data: ' + JSON.stringify({ type: 'content_block_delta', assistant_message_id: aid, delta: 'streaming' }) + '\n\n'));
+              if (window.__autoCloseCurrentStream) {
+                ctrl.close();
+              } else {
+                window.__openStopStreams.push(ctrl);
+              }
+            }
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          });
+        }
+        return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } });
+      };
+    })();
+    """#
+
+    let stopGroup = GroupChatRecord(
+      id: "g_stop_wk",
+      name: "WKWebView Stop Verification Group",
+      members: [memberKey],
+      createdAtMs: 1_700_000_002_000,
+      messages: [],
+      sharedContext: "",
+      sharedSkills: [],
+      memberRoles: [],
+      workflowMode: "parallel",
+      maxRelayHops: 2,
+      threadBindings: []
+    )
+    let stopDedicatedView = WarmMuseView(
+      accountId: account.id,
+      account: account,
+      frame: viewFrame,
+      controller: stopController,
+      role: .group,
+      websiteDataStoreOverride: .nonPersistent(),
+      preInitUserScriptForTesting: stopFetchStubJs
+    )
+    hostWindow.contentView?.addSubview(stopDedicatedView.webView)
+
+    stopController.configureOfflineTestEnvironment(
+      account: account,
+      group: stopGroup,
+      dedicatedView: stopDedicatedView
+    )
+
+    let stopVerificationHtml = #"""
+    <!doctype html>
+    <html>
+    <head>
+      <meta charset="utf-8">
+      <title>Stop Verification Harness</title>
+      <style>
+        body { margin: 0; padding: 16px; font-family: sans-serif; width: 1040px; min-height: 800px; }
+        header { height: 48px; margin-bottom: 12px; }
+        #new-chat { width: 160px; height: 36px; display: inline-block; }
+        main { width: 1000px; min-height: 700px; display: block; }
+        #feed { width: 960px; min-height: 520px; display: block; padding: 8px; }
+        article { width: 900px; min-height: 44px; margin: 8px 0; padding: 8px; display: block; }
+        form { width: 960px; height: 96px; display: block; margin-top: 12px; }
+        #composer { width: 760px; height: 64px; display: inline-block; }
+        #send { width: 88px; height: 44px; display: inline-block; }
+        .stop-btn { width: 38px; height: 38px; display: inline-block; margin-left: 6px; }
+      </style>
+    </head>
+    <body>
+      <header>
+        <button id="new-chat" type="button" aria-label="建立副聊天室">+ 副聊天室</button>
+      </header>
+      <main role="main">
+        <div id="feed" data-testid="message-list"></div>
+        <form id="composer-form" onsubmit="return false;">
+          <textarea id="composer" placeholder="Message Muse"></textarea>
+          <button id="send" type="button" aria-label="Send">Send</button>
+        </form>
+      </main>
+      <script>
+        (() => {
+          let clockOffsetMs = 0;
+          const origNow = Date.now.bind(Date);
+          Date.now = () => origNow() + clockOffsetMs;
+          window.__testAdvanceClock = (ms) => { clockOffsetMs += Number(ms || 0); };
+
+          const feed = document.getElementById('feed');
+          const form = document.getElementById('composer-form');
+          const newBtn = document.getElementById('new-chat');
+          const composer = document.getElementById('composer');
+          const sendBtn = document.getElementById('send');
+
+          window.__canonicalHistoryRows = [];
+          window.__canonicalHistoryMeta = [];
+          window.__testStopClicks = 0;
+          window.__stopCaseMode = 'composer_proven';
+          window.__stopTurnNum = 1;
+          window.__autoCloseCurrentStream = false;
+
+          const makeStopBtn = (cls) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'stop-btn ' + (cls || '');
+            b.setAttribute('aria-label', '停止生成');
+            b.addEventListener('click', () => {
+              window.__testStopClicks += 1;
+            });
+            return b;
+          };
+
+          const createRowEl = (id, role, text, withTailStop) => {
+            const art = document.createElement('article');
+            art.setAttribute('data-message-id', id);
+            art.setAttribute('data-message-author-role', role);
+            if (role === 'user') {
+              const p = document.createElement('p');
+              p.textContent = text;
+              art.appendChild(p);
+            } else {
+              const d = document.createElement('div');
+              d.className = 'prose';
+              d.textContent = text;
+              art.appendChild(d);
+              if (withTailStop) {
+                art.appendChild(makeStopBtn('tail-stop'));
+              }
+            }
+            return art;
+          };
+
+          window.__testPrepareStopTurn = (mode, turnNum, autoCloseStream) => {
+            while (window.__openStopStreams && window.__openStopStreams.length > 0) {
+              try { window.__openStopStreams.pop().close(); } catch (_) {}
+            }
+            for (const b of Array.from(document.querySelectorAll('.stop-btn'))) {
+              b.remove();
+            }
+            sendBtn.style.display = 'inline-block';
+            sendBtn.disabled = false;
+            composer.value = '';
+            feed.innerHTML = '';
+            for (const row of window.__canonicalHistoryRows) {
+              feed.appendChild(createRowEl(row.id, row.role, row.text, false));
+            }
+            window.__canonicalHistoryMeta = window.__canonicalHistoryRows.map((r) => ({ id: r.id, role: r.role }));
+            window.__testStopClicks = 0;
+            window.__stopCaseMode = String(mode || 'composer_proven');
+            window.__stopTurnNum = Number(turnNum || 1);
+            window.__autoCloseCurrentStream = Boolean(autoCloseStream);
+          };
+
+          window.__testCommitTurnToCanonical = (rows) => {
+            for (const r of rows) {
+              if (!window.__canonicalHistoryRows.some((x) => x.id === r.id)) {
+                window.__canonicalHistoryRows.push(r);
+              }
+            }
+          };
+
+          window.__testAppendSecondSegment = (turnNum) => {
+            const aid2 = 'a_s4_' + Number(turnNum) + '_2';
+            feed.appendChild(createRowEl(aid2, 'assistant', '第 2 段继续输出中', false));
+          };
+
+          window.__testTriggerInvalidation = (kind, turnNum) => {
+            const uid = 'u_s4_' + Number(turnNum);
+            const aid1 = 'a_s4_' + Number(turnNum) + '_1';
+            if (kind === 'route_departed') {
+              history.pushState({}, '', '/thread/other_chat');
+              history.pushState({}, '', '/thread/side_stop_real');
+              return;
+            }
+            if (kind === 'regenerated') {
+              const oldArt = feed.querySelector('[data-message-id="' + aid1 + '"]');
+              const freshArt = createRowEl(aid1, 'assistant', '同 ID 重新生成的新节点', false);
+              if (oldArt && oldArt.parentElement === feed) {
+                feed.replaceChild(freshArt, oldArt);
+              }
+              return;
+            }
+            if (kind === 'busy_idle_busy') {
+              for (const b of Array.from(form.querySelectorAll('.stop-btn'))) b.remove();
+              sendBtn.style.display = 'inline-block';
+              sendBtn.style.display = 'none';
+              form.appendChild(makeStopBtn('comp-stop-rebusy'));
+              return;
+            }
+            if (kind === 'missing_segment') {
+              const seg1 = feed.querySelector('[data-message-id="' + aid1 + '"]');
+              if (seg1) seg1.remove();
+              return;
+            }
+            if (kind === 'control_replaced') {
+              const oldStop = form.querySelector('.stop-btn');
+              const replacement = makeStopBtn('comp-stop-replaced');
+              form.appendChild(replacement);
+              if (oldStop) oldStop.remove();
+              return;
+            }
+            if (kind === 'next_user_turn') {
+              feed.appendChild(createRowEl(uid + '_next_user', 'user', '插入的下一轮提问', false));
+              return;
+            }
+          };
+
+          newBtn.addEventListener('click', () => {
+            window.fetch('/api/conversations', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: '{}'
+            }).then(() => {
+              history.pushState({}, '', '/thread/side_stop_real');
+            });
+          });
+
+          sendBtn.addEventListener('click', () => {
+            const text = composer.value || '';
+            composer.value = '';
+            const mode = window.__stopCaseMode;
+            const turnNum = window.__stopTurnNum;
+            if (mode === 'composer_proven') {
+              sendBtn.style.display = 'none';
+              form.appendChild(makeStopBtn('comp-stop'));
+            } else if (mode === 'composer_unscoped') {
+              // Keep Send button visible & usable while mounting composer stop button (no causal transition!):
+              form.appendChild(makeStopBtn('comp-stop-unscoped'));
+            } else if (mode === 'dual_tail_and_composer') {
+              sendBtn.style.display = 'none';
+              form.appendChild(makeStopBtn('comp-stop-dual'));
+            } else if (mode === 'dual_two_composer') {
+              sendBtn.style.display = 'none';
+              form.appendChild(makeStopBtn('comp-stop-1'));
+              form.appendChild(makeStopBtn('comp-stop-2'));
+            }
+            const withTailStop = (mode === 'tail_proven' || mode === 'dual_tail_and_composer');
+            window.fetch('/api/chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ thread_id: 'side_stop_real' })
+            }).then(() => {
+              const uid = 'u_s4_' + turnNum;
+              const aid1 = 'a_s4_' + turnNum + '_1';
+              feed.appendChild(createRowEl(uid, 'user', text, false));
+              feed.appendChild(createRowEl(aid1, 'assistant', '本轮第 1 段回复生成中', withTailStop));
+            });
+          });
+        })();
+      </script>
+    </body>
+    </html>
+    """#
+
+    stopDedicatedView.webView.loadHTMLString(stopVerificationHtml, baseURL: URL(string: "https://muse.ai/thread/main_stop_base")!)
+    for _ in 0..<200 {
+      if stopDedicatedView.ready,
+         !stopDedicatedView.webView.isLoading,
+         stopController.sessionSourceForTesting(accountId: account.id, webView: stopDedicatedView.webView) != nil {
+        break
+      }
+      try await Task.sleep(nanoseconds: 25_000_000)
+    }
+    precondition(
+      stopDedicatedView.ready && stopController.sessionSourceForTesting(accountId: account.id, webView: stopDedicatedView.webView) != nil,
+      "Stop verification WKWebView failed to initialize"
+    )
+
+    func evalStopInt(_ expr: String) async throws -> Int {
+      if let n = try await stopDedicatedView.webView.evaluateJavaScript(expr) as? Int { return n }
+      if let num = try await stopDedicatedView.webView.evaluateJavaScript(expr) as? NSNumber { return num.intValue }
+      return -1
+    }
+
+    func waitForStopRequest(msgId: String, expectedChain: [String]) async throws -> GroupSession.TargetedStopSnapshot {
+      for _ in 0..<240 {
+        if let snap = stopController.activeTargetedStopRequestForTesting(messageId: msgId),
+           snap.assistantIds == expectedChain {
+          return snap
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+      }
+      preconditionFailure("Timed out waiting for TargetedStopSnapshot on \(msgId) with chain \(expectedChain)")
+    }
+
+    func waitForMessageError(msgId: String, containing substring: String) async throws -> GroupChatMessage {
+      for _ in 0..<200 {
+        if let msg = stopController.currentStoreForTesting.groupChats
+          .first(where: { $0.id == stopGroup.id })?.messages
+          .first(where: { $0.id == msgId }),
+           let err = msg.error,
+           err.contains(substring) {
+          return msg
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+      }
+      let cur = stopController.currentStoreForTesting.groupChats
+        .first(where: { $0.id == stopGroup.id })?.messages
+        .first(where: { $0.id == msgId })
+      preconditionFailure("Timed out waiting for message \(msgId) error containing '\(substring)'; current=\(String(describing: cur))")
+    }
+
+    let expectedClickedWording = "已停止本地采集；已触发本轮停止控件（current_turn），服务端是否中断仍待刷新确认"
+
+    // 4A: Proven composer stop (`Send -> 停止生成` in `<form>`), multi-segment `[a1] -> [a1, a2]` reusing `requestId`,
+    //     1 click, preserves `本地已停、远端未确认`, and repeated stop does 0 extra clicks:
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testPrepareStopTurn('composer_proven', 1, false); true")
+    stopController.prepareOfflineTurnRowForTesting(
+      groupId: stopGroup.id,
+      message: GroupChatMessage(
+        id: "m_s4_composer_ok",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_002_010,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    let task4A = Task { @MainActor in
+      await stopController.runOfflineSingleMemberTurnForTesting(
+        groupId: stopGroup.id,
+        member: eligibleMember,
+        msgId: "m_s4_composer_ok",
+        rawContent: "验证输入栏因果停止第 1 轮"
+      )
+    }
+    let snap4A1 = try await waitForStopRequest(msgId: "m_s4_composer_ok", expectedChain: ["a_s4_1_1"])
+    precondition(snap4A1.allowComposerStop, "Expected allowComposerStop == true on proven composer transition")
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testAppendSecondSegment(1); true")
+    let snap4A2 = try await waitForStopRequest(msgId: "m_s4_composer_ok", expectedChain: ["a_s4_1_1", "a_s4_1_2"])
+    precondition(
+      snap4A2.requestId == snap4A1.requestId && snap4A2.allowComposerStop,
+      "Expected reusable one-time stop requestId to stay identical across [a1] -> [a1, a2]"
+    )
+    _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+    _ = await task4A.value
+    let msg4A = try await waitForMessageError(msgId: "m_s4_composer_ok", containing: "已触发本轮停止控件（current_turn）")
+    let clicks4A = try await evalStopInt("window.__testStopClicks")
+    // Repeated explicit stop MUST NOT click again ("重复停止不补点"):
+    _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+    try await Task.sleep(nanoseconds: 40_000_000)
+    let clicks4AAfterRepeat = try await evalStopInt("window.__testStopClicks")
+    precondition(
+      clicks4A == 1 && clicks4AAfterRepeat == 1 &&
+        msg4A.status == "stopped" &&
+        msg4A.error == expectedClickedWording &&
+        stopController.currentNoticeForTesting == expectedClickedWording,
+      "Expected proven composer stop to click once and preserve unconfirmed remote wording, got clicks=\(clicks4A)->\(clicks4AAfterRepeat), msg=\(msg4A)"
+    )
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+      window.__testCommitTurnToCanonical([
+        { id: 'u_s4_1', role: 'user', text: '验证输入栏因果停止第 1 轮' },
+        { id: 'a_s4_1_1', role: 'assistant', text: '本轮第 1 段回复生成中' },
+        { id: 'a_s4_1_2', role: 'assistant', text: '第 2 段继续输出中' }
+      ]); true
+    """)
+    print("PASS WKWebView 4A: proven composer stop reused single requestId across [a1, a2], clicked once, preserved 本地已停、远端未确认, and repeated stop did 0 extra clicks")
+
+    // 4B: Tail-row stop (`末行`) -> 1 click, preserves `本地已停、远端未确认`, repeated stop 0 extra clicks:
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testPrepareStopTurn('tail_proven', 2, false); true")
+    stopController.prepareOfflineTurnRowForTesting(
+      groupId: stopGroup.id,
+      message: GroupChatMessage(
+        id: "m_s4_tail_ok",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_002_020,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    let task4B = Task { @MainActor in
+      await stopController.runOfflineSingleMemberTurnForTesting(
+        groupId: stopGroup.id,
+        member: eligibleMember,
+        msgId: "m_s4_tail_ok",
+        rawContent: "验证末行停止第 2 轮"
+      )
+    }
+    let snap4B = try await waitForStopRequest(msgId: "m_s4_tail_ok", expectedChain: ["a_s4_2_1"])
+    precondition(!snap4B.allowComposerStop, "Tail-row stop turn without composer transition must keep allowComposerStop == false")
+    _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+    _ = await task4B.value
+    let msg4B = try await waitForMessageError(msgId: "m_s4_tail_ok", containing: "已触发本轮停止控件（current_turn）")
+    _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+    try await Task.sleep(nanoseconds: 40_000_000)
+    let clicks4B = try await evalStopInt("window.__testStopClicks")
+    precondition(
+      clicks4B == 1 && msg4B.status == "stopped" && msg4B.error == expectedClickedWording,
+      "Expected tail-row stop to click once and preserve unconfirmed remote wording, got clicks=\(clicks4B), msg=\(msg4B)"
+    )
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+      window.__testCommitTurnToCanonical([
+        { id: 'u_s4_2', role: 'user', text: '验证末行停止第 2 轮' },
+        { id: 'a_s4_2_1', role: 'assistant', text: '本轮第 1 段回复生成中' }
+      ]); true
+    """)
+    print("PASS WKWebView 4B: tail-row stop clicked once and repeated stop did 0 extra clicks")
+
+    // 4C & 4D: Unattributed composer (`target=unscoped`, 0 clicks) & Dual candidates (`target=ambiguous`, 0 clicks):
+    let negativeCases: [(mode: String, turnNum: Int, expectedTarget: String)] = [
+      ("composer_unscoped", 3, "unscoped"),
+      ("dual_tail_and_composer", 4, "ambiguous"),
+      ("dual_two_composer", 5, "ambiguous")
+    ]
+    for item in negativeCases {
+      let mid = "m_s4_neg_\(item.turnNum)"
+      let prompt = "负向分类验证_\(item.mode)"
+      _ = try await stopDedicatedView.webView.evaluateJavaScript(
+        "window.__testPrepareStopTurn(\(jsQuoted(item.mode)), \(item.turnNum), false); true"
+      )
+      stopController.prepareOfflineTurnRowForTesting(
+        groupId: stopGroup.id,
+        message: GroupChatMessage(
+          id: mid,
+          role: "assistant",
+          sender: memberKey,
+          senderName: account.alias,
+          content: "",
+          createdAtMs: 1_700_000_002_000 + Int64(item.turnNum * 10),
+          status: "queued",
+          targets: [memberKey],
+          error: nil,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      let tNeg = Task { @MainActor in
+        await stopController.runOfflineSingleMemberTurnForTesting(
+          groupId: stopGroup.id,
+          member: eligibleMember,
+          msgId: mid,
+          rawContent: prompt
+        )
+      }
+      _ = try await waitForStopRequest(msgId: mid, expectedChain: ["a_s4_\(item.turnNum)_1"])
+      _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+      _ = await tNeg.value
+      let msgNeg = try await waitForMessageError(msgId: mid, containing: "target=\(item.expectedTarget)")
+      let clicksNeg = try await evalStopInt("window.__testStopClicks")
+      precondition(
+        clicksNeg == 0 &&
+          msgNeg.error == "已停止本地采集；未触发停止控件（target=\(item.expectedTarget)），远端旁聊可能仍在生成",
+        "Expected \(item.mode) to execute 0 clicks with target=\(item.expectedTarget), got clicks=\(clicksNeg), msg=\(msgNeg)"
+      )
+      _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+        window.__testCommitTurnToCanonical([
+          { id: 'u_s4_\(item.turnNum)', role: 'user', text: \(jsQuoted(prompt)) },
+          { id: 'a_s4_\(item.turnNum)_1', role: 'assistant', text: '本轮第 1 段回复生成中' }
+        ]); true
+      """)
+    }
+    print("PASS WKWebView 4C & 4D: unattributed composer (target=unscoped) and dual candidates (target=ambiguous) executed 0 clicks")
+
+    // 4E: All 6 invalidations (`换页再返回`, `同问重新生成`, `忙→闲→忙`, `历史缺段`, `控件替换`, `出现下一问`) -> ALL 0 clicks!
+    let invalidationKinds = [
+      "route_departed",
+      "regenerated",
+      "busy_idle_busy",
+      "missing_segment",
+      "control_replaced",
+      "next_user_turn"
+    ]
+    for (offset, invKind) in invalidationKinds.enumerated() {
+      let turnNum = 6 + offset
+      let mid = "m_s4_inv_\(invKind)"
+      let prompt = "失效验证_\(invKind)"
+      _ = try await stopDedicatedView.webView.evaluateJavaScript(
+        "window.__testPrepareStopTurn('composer_proven', \(turnNum), false); true"
+      )
+      stopController.prepareOfflineTurnRowForTesting(
+        groupId: stopGroup.id,
+        message: GroupChatMessage(
+          id: mid,
+          role: "assistant",
+          sender: memberKey,
+          senderName: account.alias,
+          content: "",
+          createdAtMs: 1_700_000_002_100 + Int64(offset * 10),
+          status: "queued",
+          targets: [memberKey],
+          error: nil,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      let tInv = Task { @MainActor in
+        await stopController.runOfflineSingleMemberTurnForTesting(
+          groupId: stopGroup.id,
+          member: eligibleMember,
+          msgId: mid,
+          rawContent: prompt
+        )
+      }
+      _ = try await waitForStopRequest(msgId: mid, expectedChain: ["a_s4_\(turnNum)_1"])
+      if invKind == "missing_segment" {
+        _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testAppendSecondSegment(\(turnNum)); true")
+        _ = try await waitForStopRequest(msgId: mid, expectedChain: ["a_s4_\(turnNum)_1", "a_s4_\(turnNum)_2"])
+      }
+      _ = try await stopDedicatedView.webView.evaluateJavaScript(
+        "window.__testTriggerInvalidation(\(jsQuoted(invKind)), \(turnNum)); true"
+      )
+      _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+      _ = await tInv.value
+      try await Task.sleep(nanoseconds: 40_000_000)
+      let clicksInv = try await evalStopInt("window.__testStopClicks")
+      precondition(clicksInv == 0, "Expected invalidation '\(invKind)' to execute 0 stop clicks, got \(clicksInv)")
+      if invKind == "missing_segment" {
+        _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+          window.__testCommitTurnToCanonical([
+            { id: 'u_s4_\(turnNum)', role: 'user', text: \(jsQuoted(prompt)) },
+            { id: 'a_s4_\(turnNum)_1', role: 'assistant', text: '本轮第 1 段回复生成中' },
+            { id: 'a_s4_\(turnNum)_2', role: 'assistant', text: '第 2 段继续输出中' }
+          ]); true
+        """)
+      } else {
+        _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+          window.__testCommitTurnToCanonical([
+            { id: 'u_s4_\(turnNum)', role: 'user', text: \(jsQuoted(prompt)) },
+            { id: 'a_s4_\(turnNum)_1', role: 'assistant', text: '本轮第 1 段回复生成中' }
+          ]); true
+        """)
+      }
+    }
+    print("PASS WKWebView 4E: all 6 invalidations (route_departed, regenerated, busy_idle_busy, missing_segment, control_replaced, next_user_turn) executed 0 clicks")
+
+    // 4F: Consecutive new turn after prior explicit stop ("旧停止对新轮无效"): Turn 12 completes cleanly with 0 stale clicks & 0 status overwrite:
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testPrepareStopTurn('composer_proven', 12, true); true")
+    stopController.prepareOfflineTurnRowForTesting(
+      groupId: stopGroup.id,
+      message: GroupChatMessage(
+        id: "m_s4_fresh_after_stop",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_002_300,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    let task4F = Task { @MainActor in
+      await stopController.runOfflineSingleMemberTurnForTesting(
+        groupId: stopGroup.id,
+        member: eligibleMember,
+        msgId: "m_s4_fresh_after_stop",
+        rawContent: "旧停止之后的新一轮正常生成"
+      )
+    }
+    _ = try await waitForStopRequest(msgId: "m_s4_fresh_after_stop", expectedChain: ["a_s4_12_1"])
+    // Simulate natural completion of Turn 12 (remove composer stop button, restore Send, advance clock):
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+      for (const b of Array.from(document.querySelectorAll('.stop-btn'))) b.remove();
+      document.getElementById('send').style.display = 'inline-block';
+      window.__testAdvanceClock(25000);
+      true
+    """)
+    let reply4F = await task4F.value
+    let clicks4F = try await evalStopInt("window.__testStopClicks")
+    precondition(
+      reply4F == "本轮第 1 段回复生成中" && clicks4F == 0,
+      "Expected fresh turn after prior stops to complete cleanly with 0 stale clicks, got reply=\(String(describing: reply4F)), clicks=\(clicks4F)"
+    )
+    print("PASS WKWebView 4F: fresh turn after prior stops completed cleanly with 0 stale clicks and 0 stale callback overwrites")
   }
 }

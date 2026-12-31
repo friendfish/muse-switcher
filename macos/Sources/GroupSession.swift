@@ -1468,11 +1468,25 @@ struct GroupSession {
     private var threadsByKey: [FormalThreadKey: FormalThreadState] = [:]
     private var placeholderBySlot: [SlotKey: PlaceholderCreate] = [:]
     // Runtime-only state: never persisted to disk, never survives reload/revocation/restart.
+    private struct ActiveTargetedStopRequest: Equatable {
+      let requestId: String
+      let slot: SlotKey
+      let operation: SubmitOperationKey
+      let source: Source
+      var composerDisqualified: Bool
+      var snapshot: TargetedStopSnapshot
+    }
+
     private var runtimeLeases: [String: RuntimeLease] = [:]
     private var firstSendPermitsBySlot: [SlotKey: FirstSendPermit] = [:]
     private var pendingCreateBySlot: [SlotKey: CreateOperationKey] = [:]
     private var runtimeSentPrompts: [String: RuntimeSentPromptEntry] = [:]
     private var jobLockedThread: [String: FormalThreadKey] = [:]
+    private var initialSendSourcesByOperation: [SubmitOperationKey: Source] = [:]
+    private var activeStopRequestsByOperation: [SubmitOperationKey: ActiveTargetedStopRequest] = [:]
+    private var permanentlyInvalidatedStopOperations: Set<SubmitOperationKey> = []
+    private var consumedStopRequestIds: Set<String> = []
+    private var nextStopRequestSeq: Int = 1
 
     init(restoring snapshot: GroupThreadLedgerSnapshot = .empty(), existingGroups: [GroupChatRecord] = []) {
       self.topicEpochsByGroup = snapshot.topicEpochs
@@ -1690,6 +1704,12 @@ struct GroupSession {
       firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.groupId != groupId || $0.key.topicEpoch > oldEpoch }
       pendingCreateBySlot = pendingCreateBySlot.filter { $0.key.groupId != groupId || $0.key.topicEpoch > oldEpoch }
       runtimeSentPrompts = runtimeSentPrompts.filter { $0.value.slot.groupId != groupId || $0.value.slot.topicEpoch > oldEpoch }
+      for (op, req) in activeStopRequestsByOperation where op.groupId == groupId && op.topicEpoch <= oldEpoch {
+        consumedStopRequestIds.insert(req.requestId)
+        permanentlyInvalidatedStopOperations.insert(op)
+        activeStopRequestsByOperation.removeValue(forKey: op)
+      }
+      initialSendSourcesByOperation = initialSendSourcesByOperation.filter { $0.key.groupId != groupId || $0.key.topicEpoch > oldEpoch }
       return true
     }
 
@@ -1746,6 +1766,11 @@ struct GroupSession {
       pendingCreateBySlot = pendingCreateBySlot.filter { key, _ in
         key.accountId != accountId || (key.groupId == groupId && key.topicEpoch == topicEpoch)
       }
+      for (op, req) in activeStopRequestsByOperation where op.accountId == accountId && (op.groupId != groupId || op.topicEpoch != topicEpoch) {
+        consumedStopRequestIds.insert(req.requestId)
+        permanentlyInvalidatedStopOperations.insert(op)
+        activeStopRequestsByOperation.removeValue(forKey: op)
+      }
     }
 
     mutating func noteViewNavigation(accountId: String) {
@@ -1755,6 +1780,10 @@ struct GroupSession {
       }
       firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.accountId != accountId }
       pendingCreateBySlot = pendingCreateBySlot.filter { $0.key.accountId != accountId }
+      for (op, req) in activeStopRequestsByOperation where op.accountId == accountId {
+        consumedStopRequestIds.insert(req.requestId)
+        activeStopRequestsByOperation.removeValue(forKey: op)
+      }
     }
 
     /// Revokes runtime execution leases and empty-thread first-send permits when an account
@@ -1764,6 +1793,12 @@ struct GroupSession {
       runtimeLeases = runtimeLeases.filter { $0.value.accountId != accountId }
       firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.accountId != accountId }
       pendingCreateBySlot = pendingCreateBySlot.filter { $0.key.accountId != accountId }
+      for (op, req) in activeStopRequestsByOperation where op.accountId == accountId {
+        consumedStopRequestIds.insert(req.requestId)
+        permanentlyInvalidatedStopOperations.insert(op)
+        activeStopRequestsByOperation.removeValue(forKey: op)
+      }
+      initialSendSourcesByOperation = initialSendSourcesByOperation.filter { $0.key.accountId != accountId }
     }
 
     /// Discards an account's records ONLY when the account itself is deleted.
@@ -1775,6 +1810,12 @@ struct GroupSession {
       pendingCreateBySlot = pendingCreateBySlot.filter { $0.key.accountId != accountId }
       runtimeSentPrompts = runtimeSentPrompts.filter { $0.value.accountId != accountId }
       jobLockedThread = jobLockedThread.filter { $0.value.accountId != accountId }
+      for (op, req) in activeStopRequestsByOperation where op.accountId == accountId {
+        consumedStopRequestIds.insert(req.requestId)
+        activeStopRequestsByOperation.removeValue(forKey: op)
+      }
+      permanentlyInvalidatedStopOperations = permanentlyInvalidatedStopOperations.filter { $0.accountId != accountId }
+      initialSendSourcesByOperation = initialSendSourcesByOperation.filter { $0.key.accountId != accountId }
     }
 
     /// Retires a deleted group's threads so another group on the same account
@@ -1786,6 +1827,12 @@ struct GroupSession {
       firstSendPermitsBySlot = firstSendPermitsBySlot.filter { $0.key.groupId != groupId }
       pendingCreateBySlot = pendingCreateBySlot.filter { $0.key.groupId != groupId }
       runtimeSentPrompts = runtimeSentPrompts.filter { $0.value.slot.groupId != groupId }
+      for (op, req) in activeStopRequestsByOperation where op.groupId == groupId {
+        consumedStopRequestIds.insert(req.requestId)
+        permanentlyInvalidatedStopOperations.insert(op)
+        activeStopRequestsByOperation.removeValue(forKey: op)
+      }
+      initialSendSourcesByOperation = initialSendSourcesByOperation.filter { $0.key.groupId != groupId }
       for (k, var state) in threadsByKey where state.ownerGroupId == groupId {
         state.retired = true
         state.pendingAttempt = nil
@@ -2746,6 +2793,20 @@ struct GroupSession {
         sendSource: sendSource,
         exclusiveViewUnbroken: true
       )
+      let attemptOp = SubmitOperationKey(
+        accountId: slot.accountId,
+        groupId: slot.groupId,
+        topicEpoch: slot.topicEpoch,
+        sessionGen: sessionGen,
+        jobId: jobId,
+        attemptSeq: attemptSeq
+      )
+      initialSendSourcesByOperation[attemptOp] = sendSource
+      for (op, req) in activeStopRequestsByOperation where req.slot == slot && op != attemptOp {
+        consumedStopRequestIds.insert(req.requestId)
+        permanentlyInvalidatedStopOperations.insert(op)
+        activeStopRequestsByOperation.removeValue(forKey: op)
+      }
       let normPrompt = Self.normalizeComparableProse(inMemorySentPrompt)
       if !normPrompt.isEmpty {
         runtimeSentPrompts[lk] = RuntimeSentPromptEntry(accountId: slot.accountId, slot: slot, normalizedPrompt: normPrompt)
@@ -2810,6 +2871,20 @@ struct GroupSession {
         sendSource: sendSource,
         exclusiveViewUnbroken: true
       )
+      let attemptOp = SubmitOperationKey(
+        accountId: slot.accountId,
+        groupId: slot.groupId,
+        topicEpoch: slot.topicEpoch,
+        sessionGen: sessionGen,
+        jobId: jobId,
+        attemptSeq: attemptSeq
+      )
+      initialSendSourcesByOperation[attemptOp] = sendSource
+      for (op, req) in activeStopRequestsByOperation where req.slot == slot && op != attemptOp {
+        consumedStopRequestIds.insert(req.requestId)
+        permanentlyInvalidatedStopOperations.insert(op)
+        activeStopRequestsByOperation.removeValue(forKey: op)
+      }
       let normPrompt = Self.normalizeComparableProse(inMemorySentPrompt)
       if !normPrompt.isEmpty {
         runtimeSentPrompts[lk] = RuntimeSentPromptEntry(accountId: slot.accountId, slot: slot, normalizedPrompt: normPrompt)
@@ -3554,6 +3629,27 @@ struct GroupSession {
       currentAccountGen: Int,
       evidenceProvider: SiteEvidenceProvider = .unknown
     ) -> Bool {
+      guard !permanentlyInvalidatedStopOperations.contains(operation) else {
+        return false
+      }
+      return verifiedConfirmedBoundaryForTargetedStop(
+        slot: slot,
+        formalThreadId: formalThreadId,
+        operation: operation,
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen,
+        evidenceProvider: evidenceProvider
+      ) != nil
+    }
+
+    private func verifiedConfirmedBoundaryForTargetedStop(
+      slot: SlotKey,
+      formalThreadId: String,
+      operation: SubmitOperationKey,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      evidenceProvider: SiteEvidenceProvider
+    ) -> ConfirmedBoundary? {
       let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !Self.isPlaceholderSegment(cleanTid),
             let currentSource,
@@ -3562,7 +3658,7 @@ struct GroupSession {
             operation.groupId == slot.groupId,
             operation.topicEpoch == slot.topicEpoch,
             operation.sessionGen == currentAccountGen else {
-        return false
+        return nil
       }
       let key = FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)
       guard let state = threadsByKey[key],
@@ -3572,7 +3668,7 @@ struct GroupSession {
             state.pendingAttempt == nil,
             let confirmed = state.confirmedBoundary,
             confirmed.jobId == operation.jobId else {
-        return false
+        return nil
       }
       guard case .verified(let verifiedSub) = evaluateSubmissionEvidence(
         operation: operation,
@@ -3580,13 +3676,211 @@ struct GroupSession {
         expectedCreateActionId: nil,
         provider: evidenceProvider
       ), verifiedSub.userId == confirmed.userId else {
-        return false
+        return nil
       }
-      return true
+      return confirmed
+    }
+
+    /// Reuses a single one-time targeted stop request across continuous confirmed poll frames of the same
+    /// `(operation, currentSource)` episode, updating its monotonic turn/assistant-chain snapshot in place.
+    @discardableResult
+    mutating func refreshTargetedStopRequest(
+      slot: SlotKey,
+      formalThreadId: String,
+      operation: SubmitOperationKey,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      baselineIds: [String] = [],
+      composerStopEligibleOnPage: Bool = false,
+      evidenceProvider: SiteEvidenceProvider = .unknown
+    ) -> TargetedStopSnapshot? {
+      guard !permanentlyInvalidatedStopOperations.contains(operation),
+            let currentSource,
+            let confirmed = verifiedConfirmedBoundaryForTargetedStop(
+              slot: slot,
+              formalThreadId: formalThreadId,
+              operation: operation,
+              currentSource: currentSource,
+              currentAccountGen: currentAccountGen,
+              evidenceProvider: evidenceProvider
+            ) else {
+        if let old = activeStopRequestsByOperation.removeValue(forKey: operation) {
+          consumedStopRequestIds.insert(old.requestId)
+        }
+        return nil
+      }
+      let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cleanBase = Self.sanitizePageOrderIds(baselineIds) ?? []
+      let unbrokenInitialDoc = initialSendSourcesByOperation[operation] == currentSource
+      let firstAsst = confirmed.tailRole == "assistant" ? (confirmed.firstAssistantId ?? confirmed.tailId) : ""
+      let chain = confirmed.tailRole == "assistant" ? confirmed.assistantChainIds : []
+
+      if var existing = activeStopRequestsByOperation[operation],
+         existing.source == currentSource,
+         existing.slot == slot,
+         !consumedStopRequestIds.contains(existing.requestId) {
+        if existing.snapshot.allowComposerStop && (!unbrokenInitialDoc || !composerStopEligibleOnPage) {
+          existing.composerDisqualified = true
+        }
+        let allowComposer = !existing.composerDisqualified &&
+          unbrokenInitialDoc &&
+          composerStopEligibleOnPage &&
+          confirmed.tailRole == "assistant"
+        let updatedSnapshot = TargetedStopSnapshot(
+          requestId: existing.requestId,
+          documentBinding: currentSource.document.uuidString,
+          accountId: operation.accountId,
+          groupId: operation.groupId,
+          topicEpoch: operation.topicEpoch,
+          sessionGen: operation.sessionGen,
+          jobId: operation.jobId,
+          attemptSeq: operation.attemptSeq,
+          formalThreadId: cleanTid,
+          baselineIds: cleanBase,
+          pinnedUserId: confirmed.userId,
+          firstAssistantId: firstAsst,
+          assistantIds: chain,
+          tailRowId: confirmed.tailId,
+          tailRowRole: confirmed.tailRole,
+          allowComposerStop: allowComposer
+        )
+        existing.snapshot = updatedSnapshot
+        activeStopRequestsByOperation[operation] = existing
+        return updatedSnapshot
+      }
+
+      if let stale = activeStopRequestsByOperation.removeValue(forKey: operation) {
+        consumedStopRequestIds.insert(stale.requestId)
+      }
+      let requestId = "stopreq_\(operation.jobId)_\(operation.attemptSeq)_\(nextStopRequestSeq)"
+      nextStopRequestSeq += 1
+      let allowComposer = unbrokenInitialDoc && composerStopEligibleOnPage && confirmed.tailRole == "assistant"
+      let snapshot = TargetedStopSnapshot(
+        requestId: requestId,
+        documentBinding: currentSource.document.uuidString,
+        accountId: operation.accountId,
+        groupId: operation.groupId,
+        topicEpoch: operation.topicEpoch,
+        sessionGen: operation.sessionGen,
+        jobId: operation.jobId,
+        attemptSeq: operation.attemptSeq,
+        formalThreadId: cleanTid,
+        baselineIds: cleanBase,
+        pinnedUserId: confirmed.userId,
+        firstAssistantId: firstAsst,
+        assistantIds: chain,
+        tailRowId: confirmed.tailId,
+        tailRowRole: confirmed.tailRole,
+        allowComposerStop: allowComposer
+      )
+      activeStopRequestsByOperation[operation] = ActiveTargetedStopRequest(
+        requestId: requestId,
+        slot: slot,
+        operation: operation,
+        source: currentSource,
+        composerDisqualified: false,
+        snapshot: snapshot
+      )
+      return snapshot
+    }
+
+    func activeTargetedStopRequest(forOperation operation: SubmitOperationKey) -> TargetedStopSnapshot? {
+      guard !permanentlyInvalidatedStopOperations.contains(operation),
+            let req = activeStopRequestsByOperation[operation],
+            !consumedStopRequestIds.contains(req.requestId) else {
+        return nil
+      }
+      return req.snapshot
+    }
+
+    /// Invalidates the active one-time targeted stop request for `operation`.
+    /// When `permanent` is `true` (route departure, regeneration, busy->idle->busy, missing segment,
+    /// control replacement, next user turn, cancellation, or turn completion), no stop request can be
+    /// re-issued for this `operation`.
+    mutating func invalidateTargetedStopRequest(
+      forOperation operation: SubmitOperationKey,
+      permanent: Bool = true
+    ) {
+      if let req = activeStopRequestsByOperation.removeValue(forKey: operation) {
+        consumedStopRequestIds.insert(req.requestId)
+      }
+      if permanent {
+        permanentlyInvalidatedStopOperations.insert(operation)
+      }
+    }
+
+    /// Atomically takes and invalidates (`取出并作废请求`) the single reusable one-time stop request
+    /// on explicit user stop, returning the turn snapshot iff it still matches the live confirmed turn.
+    mutating func consumeTargetedStopRequest(
+      slot: SlotKey,
+      formalThreadId: String,
+      operation: SubmitOperationKey,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      evidenceProvider: SiteEvidenceProvider = .unknown
+    ) -> TargetedStopSnapshot? {
+      let wasTombstoned = permanentlyInvalidatedStopOperations.contains(operation)
+      let removed = activeStopRequestsByOperation.removeValue(forKey: operation)
+      permanentlyInvalidatedStopOperations.insert(operation)
+      if let removed {
+        consumedStopRequestIds.insert(removed.requestId)
+      }
+      guard !wasTombstoned,
+            let req = removed,
+            let currentSource,
+            req.source == currentSource,
+            req.slot == slot,
+            req.snapshot.documentBinding == currentSource.document.uuidString,
+            let confirmed = verifiedConfirmedBoundaryForTargetedStop(
+              slot: slot,
+              formalThreadId: formalThreadId,
+              operation: operation,
+              currentSource: currentSource,
+              currentAccountGen: currentAccountGen,
+              evidenceProvider: evidenceProvider
+            ) else {
+        return nil
+      }
+      let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
+      let expectedFirstAsst = confirmed.tailRole == "assistant" ? (confirmed.firstAssistantId ?? confirmed.tailId) : ""
+      let expectedChain = confirmed.tailRole == "assistant" ? confirmed.assistantChainIds : []
+      guard req.snapshot.formalThreadId == cleanTid,
+            req.snapshot.pinnedUserId == confirmed.userId,
+            req.snapshot.firstAssistantId == expectedFirstAsst,
+            req.snapshot.assistantIds == expectedChain,
+            req.snapshot.tailRowId == confirmed.tailId,
+            req.snapshot.tailRowRole == confirmed.tailRole else {
+        return nil
+      }
+      return req.snapshot
     }
   }
 
   // MARK: - Explicit Stop Action & Receipt State Machine
+
+  struct TargetedStopSnapshot: Equatable, Codable {
+    let requestId: String
+    let documentBinding: String
+    let accountId: String
+    let groupId: String
+    let topicEpoch: Int
+    let sessionGen: Int
+    let jobId: String
+    let attemptSeq: Int
+    let formalThreadId: String
+    let baselineIds: [String]
+    let pinnedUserId: String
+    let firstAssistantId: String
+    let assistantIds: [String]
+    let tailRowId: String
+    let tailRowRole: String
+    let allowComposerStop: Bool
+  }
+
+  struct TargetedStopAuthorization: Equatable, Codable {
+    let authorized: Bool
+    let snapshot: TargetedStopSnapshot?
+  }
 
   enum StopMode: String, Equatable, Decodable {
     case none

@@ -4006,9 +4006,176 @@ enum MuseScripts {
 
         if (window.__museNet) { window.__museNet.esText = ''; window.__museNet.wsText = ''; }
         window.__museGroupJobs = window.__museGroupJobs || {};
-        if (!preserveExistingJob && window.__museGroupJobs[jobId] && window.__museGroupJobs[jobId].observer) {
-          try { window.__museGroupJobs[jobId].observer.disconnect(); } catch (_) {}
+        const disconnectJobObservers = (j) => {
+          if (!j) return;
+          try { if (j.observer) j.observer.disconnect(); } catch (_) {}
+          try { if (j.composerObserver) j.composerObserver.disconnect(); } catch (_) {}
+        };
+        if (!preserveExistingJob && window.__museGroupJobs[jobId]) {
+          disconnectJobObservers(window.__museGroupJobs[jobId]);
         }
+        const normPath = (v) => { const t = String(v || '').replace(/\/+$/, ''); return t || '/'; };
+        const threadIdOf = (v) => {
+          const m = String(v || '').match(/^\/(?:thread|c|chat|s)\/([^/]+)/);
+          if (!m) return '';
+          let raw = m[1];
+          try { raw = decodeURIComponent(m[1]); } catch (_) {}
+          return /^(?:new|new-chat|new_chat|create|draft|undefined|null)$/i.test(raw) ? '' : raw;
+        };
+        const routeMatches = (cur, target) => {
+          if (normPath(cur) === normPath(target)) return true;
+          const a = threadIdOf(cur); const b = threadIdOf(target);
+          return Boolean(a && b && a === b);
+        };
+        const resolveStrictComposerRoot = (comp) => {
+          if (!comp || !comp.isConnected) return null;
+          const rowSel = '[data-message-id], [data-message-role]';
+          const winH = window.innerHeight || document.documentElement.clientHeight || 800;
+          const formEl = comp.closest ? comp.closest('form') : null;
+          if (formEl && formEl.isConnected &&
+              (!formEl.closest || !formEl.closest('nav, aside, header')) &&
+              (!formEl.querySelector || !formEl.querySelector(rowSel))) {
+            return formEl;
+          }
+          let best = null;
+          let cur = comp.parentElement;
+          while (cur && cur !== chatCol && cur !== document.body && cur !== document.documentElement) {
+            if (cur.closest && cur.closest('nav, aside, header')) break;
+            if (cur.querySelector && cur.querySelector(rowSel)) break;
+            const r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : { height: 0 };
+            if (r.height > winH * 0.45) break;
+            best = cur;
+            cur = cur.parentElement;
+          }
+          return best;
+        };
+        const strictComposerRoot = strictGuard ? resolveStrictComposerRoot(composer) : null;
+        const normStopLabel = (v) => {
+          let out = '', sp = true;
+          const s = String(v || '');
+          for (let i = 0; i < s.length; i++) {
+            const c = s.charCodeAt(i);
+            if (c <= 32 || c === 160) {
+              if (!sp) { out += ' '; sp = true; }
+            } else {
+              out += s[i];
+              sp = false;
+            }
+          }
+          return out.trim();
+        };
+        const epExplicitStopRe = /^(stop (generating|streaming|response|generation|reply)|cancel (generating|generation|response)|停止(生成|產生|回覆|回應|回答|输出|輸出)|取消(生成|產生|回覆|回應))$/i;
+        const epGenericStopRe = /^(stop|停止)$/i;
+        const epExplicitTestIdRe = /^(chat[-_]?stop|stop[-_]?(generating|generation|streaming|response|reply|turn)|muse[-_]?stop)([-_]?(button|btn))?$/i;
+        const epNonGenMetaRe = /(aloud|tts|speech|speak|voice|audio|sound|listen|dictat|record|mic|share|sharing|upload|download|player|video|media|朗读|朗讀|语音|語音|播报|播報|播放|录音|錄音|分享)/i;
+        const classifyStopControlForEpisode = (b) => {
+          if (!b || b.disabled || b.getAttribute?.('aria-disabled') === 'true' ||
+              b.closest?.('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]') ||
+              !isVis(b, 12, 12) || b.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) {
+            return 'ignore';
+          }
+          const rawLabels = [b.getAttribute?.('aria-label'), b.getAttribute?.('title'), b.innerText, b.textContent];
+          if (typeof b.querySelectorAll === 'function') {
+            for (const sub of b.querySelectorAll('[aria-label], [title], title')) {
+              rawLabels.push(sub.getAttribute?.('aria-label'), sub.getAttribute?.('title'));
+              if (String(sub.tagName || '').toLowerCase() === 'title') rawLabels.push(sub.textContent);
+            }
+          }
+          const labels = [];
+          for (const rl of rawLabels) {
+            const nl = normStopLabel(rl);
+            if (nl && !labels.includes(nl)) labels.push(nl);
+          }
+          const testId = normStopLabel(b.getAttribute?.('data-testid'));
+          const meta = normStopLabel([
+            testId,
+            b.getAttribute?.('id'),
+            b.getAttribute?.('name'),
+            typeof b.className === 'string' ? b.className : ''
+          ].join(' '));
+          const hasExplicitLabel = labels.some((l) => epExplicitStopRe.test(l));
+          const hasGenericLabel = labels.some((l) => epGenericStopRe.test(l));
+          const hasExplicitTestId = Boolean(testId && epExplicitTestIdRe.test(testId));
+          if (!hasExplicitLabel && !hasGenericLabel && !hasExplicitTestId) return 'ignore';
+          const allLabelsConsistent = labels.every((l) => epExplicitStopRe.test(l) || epGenericStopRe.test(l));
+          const hasMetaConflict = epNonGenMetaRe.test(meta);
+          if (!allLabelsConsistent || hasMetaConflict) {
+            return (hasExplicitLabel || hasExplicitTestId) ? 'conflict' : 'ignore';
+          }
+          return (hasExplicitLabel || hasExplicitTestId) ? 'specific' : 'generic';
+        };
+        const isUsableSendBtnForEpisode = (b) => {
+          if (!b || b.disabled || b.getAttribute?.('aria-disabled') === 'true') return false;
+          if (!isVis(b, 16, 16)) return false;
+          const label = ((b.getAttribute?.('aria-label') || '') + ' ' + (b.getAttribute?.('title') || '') + ' ' + (b.getAttribute?.('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+          if (/stop|停止|attach|upload|voice|mic|record|menu|上传|上傳|附件|附加|语音|語音|录音|錄音|听写|聽寫|dictat|模型/.test(label)) return false;
+          return true;
+        };
+        const hasUsableSendInScope = (root, preSendBtn) => {
+          if (!root || !root.isConnected) return false;
+          if (preSendBtn && preSendBtn.isConnected && root.contains && root.contains(preSendBtn) &&
+              isUsableSendBtnForEpisode(preSendBtn) && classifyStopControlForEpisode(preSendBtn) === 'ignore') {
+            return true;
+          }
+          if (typeof root.querySelectorAll !== 'function') return false;
+          for (const sel of (adapter.sendButtonSelectors || [])) {
+            if (!sel) continue;
+            try {
+              for (const b of root.querySelectorAll(sel)) {
+                if (isUsableSendBtnForEpisode(b) && classifyStopControlForEpisode(b) === 'ignore') return true;
+              }
+            } catch (_) {}
+          }
+          for (const b of root.querySelectorAll('button, [role="button"]')) {
+            if (!isUsableSendBtnForEpisode(b) || classifyStopControlForEpisode(b) !== 'ignore') continue;
+            const label = ((b.getAttribute?.('aria-label') || '') + ' ' + (b.getAttribute?.('title') || '') + ' ' + (b.getAttribute?.('data-testid') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+            if (b.getAttribute?.('type') === 'submit' || /send|submit|发送|傳送|送出|發送|提交|提问|提問/.test(label)) return true;
+          }
+          return false;
+        };
+        const countPageStopCandidates = () => {
+          let n = 0;
+          for (const b of document.querySelectorAll('button, [role="button"]')) {
+            const k = classifyStopControlForEpisode(b);
+            if (k === 'ignore') continue;
+            if (k === 'conflict') return -1;
+            n++;
+          }
+          return n;
+        };
+        try {
+          if (strictGuard && !window.__museStopRouteWatcherInstalled) {
+            window.__museStopRouteWatcherInstalled = true;
+            const notifyRouteChanged = () => {
+              try {
+                const jobs = window.__museGroupJobs || {};
+                for (const jid of Object.keys(jobs)) {
+                  const j = jobs[jid];
+                  if (j && typeof j.syncStopEpisode === 'function') j.syncStopEpisode();
+                }
+              } catch (_) {}
+            };
+            if (typeof window.addEventListener === 'function') {
+              window.addEventListener('popstate', notifyRouteChanged);
+              window.addEventListener('hashchange', notifyRouteChanged);
+            }
+            const hist = window.history || (typeof history !== 'undefined' ? history : null);
+            if (hist) {
+              for (const fnName of ['pushState', 'replaceState']) {
+                const orig = hist[fnName];
+                if (typeof orig === 'function') {
+                  hist[fnName] = function(...hArgs) {
+                    const ret = orig.apply(this, hArgs);
+                    notifyRouteChanged();
+                    return ret;
+                  };
+                }
+              }
+            }
+          }
+        } catch (_) {}
+
+        const initialFormalTid = threadIdOf(expectedPath || '') || threadIdOf(location.pathname || '');
         const jobRec = preserveExistingJob ? existingJob : {
           jobId, host, composerEl: composer,
           chatColRect: { left: colRect.left, right: colRect.right, width: colRect.width },
@@ -4026,35 +4193,266 @@ enum MuseScripts {
           baselineTailEl,
           netStartSeq: (window.__museNet && window.__museNet.seq) || 0,
           netStartAt: Date.now(), startedAt: Date.now(), lastDomMutAt: Date.now(),
-          observer: null, lastText: '', lastChangedAt: Date.now(), lockedThreadPath: '', cancelled: false, submitted: false, strictGuard, expectedPath, sessionGen, startPath: location.pathname || '', startThreadId: (() => { const m = (location.pathname || '').match(/^\/(?:c|chat|thread|s)\/([^/]+)/); const id = m ? m[1] : ''; return /^(?:new|new-chat|new_chat|create|draft|undefined|null)$/i.test(id) ? '' : id; })()
+          observer: null, composerObserver: null, lastText: '', lastChangedAt: Date.now(), lockedThreadPath: '', cancelled: false, submitted: false, strictGuard, expectedPath, sessionGen, startPath: location.pathname || '', startThreadId: (() => { const m = (location.pathname || '').match(/^\/(?:c|chat|thread|s)\/([^/]+)/); const id = m ? m[1] : ''; return /^(?:new|new-chat|new_chat|create|draft|undefined|null)$/i.test(id) ? '' : id; })(),
+          hasManagedStopLifecycle: Boolean(strictGuard),
+          submitSpec: (__args.submitSpec && typeof __args.submitSpec === 'object') ? Object.assign({}, __args.submitSpec) : null,
+          stopRequest: null,
+          stopRequestConsumed: false,
+          stopAccessConsumed: false,
+          stopEpisode: strictGuard ? {
+            lockedFormalThreadId: initialFormalTid,
+            invalidatedReason: '',
+            armedScope: '',
+            armedStopControlEl: null,
+            armedTailRowEl: null,
+            tailIdleSeenOnRow: false,
+            sawIdlePollAfterBusy: false,
+            sawBusyControl: false,
+            sawIdleAfterBusy: false,
+            pinnedUserId: '',
+            pinnedUserEl: null,
+            firstAssistantId: '',
+            firstAssistantEl: null,
+            confirmedAssistantIds: [],
+            assistantElById: new Map()
+          } : null,
+          composerEpisode: strictGuard ? {
+            fromRecoverOnly: Boolean(recoverOnly),
+            documentBinding: String((window.__museGroupSession && window.__museGroupSession.binding) || (__args.submitSpec && __args.submitSpec.documentBinding) || ''),
+            documentEpoch: Number((window.__museGroupSession && window.__museGroupSession.epoch) ?? 0),
+            composerEl: composer,
+            composerRootEl: strictComposerRoot,
+            preSubmitSendBtnEl: null,
+            preSubmitSendable: false,
+            sawGeneratingTransition: false,
+            boundStopControlEl: null,
+            idleSeenAfterGenerating: false,
+            controlReplaced: false,
+            routeDeparted: false,
+            invalidatedReason: recoverOnly ? 'reloaded_unproven' : '',
+            hasUsableSendNow() {
+              return hasUsableSendInScope(this.composerRootEl, this.preSubmitSendBtnEl);
+            },
+            holdsUnsentPromptNow() {
+              if (!this.composerEl || !this.composerEl.isConnected) return false;
+              const v = String(this.composerEl.value !== undefined ? this.composerEl.value : (this.composerEl.innerText || '')).trim();
+              const p = String(promptText || '').trim();
+              if (!v || !p) return false;
+              return v === p || (v.length >= Math.min(20, p.length) && normWs(v).includes(normWs(p)));
+            }
+          } : null
         };
+        if (strictGuard && !preserveExistingJob) {
+          jobRec.syncStopEpisode = () => {
+            try {
+              const se = jobRec.stopEpisode;
+              const ep = jobRec.composerEpisode;
+              if (!se) return;
+              const latch = (reason) => {
+                if (!se.invalidatedReason) se.invalidatedReason = reason;
+                jobRec.stopRequest = null;
+              };
+              const curTid = threadIdOf(location.pathname || '');
+              if (!se.lockedFormalThreadId && curTid) {
+                const expTid = threadIdOf(jobRec.expectedPath || '');
+                if (!expTid || curTid === expTid) se.lockedFormalThreadId = curTid;
+              }
+              if (se.lockedFormalThreadId && curTid !== se.lockedFormalThreadId) {
+                if (ep) { ep.routeDeparted = true; if (!ep.invalidatedReason) ep.invalidatedReason = 'route_departed'; }
+                latch('route_departed');
+                return;
+              }
+              if (ep && !ep.fromRecoverOnly && ep.preSubmitSendable && !ep.invalidatedReason) {
+                const root = ep.composerRootEl;
+                const comp = ep.composerEl;
+                const rowSel = '[data-message-id], [data-message-role]';
+                if (!root || !root.isConnected || !comp || !comp.isConnected ||
+                    (root.contains && !root.contains(comp)) ||
+                    (root.querySelector && root.querySelector(rowSel))) {
+                  ep.controlReplaced = true;
+                  ep.invalidatedReason = 'control_replaced';
+                  latch('control_replaced');
+                } else if (jobRec.submitted) {
+                  const usableSend = ep.hasUsableSendNow();
+                  const compStops = [];
+                  let hasConflict = false;
+                  if (typeof root.querySelectorAll === 'function') {
+                    for (const b of root.querySelectorAll('button, [role="button"]')) {
+                      const k = classifyStopControlForEpisode(b);
+                      if (k === 'ignore') continue;
+                      if (k === 'conflict') { hasConflict = true; break; }
+                      compStops.push({ el: b, kind: k });
+                    }
+                  }
+                  if (hasConflict || compStops.length > 1) {
+                    if (ep.sawGeneratingTransition) {
+                      ep.invalidatedReason = 'ambiguous_composer_controls';
+                      latch('ambiguous_controls');
+                    }
+                  } else {
+                    const specStop = (compStops.length === 1 && compStops[0].kind === 'specific') ? compStops[0].el : null;
+                    const busyOrCleared = !ep.holdsUnsentPromptNow() ||
+                      Boolean(comp.disabled || comp.getAttribute?.('aria-disabled') === 'true' || comp.getAttribute?.('aria-busy') === 'true');
+                    if (!ep.sawGeneratingTransition) {
+                      if (specStop && !usableSend && busyOrCleared) {
+                        ep.sawGeneratingTransition = true;
+                        ep.boundStopControlEl = specStop;
+                      }
+                    } else {
+                      if (usableSend || !specStop) {
+                        if (compStops.length === 1 && compStops[0].el !== ep.boundStopControlEl) {
+                          ep.controlReplaced = true;
+                          ep.invalidatedReason = 'control_replaced';
+                          latch('control_replaced');
+                        } else {
+                          ep.idleSeenAfterGenerating = true;
+                          ep.invalidatedReason = 'busy_idle_busy';
+                          se.sawIdleAfterBusy = true;
+                          latch('busy_idle_busy');
+                        }
+                      } else if (specStop !== ep.boundStopControlEl) {
+                        ep.controlReplaced = true;
+                        ep.invalidatedReason = 'control_replaced';
+                        latch('control_replaced');
+                      }
+                    }
+                  }
+                }
+              }
+              if (se.pinnedUserId) {
+                const sRootNow = getSearchRoot();
+                const domRows = Array.from(sRootNow.querySelectorAll('[data-message-id], [data-message-role]'));
+                const seen = new Set();
+                for (const el of domRows) {
+                  const rid = (el.getAttribute('data-message-id') || '').trim();
+                  if (rid) {
+                    if (seen.has(rid)) { latch('ambiguous_ids'); return; }
+                    seen.add(rid);
+                  }
+                }
+                const baseIds = Array.isArray(jobRec.baselineMessageIds) ? jobRec.baselineMessageIds : [];
+                const uPos = domRows.findIndex((el) => (el.getAttribute('data-message-id') || '').trim() === se.pinnedUserId);
+                if (baseIds.length > 0) {
+                  let prevBp = -1;
+                  for (let bi = 0; bi < baseIds.length; bi++) {
+                    let bp = domRows.findIndex((el) => (el.getAttribute('data-message-id') || '').trim() === baseIds[bi]);
+                    if (bp < 0 && bi === baseIds.length - 1 && baseIds.length === 1 && jobRec.baselineTailEl) {
+                      bp = domRows.findIndex((el) => el === jobRec.baselineTailEl);
+                    }
+                    if (bp < 0 || bp <= prevBp || (uPos >= 0 && bp >= uPos)) {
+                      latch('missing_segment');
+                      return;
+                    }
+                    prevBp = bp;
+                  }
+                  if (domRows.slice(prevBp + 1).some((el) => baseIds.includes((el.getAttribute('data-message-id') || '').trim()))) {
+                    latch('missing_segment');
+                    return;
+                  }
+                }
+                if (uPos < 0 ||
+                    (domRows[uPos].getAttribute('data-message-role') || domRows[uPos].getAttribute('data-message-author-role') || '').trim().toLowerCase() !== 'user' ||
+                    (se.pinnedUserEl && domRows[uPos] !== se.pinnedUserEl)) {
+                  latch('regenerated');
+                  return;
+                }
+                const afterPin = domRows.slice(uPos + 1);
+                if (afterPin.some((el) => (el.getAttribute('data-message-role') || el.getAttribute('data-message-author-role') || '').trim().toLowerCase() === 'user')) {
+                  latch('next_user_turn');
+                  return;
+                }
+                for (const el of afterPin) {
+                  const rRole = (el.getAttribute('data-message-role') || el.getAttribute('data-message-author-role') || '').trim().toLowerCase();
+                  const rId = (el.getAttribute('data-message-id') || '').trim();
+                  if (rRole !== 'assistant' || !rId || baseIds.includes(rId) || rId === se.pinnedUserId) {
+                    latch('regenerated');
+                    return;
+                  }
+                }
+                if (se.firstAssistantId) {
+                  if (afterPin.length === 0 ||
+                      (afterPin[0].getAttribute('data-message-id') || '').trim() !== se.firstAssistantId ||
+                      (se.firstAssistantEl && afterPin[0] !== se.firstAssistantEl)) {
+                    latch('regenerated');
+                    return;
+                  }
+                }
+                if (se.confirmedAssistantIds.length > 0) {
+                  let prevCp = -1;
+                  for (let ci = 0; ci < se.confirmedAssistantIds.length; ci++) {
+                    const cid = se.confirmedAssistantIds[ci];
+                    const cp = afterPin.findIndex((el) => (el.getAttribute('data-message-id') || '').trim() === cid);
+                    if (cp < 0 || cp <= prevCp) {
+                      const hasLaterConfirmed = se.confirmedAssistantIds.slice(ci + 1).some((laterId) =>
+                        afterPin.some((el) => (el.getAttribute('data-message-id') || '').trim() === laterId)
+                      );
+                      latch(hasLaterConfirmed ? 'missing_segment' : 'regenerated');
+                      return;
+                    }
+                    const expectedEl = se.assistantElById.get(cid);
+                    if (expectedEl && afterPin[cp] !== expectedEl) {
+                      latch('regenerated');
+                      return;
+                    }
+                    prevCp = cp;
+                  }
+                }
+                if (se.armedScope === 'tail_row' && se.armedStopControlEl) {
+                  const tailEl = afterPin.length > 0 ? afterPin[afterPin.length - 1] : null;
+                  if (tailEl && tailEl === se.armedTailRowEl) {
+                    const tailStops = [];
+                    if (typeof tailEl.querySelectorAll === 'function') {
+                      for (const b of tailEl.querySelectorAll('button, [role="button"]')) {
+                        const k = classifyStopControlForEpisode(b);
+                        if (k !== 'ignore') tailStops.push({ el: b, kind: k });
+                      }
+                    }
+                    if (tailStops.length > 1) {
+                      latch('ambiguous_controls');
+                      return;
+                    }
+                    if (se.tailIdleSeenOnRow) {
+                      if (tailStops.length >= 1) {
+                        se.sawIdleAfterBusy = true;
+                        latch('busy_idle_busy');
+                        return;
+                      }
+                    } else {
+                      const armedStillSpecific = classifyStopControlForEpisode(se.armedStopControlEl) === 'specific' &&
+                        Boolean(se.armedStopControlEl.closest && se.armedStopControlEl.closest('[data-message-id], [data-message-role]') === tailEl);
+                      if (!armedStillSpecific) {
+                        if (tailStops.length >= 1 && tailStops[0].el !== se.armedStopControlEl) {
+                          latch('control_replaced');
+                          return;
+                        }
+                        se.tailIdleSeenOnRow = true;
+                      } else if (tailStops.length === 1 && tailStops[0].el !== se.armedStopControlEl) {
+                        latch('control_replaced');
+                        return;
+                      }
+                    }
+                  }
+                }
+              }
+            } catch (_) {}
+          };
+        }
         try {
           if (!preserveExistingJob && typeof MutationObserver === 'function') {
-            const obs = new MutationObserver(() => { jobRec.lastDomMutAt = Date.now(); });
-            obs.observe(getSearchRoot(), { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['aria-busy', 'class', 'data-state'] });
+            const obs = new MutationObserver(() => {
+              jobRec.lastDomMutAt = Date.now();
+              if (typeof jobRec.syncStopEpisode === 'function') jobRec.syncStopEpisode();
+            });
+            obs.observe(getSearchRoot(), { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['aria-busy', 'aria-disabled', 'aria-label', 'title', 'disabled', 'hidden', 'style', 'class', 'data-state', 'data-message-id', 'data-message-role'] });
             jobRec.observer = obs;
           }
         } catch (_) {}
         window.__museGroupJobs[jobId] = jobRec;
 
-        const normPath = (v) => { const t = String(v || '').replace(/\/+$/, ''); return t || '/'; };
-        const threadIdOf = (v) => {
-          const m = String(v || '').match(/^\/(?:thread|c|chat|s)\/([^/]+)/);
-          if (!m) return '';
-          let raw = m[1];
-          try { raw = decodeURIComponent(m[1]); } catch (_) {}
-          return /^(?:new|new-chat|new_chat|create|draft|undefined|null)$/i.test(raw) ? '' : raw;
-        };
-        const routeMatches = (cur, target) => {
-          if (normPath(cur) === normPath(target)) return true;
-          const a = threadIdOf(cur); const b = threadIdOf(target);
-          return Boolean(a && b && a === b);
-        };
-
         if (recoverOnly) {
           const failRecover = (status, error) => {
             if (!preserveExistingJob) {
-              try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
+              disconnectJobObservers(jobRec);
               delete window.__museGroupJobs[jobId];
             }
             return JSON.stringify({ ok: false, status, stage: 'dedupe', error });
@@ -4209,8 +4607,21 @@ enum MuseScripts {
               jobRec.confirmedTail = { id: recoveredPinId, role: 'user' };
               jobRec.confirmedAssistantIds = [];
             }
+            if (jobRec.stopEpisode) {
+              jobRec.stopEpisode.pinnedUserId = recoveredPinId;
+              jobRec.stopEpisode.pinnedUserEl = recoveredPinEl;
+              if (recoveredAsstRows.length > 0) {
+                jobRec.stopEpisode.firstAssistantId = recoveredAsstRows[0].id;
+                jobRec.stopEpisode.firstAssistantEl = recoveredAsstRows[0].el;
+                jobRec.stopEpisode.confirmedAssistantIds = recoveredAsstRows.map((x) => x.id);
+                for (const ar of recoveredAsstRows) {
+                  jobRec.stopEpisode.assistantElById.set(ar.id, ar.el);
+                }
+              }
+            }
           }
           if (strictGuard) jobRec.submitted = true;
+          if (typeof jobRec.syncStopEpisode === 'function') jobRec.syncStopEpisode();
           return JSON.stringify({
             ok: true,
             status: 'already_sent',
@@ -4237,7 +4648,7 @@ enum MuseScripts {
           return '';
         };
         if (strictGuard && baselineHasDuplicateIds) {
-          try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
+          disconnectJobObservers(jobRec);
           delete window.__museGroupJobs[jobId];
           return JSON.stringify({ ok: false, status: 'retry_soon', error: '会话历史存在重复消息 ID，等待页面稳定后再发送' });
         }
@@ -4256,13 +4667,13 @@ enum MuseScripts {
             }
           }
           if (!seqMatches) {
-            try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
+            disconnectJobObservers(jobRec);
             delete window.__museGroupJobs[jobId];
             return JSON.stringify({ ok: false, status: 'retry_soon', error: '发送前两次读取的消息序列不一致，等待重新探测后再发送' });
           }
         }
         if (strictGuard && threadIdOf(expectedPath || '') && baselineMessageIds.length === 0 && !(__args.confirmedNewThreadPath && routeMatches(__args.confirmedNewThreadPath, expectedPath) && routeMatches(__args.confirmedNewThreadPath, location.pathname || ''))) {
-          try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
+          disconnectJobObservers(jobRec);
           delete window.__museGroupJobs[jobId];
           return JSON.stringify({ ok: false, status: 'retry_soon', error: '已绑定会话历史尚未加载，等待历史行出现后再发送' });
         }
@@ -4309,23 +4720,41 @@ enum MuseScripts {
             }
           }
           if (!baselineOrderOk) {
-            try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
+            disconnectJobObservers(jobRec);
             delete window.__museGroupJobs[jobId];
             return JSON.stringify({ ok: false, status: 'retry_soon', error: '上次已确认消息边界尚未完整进入连续基线，等待历史到齐后再发送' });
           }
         }
         if (strictGuard && __args.priorRow && __args.priorRow.id && (!baselineMessageIds.includes(__args.priorRow.id) || (__args.priorRow.role && !Array.from(getSearchRoot().querySelectorAll('[data-message-id], [data-message-role]')).some(el => (el.getAttribute('data-message-id') || '').trim() === __args.priorRow.id && (el.getAttribute('data-message-role') || el.getAttribute('data-message-author-role') || '').toLowerCase() === __args.priorRow.role)))) {
-          try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
+          disconnectJobObservers(jobRec);
           delete window.__museGroupJobs[jobId];
           return JSON.stringify({ ok: false, status: 'retry_soon', error: '上次已确认尾行尚未出现，等待历史到齐后再发送' });
         }
         const preInjectBlocked = submitBlockedReason();
         if (preInjectBlocked) {
           jobRec.cancelled = true;
-          try { if (jobRec.observer) jobRec.observer.disconnect(); } catch (_) {}
+          disconnectJobObservers(jobRec);
           delete window.__museGroupJobs[jobId];
           return JSON.stringify({ ok: false, status: preInjectBlocked, error: '发送前校验未通过（' + preInjectBlocked + '），未注入未发送' });
         }
+        try {
+          if (strictGuard && !preserveExistingJob && strictComposerRoot && typeof MutationObserver === 'function') {
+            const sRootForComp = getSearchRoot();
+            if (!sRootForComp || !sRootForComp.contains || !sRootForComp.contains(strictComposerRoot)) {
+              const compObs = new MutationObserver(() => {
+                if (typeof jobRec.syncStopEpisode === 'function') jobRec.syncStopEpisode();
+              });
+              compObs.observe(strictComposerRoot, {
+                childList: true,
+                subtree: true,
+                characterData: true,
+                attributes: true,
+                attributeFilter: ['aria-busy', 'aria-disabled', 'aria-label', 'title', 'disabled', 'hidden', 'style', 'class', 'data-testid']
+              });
+              jobRec.composerObserver = compObs;
+            }
+          }
+        } catch (_) {}
 
         mayHaveTouchedPage = true;
         composer.focus();
@@ -4457,7 +4886,7 @@ enum MuseScripts {
           btn.click();
         };
         let submitClicked = false;
-        const markJobSubmitted = () => {
+        const markJobSubmitted = (triggerKind, clickedSendBtn) => {
           if (strictGuard && __args.submitSpec && window.__museGroupEvidence &&
               typeof window.__museGroupEvidence.armSubmission === 'function') {
             const specWithBase = Object.assign({}, __args.submitSpec, {
@@ -4466,6 +4895,26 @@ enum MuseScripts {
             if (window.__museGroupEvidence.armSubmission(specWithBase) === false) {
               jobRec.cancelled = true;
               return false;
+            }
+          }
+          if (strictGuard && jobRec.composerEpisode && !jobRec.composerEpisode.fromRecoverOnly) {
+            const ep = jobRec.composerEpisode;
+            const root = ep.composerRootEl;
+            const cleanRoot = Boolean(
+              root && root.isConnected && composer.isConnected &&
+              (!root.contains || root.contains(composer)) &&
+              (!root.querySelector || !root.querySelector('[data-message-id], [data-message-role]'))
+            );
+            const noPreExistingStop = countPageStopCandidates() === 0;
+            const sendTriggerInRoot = triggerKind === 'button'
+              ? Boolean(clickedSendBtn && root && (!root.contains || root.contains(clickedSendBtn)) && isUsableSendBtn(clickedSendBtn))
+              : Boolean(!composer.disabled && composer.getAttribute('aria-disabled') !== 'true');
+            if (cleanRoot && noPreExistingStop && sendTriggerInRoot) {
+              ep.preSubmitSendBtnEl = clickedSendBtn || null;
+              ep.preSubmitSendable = true;
+            } else {
+              ep.preSubmitSendable = false;
+              if (!ep.invalidatedReason) ep.invalidatedReason = 'pre_submit_unproven';
             }
           }
           submitClicked = true;
@@ -4477,11 +4926,12 @@ enum MuseScripts {
             if (submitClicked) return;
             if (strictGuard) {
               if (jobRec.submitted) return;
-              if (submitBlockedReason()) { jobRec.cancelled = true; return; }
+              if (submitBlockedReason()) { jobRec.cancelled = true; disconnectJobObservers(jobRec); return; }
             }
             if (adapter.preferEnterSubmit && attempt === 0) {
-              if (!markJobSubmitted()) return;
+              if (!markJobSubmitted('enter', null)) return;
               dispatchEnter();
+              if (typeof jobRec.syncStopEpisode === 'function') jobRec.syncStopEpisode();
               if (strictGuard) return;
               setTimeout(() => {
                 try {
@@ -4497,9 +4947,10 @@ enum MuseScripts {
             }
             const sendBtn = findSendBtn(attempt >= 8);
             if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') {
-              if (!markJobSubmitted()) return;
+              if (!markJobSubmitted('button', sendBtn)) return;
               composer.focus();
               clickSendButton(sendBtn);
+              if (typeof jobRec.syncStopEpisode === 'function') jobRec.syncStopEpisode();
               if (strictGuard) return;
               setTimeout(() => {
                 try {
@@ -4513,9 +4964,10 @@ enum MuseScripts {
               return;
             }
             if (attempt < 40) { setTimeout(() => trySubmit(attempt + 1), 100); return; }
-            if (strictGuard && submitBlockedReason()) { jobRec.cancelled = true; return; }
-            if (!markJobSubmitted()) return;
+            if (strictGuard && submitBlockedReason()) { jobRec.cancelled = true; disconnectJobObservers(jobRec); return; }
+            if (!markJobSubmitted('enter', null)) return;
             dispatchEnter();
+            if (typeof jobRec.syncStopEpisode === 'function') jobRec.syncStopEpisode();
           } catch (_) {}
         };
         const submitDelay = attachedImagesCount > 0 ? 360 : 60;
@@ -4734,9 +5186,18 @@ enum MuseScripts {
     expectedPath: String = "",
     sessionGen: Int = -1,
     clickStopButton: Bool = true,
-    experimentalAction: String = "none"
+    experimentalAction: String = "none",
+    stopAuthorization: GroupSession.TargetedStopAuthorization? = nil
   ) -> String {
-    let aJson = jsonString(adapter)
+    var aJson = jsonString(adapter)
+    if let stopAuthorization,
+       let authData = try? JSONEncoder().encode(stopAuthorization),
+       let authStr = String(data: authData, encoding: .utf8),
+       aJson.hasSuffix("}") {
+      let prefix = aJson.dropLast()
+      let sep = prefix.trimmingCharacters(in: .whitespacesAndNewlines) == "{" ? "" : ","
+      aJson = "\(prefix)\(sep)\"__museStopAuth\":\(authStr)}"
+    }
     let jobIdsJson = jsonString(cancelJobIds)
     let expectedPathJson = jsonString(expectedPath)
     let actionJson = jsonString(experimentalAction)
@@ -4836,7 +5297,11 @@ enum MuseScripts {
             }
             return out.trim();
           };
+          const stopAuth = (adapter && typeof adapter === 'object' && adapter.__museStopAuth) ? adapter.__museStopAuth : null;
           const job = cancelJobIds.length === 1 && window.__museGroupJobs?.[cancelJobIds[0]];
+          if (job && typeof job.syncStopEpisode === 'function') {
+            job.syncStopEpisode();
+          }
           const thread = threadIdOf(expectedPath);
           const jobValid = Boolean(
             job && job.strictGuard === true && job.submitted === true && !job.cancelled &&
@@ -4847,17 +5312,78 @@ enum MuseScripts {
             !window.__museGroupSession?.blocked && window.__museAuthCheck?.status !== 'invalid'
           );
 
+          // Step 1 on explicit stop: atomically take-and-invalidate the reusable one-time stop request.
+          let consumedPageReq = null;
+          let pageLifecycleBlocked = false;
+          let authSnapshot = null;
+          let stopAuthValid = true;
+          if (requestedAction === 'current_turn' || requestedAction === 'abort_stream') {
+            if (job) {
+              if (job.hasManagedStopLifecycle) {
+                consumedPageReq = (!job.stopRequestConsumed && job.stopRequest) ? job.stopRequest : null;
+                job.stopRequest = null;
+                job.stopRequestConsumed = true;
+                if (requestedAction === 'current_turn' && (!consumedPageReq || (job.stopEpisode && job.stopEpisode.invalidatedReason))) {
+                  pageLifecycleBlocked = true;
+                }
+                if (requestedAction === 'abort_stream' && (job.stopAccessConsumed || (job.stopEpisode && job.stopEpisode.invalidatedReason))) {
+                  pageLifecycleBlocked = true;
+                }
+                job.stopAccessConsumed = true;
+              } else {
+                if (job.stopAccessConsumed) pageLifecycleBlocked = true;
+                job.stopAccessConsumed = true;
+              }
+            } else {
+              pageLifecycleBlocked = true;
+            }
+            if (stopAuth !== null) {
+              window.__museConsumedStopRequestIds = window.__museConsumedStopRequestIds || {};
+              const snap = stopAuth.authorized === true ? stopAuth.snapshot : null;
+              const reqId = (snap && typeof snap.requestId === 'string') ? snap.requestId.trim() : '';
+              if (!snap || !reqId || window.__museConsumedStopRequestIds[reqId]) {
+                stopAuthValid = false;
+              } else {
+                window.__museConsumedStopRequestIds[reqId] = true;
+                const curGs = window.__museGroupSession;
+                const bindingOk = !curGs || !curGs.binding || curGs.binding === snap.documentBinding;
+                const spec = job && job.submitSpec;
+                const specOk = !spec || (
+                  spec.accountId === snap.accountId &&
+                  spec.groupId === snap.groupId &&
+                  spec.topicEpoch === snap.topicEpoch &&
+                  spec.sessionGen === snap.sessionGen &&
+                  spec.jobId === snap.jobId &&
+                  spec.attemptSeq === snap.attemptSeq &&
+                  spec.documentBinding === snap.documentBinding
+                );
+                if (!bindingOk || !specOk || snap.jobId !== cancelJobIds[0] || snap.sessionGen !== sessionGen || snap.formalThreadId !== thread) {
+                  stopAuthValid = false;
+                } else {
+                  authSnapshot = snap;
+                }
+              }
+            }
+          } else if (job) {
+            // Non-stop cancellation (.none) revokes any active page stop request too.
+            job.stopRequest = null;
+            job.stopRequestConsumed = true;
+          }
+
+          // Step 2: synchronously re-read the live DOM turn and unique stop control.
           const rowSelector = '[data-message-id], [data-message-role]';
           const inspectDomTurn = () => {
-            if (!jobValid) return { state: 'unavailable', tail: null };
+            if (!jobValid || (job.stopEpisode && job.stopEpisode.invalidatedReason && job.stopEpisode.invalidatedReason !== 'ambiguous_controls')) {
+              return { state: 'unavailable', tail: null, afterPinIds: [] };
+            }
             const rows = Array.from(document.querySelectorAll(rowSelector));
             const id = el => el.getAttribute('data-message-id');
             const role = el => (el.getAttribute('data-message-role') || el.getAttribute('data-message-author-role') || '').trim().toLowerCase();
             const ids = rows.map(id).filter(Boolean);
-            if (new Set(ids).size !== ids.length) return { state: 'ambiguous', tail: null };
+            if (new Set(ids).size !== ids.length) return { state: 'ambiguous', tail: null, afterPinIds: [] };
             const base = job.baselineMessageIds;
             if (!job.pinnedUserId || base.includes(job.pinnedUserId) || (job.verifiedUserId && job.verifiedUserId !== job.pinnedUserId)) {
-              return { state: 'unavailable', tail: null };
+              return { state: 'unavailable', tail: null, afterPinIds: [] };
             }
             const pin = rows.findIndex(el => id(el) === job.pinnedUserId);
             if (base.length > 0) {
@@ -4867,19 +5393,19 @@ enum MuseScripts {
                 if (bp < 0 && bi === base.length - 1 && base.length === 1 && job.baselineTailEl) {
                   bp = rows.findIndex(el => el === job.baselineTailEl);
                 }
-                if (bp < 0 || bp <= prevBasePos || bp >= pin) return { state: 'unavailable', tail: null };
+                if (bp < 0 || bp <= prevBasePos || bp >= pin) return { state: 'unavailable', tail: null, afterPinIds: [] };
                 prevBasePos = bp;
               }
               if (rows.slice(prevBasePos + 1).some(el => base.includes(id(el)))) {
-                return { state: 'unavailable', tail: null };
+                return { state: 'unavailable', tail: null, afterPinIds: [] };
               }
             } else if (job.baselineTailEl) {
               const prior = rows.findIndex(el => el === job.baselineTailEl);
-              if (prior < 0 || prior >= pin) return { state: 'unavailable', tail: null };
+              if (prior < 0 || prior >= pin) return { state: 'unavailable', tail: null, afterPinIds: [] };
             }
             if (pin < 0 || role(rows[pin]) !== 'user' || rows[pin] !== job.pinnedUserEl ||
                 (job.baselineDomEls && job.baselineDomEls.has(rows[pin]))) {
-              return { state: 'unavailable', tail: null };
+              return { state: 'unavailable', tail: null, afterPinIds: [] };
             }
             const afterPin = rows.slice(pin + 1);
             // Any subsequent user row ("下一问") or baseline row invalidates current-turn ownership.
@@ -4887,33 +5413,42 @@ enum MuseScripts {
               role(el) === 'assistant' && id(el) && !base.includes(id(el)) &&
               (!job.baselineDomEls || !job.baselineDomEls.has(el))
             )) {
-              return { state: 'unavailable', tail: null };
+              return { state: 'unavailable', tail: null, afterPinIds: [] };
             }
+            const afterPinIds = afterPin.map(el => id(el));
             if (afterPin.length === 0) {
               if (job.firstAssistantId || job.confirmedTail?.role === 'assistant') {
-                return { state: 'unavailable', tail: null };
+                return { state: 'unavailable', tail: null, afterPinIds: [] };
               }
-              return { state: 'awaiting_reply', tail: null };
+              return { state: 'awaiting_reply', tail: null, afterPinIds: [] };
             }
             if (job.firstAssistantId && id(afterPin[0]) !== job.firstAssistantId) {
-              return { state: 'unavailable', tail: null };
+              return { state: 'unavailable', tail: null, afterPinIds: [] };
+            }
+            if (job.stopEpisode && job.stopEpisode.firstAssistantEl && afterPin[0] !== job.stopEpisode.firstAssistantEl) {
+              return { state: 'unavailable', tail: null, afterPinIds: [] };
             }
             if (job.confirmedTail?.role !== 'assistant' || !job.confirmedTail.id) {
-              return { state: 'awaiting_tail_confirm', tail: null };
+              return { state: 'awaiting_tail_confirm', tail: null, afterPinIds };
             }
             if (Array.isArray(job.confirmedAssistantIds) && job.confirmedAssistantIds.length > 0) {
-              let prevChainPos = -1;
-              for (const cid of job.confirmedAssistantIds) {
-                const cp = afterPin.findIndex(el => id(el) === cid);
-                if (cp < 0 || cp <= prevChainPos) return { state: 'unavailable', tail: null };
-                prevChainPos = cp;
+              if (afterPin.length !== job.confirmedAssistantIds.length) {
+                return { state: 'unavailable', tail: null, afterPinIds: [] };
+              }
+              for (let ci = 0; ci < job.confirmedAssistantIds.length; ci++) {
+                const cid = job.confirmedAssistantIds[ci];
+                if (afterPinIds[ci] !== cid) return { state: 'unavailable', tail: null, afterPinIds: [] };
+                const expectedEl = job.stopEpisode && job.stopEpisode.assistantElById && job.stopEpisode.assistantElById.get(cid);
+                if (expectedEl && afterPin[ci] !== expectedEl) {
+                  return { state: 'unavailable', tail: null, afterPinIds: [] };
+                }
               }
             }
             const tail = rows[rows.length - 1];
             if (id(tail) !== job.confirmedTail.id) {
-              return { state: 'unavailable', tail: null };
+              return { state: 'unavailable', tail: null, afterPinIds: [] };
             }
-            return { state: 'tail_ready', tail };
+            return { state: 'tail_ready', tail, afterPinIds };
           };
 
           const explicitStopRe = /^(stop (generating|streaming|response|generation|reply)|cancel (generating|generation|response)|停止(生成|產生|回覆|回應|回答|输出|輸出)|取消(生成|產生|回覆|回應))$/i;
@@ -4964,12 +5499,44 @@ enum MuseScripts {
             return (hasExplicitLabel || hasExplicitTestId) ? 'specific' : 'generic';
           };
 
+          const isProvenComposerCandidate = (candidate) => {
+            if (!candidate || candidate.closest(rowSelector) ||
+                candidate.closest('nav, aside, header, footer, pre, code, [contenteditable="true"]')) {
+              return false;
+            }
+            const ep = job && job.composerEpisode;
+            const se = job && job.stopEpisode;
+            if (!ep || ep.fromRecoverOnly || ep.invalidatedReason || ep.routeDeparted ||
+                ep.idleSeenAfterGenerating || ep.controlReplaced ||
+                ep.preSubmitSendable !== true || ep.sawGeneratingTransition !== true ||
+                ep.boundStopControlEl !== candidate) {
+              return false;
+            }
+            if (se && (se.invalidatedReason || (se.armedStopControlEl && se.armedStopControlEl !== candidate))) {
+              return false;
+            }
+            const root = ep.composerRootEl;
+            const comp = ep.composerEl;
+            if (!root || !root.isConnected || !comp || !comp.isConnected) return false;
+            if (root.contains && (!root.contains(comp) || !root.contains(candidate))) return false;
+            if (root.querySelector && root.querySelector(rowSelector)) return false;
+            if (typeof ep.hasUsableSendNow === 'function' && ep.hasUsableSendNow()) return false;
+            if (typeof ep.holdsUnsentPromptNow === 'function' && ep.holdsUnsentPromptNow()) return false;
+            const gs = window.__museGroupSession;
+            if (ep.documentBinding && gs && gs.binding && ep.documentBinding !== gs.binding) return false;
+            const curEpoch = Number((gs && gs.epoch) ?? 0);
+            if (ep.documentEpoch !== curEpoch) return false;
+            return true;
+          };
+
           let matchedControl = null;
           let matchedSpecific = false;
+          let matchedScope = 'none';
           const domTurn = inspectDomTurn();
           const inspectTarget = () => {
             matchedControl = null;
             matchedSpecific = false;
+            matchedScope = 'none';
             if (domTurn.state === 'ambiguous') return 'ambiguous';
             if (domTurn.state !== 'tail_ready' || !domTurn.tail) return 'unavailable';
             let candidate = null;
@@ -4983,29 +5550,94 @@ enum MuseScripts {
               candidateSpecific = kind === 'specific';
             }
             if (!candidate) return 'none';
+            if (job.stopEpisode && job.stopEpisode.invalidatedReason === 'ambiguous_controls') return 'ambiguous';
             if (candidate.closest(rowSelector) === domTurn.tail &&
                 !candidate.closest('nav, aside, header, form, pre, code, [contenteditable="true"]')) {
+              if (job.stopEpisode && job.stopEpisode.armedStopControlEl && job.stopEpisode.armedStopControlEl !== candidate) {
+                return 'unavailable';
+              }
               matchedControl = candidate;
               matchedSpecific = candidateSpecific;
+              matchedScope = 'tail_row';
+              return 'current_turn';
+            }
+            if (isProvenComposerCandidate(candidate)) {
+              matchedControl = candidate;
+              matchedSpecific = candidateSpecific;
+              matchedScope = 'composer_bound';
               return 'current_turn';
             }
             return 'unscoped';
           };
 
+          const arraysEqual = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
+          const snapshotMatchesCurrentTurn = (forMode) => {
+            if (!jobValid) return false;
+            if (consumedPageReq) {
+              if (consumedPageReq.formalThreadId !== thread ||
+                  consumedPageReq.pinnedUserId !== job.pinnedUserId ||
+                  !arraysEqual(consumedPageReq.baselineIds, job.baselineMessageIds)) {
+                return false;
+              }
+              if (forMode === 'current_turn') {
+                if (consumedPageReq.firstAssistantId !== (domTurn.afterPinIds[0] || '') ||
+                    consumedPageReq.tailRowId !== (job.confirmedTail && job.confirmedTail.id) ||
+                    !arraysEqual(consumedPageReq.assistantIds, domTurn.afterPinIds)) {
+                  return false;
+                }
+                if (matchedScope === 'composer_bound' && consumedPageReq.composerEligible !== true) {
+                  return false;
+                }
+              }
+            }
+            if (authSnapshot) {
+              if (authSnapshot.formalThreadId !== thread ||
+                  authSnapshot.pinnedUserId !== job.pinnedUserId ||
+                  !arraysEqual(authSnapshot.baselineIds, job.baselineMessageIds)) {
+                return false;
+              }
+              if (forMode === 'current_turn' || authSnapshot.tailRowRole === 'assistant') {
+                if (authSnapshot.tailRowRole !== 'assistant' ||
+                    authSnapshot.firstAssistantId !== (domTurn.afterPinIds[0] || '') ||
+                    authSnapshot.tailRowId !== (job.confirmedTail && job.confirmedTail.id) ||
+                    !arraysEqual(authSnapshot.assistantIds, domTurn.afterPinIds)) {
+                  return false;
+                }
+                if (forMode === 'current_turn' && matchedScope === 'composer_bound' && authSnapshot.allowComposerStop !== true) {
+                  return false;
+                }
+              } else {
+                if (domTurn.afterPinIds.length !== 0 || authSnapshot.tailRowId !== job.pinnedUserId) {
+                  return false;
+                }
+              }
+            }
+            return true;
+          };
+
           const target = inspectTarget();
           const safeCancelled = Number.isSafeInteger(cancelledJobs) && cancelledJobs >= 0 ? cancelledJobs : 0;
           if (requestedAction === 'current_turn') {
-            if (target === 'current_turn' && matchedControl && matchedSpecific &&
+            if (stopAuthValid && !pageLifecycleBlocked &&
+                target === 'current_turn' && matchedControl && matchedSpecific &&
+                snapshotMatchesCurrentTurn('current_turn') &&
                 !job.remoteStopClicked && !job.remoteStopAborted) {
               const controlToClick = matchedControl;
-              if (classifyStopButton(controlToClick) === 'specific' &&
-                  controlToClick.closest(rowSelector) === domTurn.tail) {
+              const verifyControlStillBound = () => {
+                if (classifyStopButton(controlToClick) !== 'specific') return false;
+                if (matchedScope === 'tail_row') {
+                  return controlToClick.closest(rowSelector) === domTurn.tail &&
+                    (!job.stopEpisode || !job.stopEpisode.armedStopControlEl || job.stopEpisode.armedStopControlEl === controlToClick);
+                }
+                if (matchedScope === 'composer_bound') {
+                  return isProvenComposerCandidate(controlToClick);
+                }
+                return false;
+              };
+              if (verifyControlStillBound()) {
                 let clickDelivered = typeof controlToClick.addEventListener !== 'function';
                 const onClickProbe = (ev) => {
-                  const stillValid =
-                    !ev?.defaultPrevented &&
-                    classifyStopButton(controlToClick) === 'specific' &&
-                    controlToClick.closest(rowSelector) === domTurn.tail;
+                  const stillValid = !ev?.defaultPrevented && verifyControlStillBound();
                   if (!stillValid) {
                     try { ev?.stopImmediatePropagation?.(); ev?.preventDefault?.(); } catch (_) {}
                     clickDelivered = false;
@@ -5033,9 +5665,11 @@ enum MuseScripts {
           }
           if (requestedAction === 'abort_stream') {
             const turnEligibleForStreamAbort =
+              stopAuthValid && !pageLifecycleBlocked &&
               jobValid && !job.remoteStopAborted && !job.remoteStopClicked &&
               (domTurn.state === 'tail_ready' || domTurn.state === 'awaiting_tail_confirm' ||
-               domTurn.state === 'awaiting_reply');
+               domTurn.state === 'awaiting_reply') &&
+              snapshotMatchesCurrentTurn('abort_stream');
             const res = turnEligibleForStreamAbort
               ? window.__museGroupStreams?.abortProvenTurn?.({
                   threadId: thread,
@@ -5221,6 +5855,7 @@ enum MuseScripts {
         const verifiedUserId = String(__args.verifiedUserId || '').trim();
         const job = window.__museGroupJobs && window.__museGroupJobs[jobId];
         if (!job) return JSON.stringify({ state: 'error', jobMissing: true, text: '', error: '页面已刷新或任务上下文已丢失' });
+        if (typeof job.syncStopEpisode === 'function') job.syncStopEpisode();
 
         // v6.1: lock polling to the bound dedicated thread. The account
         // WebView is shared with the user's manual browsing, so reading
@@ -5353,7 +5988,7 @@ enum MuseScripts {
           return (h >>> 0).toString(16);
         };
         const maskThreadId = (id) => id ? (id.slice(0, 4) + '…' + id.slice(-2)) : '';
-        const diagState = { stillUnsent: null, candidateAllowed: null, mismatchReason: '', generating: null, composerHasPrompt: null, anchorEvidence: anchorPreEvidence, userTurnFound: false, newThreadCreated: Boolean(currentThreadId && (!job.startThreadId || currentThreadId !== job.startThreadId)), statusTextKind: 'none', sendStage: 'poll', deliveryEvidence: 'none', pollutionGuard: anchorOverride ? 'anchor_override_no_bound_id' : 'thread_id_lock', candidateSourceThreadIdMasked: '', boundStale: false, captureRejectedReason: '', recoveryStage: 'none', blockedStreamingUpdate: false, assistantTurnPresent: false, sendingStatusMs: 0, lastCandidateProgressMs: 0, tailRowId: '', tailRowRole: '', pinnedRowId: '', firstAssistantId: '', turnAssistantIds: [], tailVerifyFailed: false, tailMissingInDom: false, authInvalid: false };
+        const diagState = { stillUnsent: null, candidateAllowed: null, mismatchReason: '', generating: null, composerHasPrompt: null, anchorEvidence: anchorPreEvidence, userTurnFound: false, newThreadCreated: Boolean(currentThreadId && (!job.startThreadId || currentThreadId !== job.startThreadId)), statusTextKind: 'none', sendStage: 'poll', deliveryEvidence: 'none', pollutionGuard: anchorOverride ? 'anchor_override_no_bound_id' : 'thread_id_lock', candidateSourceThreadIdMasked: '', boundStale: false, captureRejectedReason: '', recoveryStage: 'none', blockedStreamingUpdate: false, assistantTurnPresent: false, sendingStatusMs: 0, lastCandidateProgressMs: 0, tailRowId: '', tailRowRole: '', pinnedRowId: '', firstAssistantId: '', turnAssistantIds: [], tailVerifyFailed: false, tailMissingInDom: false, authInvalid: false, composerStopEligible: false };
         const makeDiag = (signals, stableMs, anchorConfirmed) => ({
           urlMatch,
           urlMismatch: urlMatch === false,
@@ -5392,6 +6027,9 @@ enum MuseScripts {
           turnAssistantIds: Array.isArray(diagState.turnAssistantIds) ? diagState.turnAssistantIds : [],
           tailVerifyFailed: Boolean(diagState.tailVerifyFailed),
           tailMissingInDom: Boolean(diagState.tailMissingInDom),
+          stopEpisodeInvalidated: Boolean(job.stopEpisode && job.stopEpisode.invalidatedReason),
+          stopInvalidatedReason: (job.stopEpisode && job.stopEpisode.invalidatedReason) || '',
+          composerStopEligible: Boolean(diagState.composerStopEligible),
           candidateLength: (job.lastText || '').length,
           candidateHash: job.lastText ? hashText(job.lastText) : '',
           sendStage: diagState.sendStage,
@@ -5427,6 +6065,14 @@ enum MuseScripts {
           diagState.pollutionGuard = 'stale_bound_checking_strong_anchor';
         }
         if (urlMatch === false && !boundStaleCheck) {
+          if (job.stopEpisode && (expectedThreadId || job.stopEpisode.lockedFormalThreadId)) {
+            if (!job.stopEpisode.invalidatedReason) job.stopEpisode.invalidatedReason = 'route_departed';
+            job.stopRequest = null;
+            if (job.composerEpisode) {
+              job.composerEpisode.routeDeparted = true;
+              if (!job.composerEpisode.invalidatedReason) job.composerEpisode.invalidatedReason = 'route_departed';
+            }
+          }
           // v6.4: explicit diag values on the mismatch path instead of
           // nulls, so a timeout diag shows the gate that blocked
           // sampling (candidateAllowed=false; stillUnsent was never
@@ -6248,24 +6894,50 @@ enum MuseScripts {
         }
 
         if (candidateText) diagState.candidateSourceThreadIdMasked = maskThreadId(currentThreadId);
+        if (job.strictGuard && job.stopEpisode && job.stopEpisode.pinnedUserId && !strictNewTurn) {
+          try {
+            if (typeof job.syncStopEpisode === 'function') job.syncStopEpisode();
+            if (!job.stopEpisode.invalidatedReason) job.stopEpisode.invalidatedReason = 'missing_segment';
+            job.stopRequest = null;
+          } catch (_) {}
+        }
         try { if (urlMatch !== false && (Boolean(currentThreadId) || (typeof onPlaceholderThreadPath !== 'undefined' && onPlaceholderThreadPath)) && job.pinnedUserId && candidateAllowed && strictNewTurn && newUserRow) {
+            const se = job.stopEpisode;
+            const ep = job.composerEpisode;
+            const latchStopInvalid = (reason) => {
+              if (se && !se.invalidatedReason) se.invalidatedReason = reason;
+              job.stopRequest = null;
+            };
             const turnAsst = [];
             let turnAsstInvalid = false;
+            let hasSubsequentUserRow = false;
             for (let i = messageRows.indexOf(newUserRow) + 1; i < messageRows.length; i++) {
               const r = messageRows[i];
-              if (r.role === 'user') break;
+              if (r.role === 'user') { hasSubsequentUserRow = true; break; }
               if (r.role !== 'assistant' || !r.id || (job.baselineMessageIds || []).includes(r.id) || r.id === job.pinnedUserId) {
                 turnAsstInvalid = true;
                 break;
               }
               turnAsst.push(r);
             }
+            if (se) {
+              if (currentThreadId && !se.lockedFormalThreadId) se.lockedFormalThreadId = currentThreadId;
+              if (se.pinnedUserId && (se.pinnedUserId !== job.pinnedUserId || (se.pinnedUserEl && se.pinnedUserEl !== newUserRow.el))) {
+                latchStopInvalid('regenerated');
+              } else {
+                se.pinnedUserId = job.pinnedUserId;
+                se.pinnedUserEl = newUserRow.el;
+              }
+              if (hasSubsequentUserRow) latchStopInvalid('next_user_turn');
+            }
             if (turnAsstInvalid) {
               diagState.tailVerifyFailed = true;
+              latchStopInvalid('regenerated');
             } else if (turnAsst.length === 0) {
               if (!job.confirmedTail) job.confirmedTail = { id: job.pinnedUserId, role: 'user' };
               if (job.confirmedTail.role === 'assistant') {
                 diagState.tailMissingInDom = true;
+                latchStopInvalid('regenerated');
               }
               diagState.firstAssistantId = job.firstAssistantId || '';
               diagState.tailRowId = job.confirmedTail.id;
@@ -6274,6 +6946,9 @@ enum MuseScripts {
               diagState.turnAssistantIds = Array.isArray(job.confirmedAssistantIds) ? job.confirmedAssistantIds.slice() : [];
             } else {
               let chainOk = !job.firstAssistantId || turnAsst[0].id === job.firstAssistantId;
+              if (chainOk && se && se.firstAssistantEl && turnAsst[0].el !== se.firstAssistantEl) {
+                chainOk = false;
+              }
               if (chainOk && job.confirmedTail && job.confirmedTail.role === 'assistant' && job.confirmedTail.id) {
                 if (!turnAsst.some((r) => r.id === job.confirmedTail.id)) chainOk = false;
               }
@@ -6281,16 +6956,39 @@ enum MuseScripts {
                 let prevIdx = -1;
                 for (const cid of job.confirmedAssistantIds) {
                   const p = turnAsst.findIndex((r) => r.id === cid);
-                  if (p < 0 || p <= prevIdx) { chainOk = false; break; }
+                  if (p < 0 || p <= prevIdx) {
+                    const hasLater = job.confirmedAssistantIds.slice(job.confirmedAssistantIds.indexOf(cid) + 1).some((lid) =>
+                      turnAsst.some((r) => r.id === lid)
+                    );
+                    latchStopInvalid(hasLater ? 'missing_segment' : 'regenerated');
+                    chainOk = false;
+                    break;
+                  }
+                  if (se && se.assistantElById && se.assistantElById.get(cid) && turnAsst[p].el !== se.assistantElById.get(cid)) {
+                    latchStopInvalid('regenerated');
+                    chainOk = false;
+                    break;
+                  }
                   prevIdx = p;
                 }
               }
               if (!chainOk) {
                 diagState.tailVerifyFailed = true;
+                latchStopInvalid('regenerated');
               } else {
                 if (!job.firstAssistantId) job.firstAssistantId = turnAsst[0].id;
                 job.confirmedTail = { id: turnAsst[turnAsst.length - 1].id, role: 'assistant' };
                 job.confirmedAssistantIds = turnAsst.map((r) => r.id);
+                if (se) {
+                  if (!se.firstAssistantId) {
+                    se.firstAssistantId = turnAsst[0].id;
+                    se.firstAssistantEl = turnAsst[0].el;
+                  }
+                  se.confirmedAssistantIds = job.confirmedAssistantIds.slice();
+                  for (const ar of turnAsst) {
+                    if (!se.assistantElById.has(ar.id)) se.assistantElById.set(ar.id, ar.el);
+                  }
+                }
                 diagState.firstAssistantId = job.firstAssistantId || '';
                 diagState.tailRowId = job.confirmedTail.id;
                 diagState.tailRowRole = job.confirmedTail.role;
@@ -6298,10 +6996,121 @@ enum MuseScripts {
                 diagState.turnAssistantIds = job.confirmedAssistantIds.slice();
               }
             }
+            if (typeof job.syncStopEpisode === 'function') job.syncStopEpisode();
+            if (se && !se.invalidatedReason && job.confirmedTail && job.confirmedTail.role === 'assistant' && turnAsst.length > 0 && typeof document !== 'undefined') {
+              const tailElNow = turnAsst[turnAsst.length - 1].el;
+              const explicitStopPollRe = /^(stop (generating|streaming|response|generation|reply)|cancel (generating|generation|response)|停止(生成|產生|回覆|回應|回答|输出|輸出)|取消(生成|產生|回覆|回應))$/i;
+              const genericStopPollRe = /^(stop|停止)$/i;
+              const explicitTestIdPollRe = /^(chat[-_]?stop|stop[-_]?(generating|generation|streaming|response|reply|turn)|muse[-_]?stop)([-_]?(button|btn))?$/i;
+              const nonGenMetaPollRe = /(aloud|tts|speech|speak|voice|audio|sound|listen|dictat|record|mic|share|sharing|upload|download|player|video|media|朗读|朗讀|语音|語音|播报|播報|播放|录音|錄音|分享)/i;
+              const classifyPollStop = (b) => {
+                if (!b || b.disabled || b.getAttribute?.('aria-disabled') === 'true' ||
+                    b.closest?.('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]') ||
+                    !isVis(b, 12, 12) || b.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) {
+                  return 'ignore';
+                }
+                const rawLs = [b.getAttribute?.('aria-label'), b.getAttribute?.('title'), b.innerText, b.textContent];
+                if (typeof b.querySelectorAll === 'function') {
+                  for (const sub of b.querySelectorAll('[aria-label], [title], title')) {
+                    rawLs.push(sub.getAttribute?.('aria-label'), sub.getAttribute?.('title'));
+                    if (String(sub.tagName || '').toLowerCase() === 'title') rawLs.push(sub.textContent);
+                  }
+                }
+                const ls = [];
+                for (const rl of rawLs) {
+                  const nl = normWs(String(rl || ''));
+                  if (nl && !ls.includes(nl)) ls.push(nl);
+                }
+                const tid = normWs(String(b.getAttribute?.('data-testid') || ''));
+                const meta = normWs([tid, b.getAttribute?.('id'), b.getAttribute?.('name'), typeof b.className === 'string' ? b.className : ''].join(' '));
+                const hasExp = ls.some((l) => explicitStopPollRe.test(l));
+                const hasGen = ls.some((l) => genericStopPollRe.test(l));
+                const hasTid = Boolean(tid && explicitTestIdPollRe.test(tid));
+                if (!hasExp && !hasGen && !hasTid) return 'ignore';
+                if (!ls.every((l) => explicitStopPollRe.test(l) || genericStopPollRe.test(l)) || nonGenMetaPollRe.test(meta)) {
+                  return (hasExp || hasTid) ? 'conflict' : 'ignore';
+                }
+                return (hasExp || hasTid) ? 'specific' : 'generic';
+              };
+              const pageCandidates = [];
+              let pageConflict = false;
+              for (const b of document.querySelectorAll('button, [role="button"]')) {
+                const k = classifyPollStop(b);
+                if (k === 'ignore') continue;
+                if (k === 'conflict') { pageConflict = true; break; }
+                pageCandidates.push({ el: b, kind: k });
+              }
+              if (!pageConflict && pageCandidates.length === 0 && se.sawBusyControl) {
+                se.sawIdlePollAfterBusy = true;
+              } else if (!pageConflict && pageCandidates.length === 1 && pageCandidates[0].kind === 'specific') {
+                const cand = pageCandidates[0].el;
+                if (se.sawIdlePollAfterBusy) {
+                  se.sawIdleAfterBusy = true;
+                  latchStopInvalid('busy_idle_busy');
+                } else if (cand.closest && cand.closest('[data-message-id], [data-message-role]') === tailElNow &&
+                    !cand.closest('nav, aside, header, form, pre, code, [contenteditable="true"]')) {
+                  if (!se.armedStopControlEl) {
+                    se.armedScope = 'tail_row';
+                    se.armedStopControlEl = cand;
+                    se.armedTailRowEl = tailElNow;
+                    se.tailIdleSeenOnRow = false;
+                    se.sawBusyControl = true;
+                  } else if (se.armedScope === 'tail_row' && se.armedTailRowEl && se.armedTailRowEl !== tailElNow) {
+                    se.armedStopControlEl = cand;
+                    se.armedTailRowEl = tailElNow;
+                    se.tailIdleSeenOnRow = false;
+                  } else if (se.armedStopControlEl !== cand) {
+                    latchStopInvalid('control_replaced');
+                  }
+                } else if (ep && !ep.fromRecoverOnly && !ep.invalidatedReason &&
+                           ep.preSubmitSendable && ep.sawGeneratingTransition && ep.boundStopControlEl === cand &&
+                           !ep.hasUsableSendNow() && !ep.holdsUnsentPromptNow()) {
+                  if (!se.armedStopControlEl) {
+                    se.armedScope = 'composer_bound';
+                    se.armedStopControlEl = cand;
+                    se.sawBusyControl = true;
+                  } else if (se.armedStopControlEl !== cand) {
+                    latchStopInvalid('control_replaced');
+                  }
+                }
+              } else if (!pageConflict && pageCandidates.length > 1 && se.sawBusyControl) {
+                latchStopInvalid('ambiguous_controls');
+              }
+              const composerEligibleNow = Boolean(
+                ep && !ep.fromRecoverOnly && !ep.invalidatedReason &&
+                !ep.routeDeparted && !ep.idleSeenAfterGenerating && !ep.controlReplaced &&
+                ep.preSubmitSendable && ep.sawGeneratingTransition && ep.boundStopControlEl &&
+                (!se.armedStopControlEl || se.armedStopControlEl === ep.boundStopControlEl) &&
+                !ep.hasUsableSendNow() && !ep.holdsUnsentPromptNow()
+              );
+              diagState.composerStopEligible = composerEligibleNow;
+              const jidForReq = job.jobId || (typeof jobId !== 'undefined' ? jobId : 'job');
+              if (!job.stopRequestConsumed && !se.invalidatedReason && currentThreadId) {
+                const reusedId = (job.stopRequest && job.stopRequest.id) ? job.stopRequest.id : ('pstop_' + jidForReq + '_1');
+                job.stopRequest = {
+                  id: reusedId,
+                  formalThreadId: currentThreadId,
+                  baselineIds: Array.isArray(job.baselineMessageIds) ? job.baselineMessageIds.slice() : [],
+                  pinnedUserId: job.pinnedUserId,
+                  firstAssistantId: job.firstAssistantId || '',
+                  assistantIds: Array.isArray(job.confirmedAssistantIds) ? job.confirmedAssistantIds.slice() : [],
+                  tailRowId: job.confirmedTail.id,
+                  composerEligible: composerEligibleNow
+                };
+              } else {
+                job.stopRequest = null;
+              }
+            } else {
+              job.stopRequest = null;
+            }
           }
         } catch (_) {}
         const cleanupJob = () => {
-          if (job && job.observer) { try { job.observer.disconnect(); } catch (_) {} }
+          if (job) {
+            job.stopRequest = null;
+            if (job.observer) { try { job.observer.disconnect(); } catch (_) {} }
+            if (job.composerObserver) { try { job.composerObserver.disconnect(); } catch (_) {} }
+          }
           delete window.__museGroupJobs[jobId];
         };
 

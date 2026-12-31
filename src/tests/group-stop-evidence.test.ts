@@ -1516,3 +1516,465 @@ describe("Review #6547734005 P03/P04/P05b thread ownership, reload recoverOnly, 
   }
 });
 
+describe("Review #6569963783 P05b causal composer stop, reusable one-time stop request & 6-invalidation matrix", () => {
+  it("1. Tail-row stop reuses the same one-time requestId across [a1] -> [a1, a2], clicks once, and repeated stop / replayed snapshot does 0 extra clicks", async () => {
+    const h = createEndToEndFlowHarness();
+    const sent = await h.attemptSend("测试末行停止请求复用");
+    assert.equal(sent.sent, true);
+    await h.flushMicrotasksAndTimers();
+
+    h.mountUserRow("u1", "测试末行停止请求复用");
+    const a1 = h.mountAssistantRow("a1", "第一段输出", true);
+    assert.equal(h.pollActiveJob()?.text, "第一段输出");
+    const snap1 = h.getActiveStopRequestSnapshot();
+    assert.ok(snap1);
+    assert.deepEqual(snap1.assistantIds, ["a1"]);
+    assert.equal(snap1.tailRowId, "a1");
+    assert.equal(snap1.allowComposerStop, false);
+
+    a1.removeStopButton();
+    const a2 = h.mountAssistantRow("a2", "第二段输出", { label: "停止生成" });
+    assert.equal(h.pollActiveJob()?.text, "第一段输出\n\n第二段输出");
+    const snap2 = h.getActiveStopRequestSnapshot();
+    assert.ok(snap2);
+    // Reusable one-time request: requestId MUST stay identical while assistant chain updates in place!
+    assert.equal(snap2.requestId, snap1.requestId);
+    assert.deepEqual(snap2.assistantIds, ["a1", "a2"]);
+    assert.equal(snap2.tailRowId, "a2");
+
+    const stop1 = h.triggerExplicitStop("current_turn");
+    assert.equal(stop1.clicked, true);
+    assert.equal(stop1.target, "current_turn");
+    assert.equal(a1.stopClicks(), 0);
+    assert.equal(a2.stopClicks(), 1);
+    assert.equal(h.getActiveStopRequestSnapshot(), null);
+
+    // Repeated explicit stop (and even replaying the old snapshot) MUST do 0 extra clicks ("重复停止不补点")!
+    const stop2 = h.repeatExplicitStopAfterStopped("current_turn");
+    assert.equal(stop2.clicked, false);
+    const stopReplay = h.repeatExplicitStopAfterStopped("current_turn", snap2);
+    assert.equal(stopReplay.clicked, false);
+    assert.equal(a2.stopClicks(), 1);
+  });
+
+  it("2a. Proven composer stop (Send -> hidden + 停止生成 in same <form> + verified u1 + [a1] -> [a1, a2]) reuses requestId, clicks once, and repeated stop does 0 extra clicks", async () => {
+    const h = createEndToEndFlowHarness();
+    const compCtrl = h.enableAutoComposerGeneratingOnSubmit({
+      label: "停止生成",
+      testId: null,
+    });
+
+    const sent = await h.attemptSend("测试输入栏因果归属停止");
+    assert.equal(sent.sent, true);
+    await h.flushMicrotasksAndTimers();
+
+    h.mountUserRow("u1", "测试输入栏因果归属停止");
+    h.mountAssistantRow("a1", "旁聊回复第 1 行", false);
+    assert.equal(h.pollActiveJob()?.text, "旁聊回复第 1 行");
+
+    const snap1 = h.getActiveStopRequestSnapshot();
+    assert.ok(snap1);
+    assert.equal(snap1.allowComposerStop, true);
+    assert.deepEqual(snap1.assistantIds, ["a1"]);
+
+    // Continuous multi-segment growth [a1] -> [a1, a2] keeps the exact same requestId and composer eligibility:
+    h.mountAssistantRow("a2", "旁聊回复第 2 行", false);
+    assert.equal(h.pollActiveJob()?.text, "旁聊回复第 1 行\n\n旁聊回复第 2 行");
+    const snap2 = h.getActiveStopRequestSnapshot();
+    assert.ok(snap2);
+    assert.equal(snap2.requestId, snap1.requestId);
+    assert.equal(snap2.allowComposerStop, true);
+    assert.deepEqual(snap2.assistantIds, ["a1", "a2"]);
+    assert.equal(snap2.tailRowId, "a2");
+
+    const stopRes = h.triggerExplicitStop("current_turn");
+    assert.equal(stopRes.clicked, true);
+    assert.equal(stopRes.target, "current_turn");
+    assert.equal(compCtrl.getTotalStopClicks(), 1);
+
+    // Repeated explicit stop (and replaying consumed snapshot) MUST NOT re-click:
+    assert.equal(h.repeatExplicitStopAfterStopped("current_turn").clicked, false);
+    assert.equal(h.repeatExplicitStopAfterStopped("current_turn", snap2).clicked, false);
+    assert.equal(compCtrl.getTotalStopClicks(), 1);
+  });
+
+  it("2b. Generic '停止' / 'Stop' label alone in composer without generation-specific label or testId is NOT sufficient to authorize click (0 clicks)", async () => {
+    for (const genericLabel of ["停止", "Stop"]) {
+      const h = createEndToEndFlowHarness();
+      const compCtrl = h.enableAutoComposerGeneratingOnSubmit({
+        label: genericLabel,
+        testId: null,
+      });
+
+      const sent = await h.attemptSend(`泛化字样_${genericLabel}`);
+      assert.equal(sent.sent, true);
+      await h.flushMicrotasksAndTimers();
+
+      h.mountUserRow("u1", `泛化字样_${genericLabel}`);
+      h.mountAssistantRow("a1", "生成中内容", false);
+      assert.equal(h.pollActiveJob()?.text, "生成中内容");
+
+      const snap = h.getActiveStopRequestSnapshot();
+      assert.ok(snap);
+      assert.equal(snap.allowComposerStop, false);
+
+      const stopRes = h.triggerExplicitStop("current_turn");
+      assert.equal(stopRes.clicked, false);
+      assert.equal(stopRes.target, "unscoped");
+      assert.equal(compCtrl.getTotalStopClicks(), 0);
+    }
+  });
+
+  it("3. Unattributed composer stop buttons (usable Send still active, pre-existing stop before submit, or post-reload recoverOnly) return target='unscoped' and 0 clicks", async () => {
+    // 3a: Stop button appears in <form> while Send button remains visible & enabled (no 可发送 -> 生成中 transition)
+    {
+      const h = createEndToEndFlowHarness();
+      const sent = await h.attemptSend("无状态转换的输入栏按钮");
+      assert.equal(sent.sent, true);
+      await h.flushMicrotasksAndTimers();
+
+      const unscopedInForm = h.mountUnscopedStopButton({ label: "停止生成" });
+      h.mountUserRow("u1", "无状态转换的输入栏按钮");
+      h.mountAssistantRow("a1", "回复片段", false);
+      assert.equal(h.pollActiveJob()?.text, "回复片段");
+      assert.equal(h.getActiveStopRequestSnapshot()?.allowComposerStop, false);
+
+      const stopRes = h.triggerExplicitStop("current_turn");
+      assert.equal(stopRes.clicked, false);
+      assert.equal(stopRes.target, "unscoped");
+      assert.equal(unscopedInForm.stopClicks(), 0);
+    }
+
+    // 3b: Pre-existing stop button was already in <form> BEFORE submit (cannot exclude another prior/foreign task)
+    {
+      const h = createEndToEndFlowHarness();
+      const preExisting = h.mountUnscopedStopButton({ label: "停止生成" });
+      const sent = await h.attemptSend("提交前已存在停止按钮");
+      assert.equal(sent.sent, true);
+      await h.flushMicrotasksAndTimers();
+      h.setSendButtonState({ visible: false });
+
+      h.mountUserRow("u1", "提交前已存在停止按钮");
+      h.mountAssistantRow("a1", "回复片段", false);
+      assert.equal(h.pollActiveJob()?.text, "回复片段");
+      assert.equal(h.getActiveStopRequestSnapshot()?.allowComposerStop, false);
+
+      const stopRes = h.triggerExplicitStop("current_turn");
+      assert.equal(stopRes.clicked, false);
+      assert.equal(stopRes.target, "unscoped");
+      assert.equal(preExisting.stopClicks(), 0);
+    }
+
+    // 3c: In-place reload (`recoverOnly`) with composer stop button has no causal submit transition on reloaded document -> unscoped, 0 clicks
+    {
+      const h = createEndToEndFlowHarness();
+      const compCtrl = h.enableAutoComposerGeneratingOnSubmit({ label: "停止生成" });
+      const sent = await h.attemptSend("重载后输入栏不可盲点");
+      assert.equal(sent.sent, true);
+      await h.flushMicrotasksAndTimers();
+
+      h.mountUserRow("u1", "重载后输入栏不可盲点");
+      h.mountAssistantRow("a1", "重载前首段", false);
+      assert.equal(h.pollActiveJob()?.text, "重载前首段");
+      assert.equal(h.getActiveStopRequestSnapshot()?.allowComposerStop, true);
+
+      // Reload the page: composer renders a single "停止生成" button with Send hidden, but recoverOnly has 0 causal transition proof on new doc!
+      compCtrl.disableAuto();
+      compCtrl.transitionToIdle();
+      h.simulatePageReload();
+      h.clearFeed();
+      h.mountUserRow("hq", "历史问题", { skipAutoEvidence: true });
+      h.mountAssistantRow("ha", "历史回答", false);
+      h.mountUserRow("u1", "重载后输入栏不可盲点", { skipAutoEvidence: true });
+      h.mountAssistantRow("a1", "重载后继续输出", false);
+      h.setSendButtonState({ visible: false });
+      const reloadedComposerStop = h.mountUnscopedStopButton({ label: "停止生成" });
+
+      assert.equal(h.pollActiveJob()?.text, "重载后继续输出");
+      assert.equal(h.getActiveStopRequestSnapshot()?.allowComposerStop, false);
+
+      const stopRes = h.triggerExplicitStop("current_turn");
+      assert.equal(stopRes.clicked, false);
+      assert.equal(stopRes.target, "unscoped");
+      assert.equal(reloadedComposerStop.stopClicks(), 0);
+    }
+  });
+
+  it("4. Dual candidates (tail + proven composer, and 2 composer stop buttons including late-added/removed duplicate) return target='ambiguous' and 0 clicks", async () => {
+    // 4a: Tail-row stop button + proven composer stop button simultaneously
+    {
+      const h = createEndToEndFlowHarness();
+      const compCtrl = h.enableAutoComposerGeneratingOnSubmit({ label: "停止生成" });
+      const sent = await h.attemptSend("双候选_末行加输入栏");
+      assert.equal(sent.sent, true);
+      await h.flushMicrotasksAndTimers();
+
+      h.mountUserRow("u1", "双候选_末行加输入栏");
+      const tailAsst = h.mountAssistantRow("a1", "同时出现两个停止按钮", { label: "停止生成" });
+      assert.equal(h.pollActiveJob()?.text, "同时出现两个停止按钮");
+
+      const stopRes = h.triggerExplicitStop("current_turn");
+      assert.equal(stopRes.clicked, false);
+      assert.equal(stopRes.target, "ambiguous");
+      assert.equal(compCtrl.getTotalStopClicks(), 0);
+      assert.equal(tailAsst.stopClicks(), 0);
+    }
+
+    // 4b: Proven composer stop button + second composer stop button mounted after poll 1 (even if duplicate is later removed -> still 0 clicks!)
+    {
+      const h = createEndToEndFlowHarness();
+      const compCtrl = h.enableAutoComposerGeneratingOnSubmit({ label: "停止生成" });
+      const sent = await h.attemptSend("双候选_输入栏双按钮");
+      assert.equal(sent.sent, true);
+      await h.flushMicrotasksAndTimers();
+
+      h.mountUserRow("u1", "双候选_输入栏双按钮");
+      h.mountAssistantRow("a1", "回复中", false);
+      assert.equal(h.pollActiveJob()?.text, "回复中");
+      assert.equal(h.getActiveStopRequestSnapshot()?.allowComposerStop, true);
+
+      const dupBtn = compCtrl.mountExtraComposerStopButton({ label: "停止生成" });
+      const stopWhileBothVisible = h.triggerExplicitStop("current_turn");
+      assert.equal(stopWhileBothVisible.clicked, false);
+      assert.equal(stopWhileBothVisible.target, "ambiguous");
+      assert.equal(compCtrl.getTotalStopClicks(), 0);
+      assert.equal(dupBtn.stopClicks(), 0);
+    }
+
+    // 4c: Duplicate composer stop button briefly appears and is removed before explicit stop -> latched ambiguity still does 0 clicks!
+    {
+      const h = createEndToEndFlowHarness();
+      const compCtrl = h.enableAutoComposerGeneratingOnSubmit({ label: "停止生成" });
+      const sent = await h.attemptSend("双候选_闪现后移除");
+      assert.equal(sent.sent, true);
+      await h.flushMicrotasksAndTimers();
+
+      h.mountUserRow("u1", "双候选_闪现后移除");
+      h.mountAssistantRow("a1", "回复中", false);
+      assert.equal(h.pollActiveJob()?.text, "回复中");
+
+      const transientDup = compCtrl.mountExtraComposerStopButton({ label: "停止生成" });
+      transientDup.remove();
+
+      const stopAfterDupRemoved = h.triggerExplicitStop("current_turn");
+      assert.equal(stopAfterDupRemoved.clicked, false);
+      assert.equal(stopAfterDupRemoved.target, "ambiguous");
+      assert.equal(compCtrl.getTotalStopClicks(), 0);
+      assert.equal(transientDup.stopClicks(), 0);
+    }
+  });
+
+  for (const scopeKind of ["composer_bound", "tail_row"] as const) {
+    it(`5a [${scopeKind}] Invalidation #1 (换页再返回 / route_departed): leaving locked formal thread and returning invalidates stop request (both across polls and sub-poll) -> 0 clicks`, async () => {
+      for (const subPoll of [false, true]) {
+        const h = createEndToEndFlowHarness();
+        const compCtrl = scopeKind === "composer_bound" ? h.enableAutoComposerGeneratingOnSubmit({ label: "停止生成" }) : null;
+        const sent = await h.attemptSend("换页再返回测试");
+        assert.equal(sent.sent, true);
+        await h.flushMicrotasksAndTimers();
+
+        h.mountUserRow("u1", "换页再返回测试");
+        const tailAsst = h.mountAssistantRow("a1", "生成中片段", scopeKind === "tail_row" ? { label: "停止生成" } : false);
+        assert.equal(h.pollActiveJob()?.text, "生成中片段");
+        assert.ok(h.getActiveStopRequestSnapshot());
+
+        if (subPoll) {
+          // SPA switches to /thread/other_chat and back to /thread/side_private BETWEEN polls!
+          h.setRoutePath("/thread/other_chat", false);
+          h.setRoutePath("/thread/side_private", false);
+        } else {
+          h.setRoutePath("/thread/other_chat", false);
+          h.pollActiveJob();
+          assert.equal(h.getActiveStopRequestSnapshot(), null);
+          h.setRoutePath("/thread/side_private", false);
+          h.pollActiveJob();
+          assert.equal(h.getActiveStopRequestSnapshot(), null);
+        }
+
+        const stopRes = h.triggerExplicitStop("current_turn");
+        assert.equal(stopRes.clicked, false);
+        assert.equal(compCtrl?.getTotalStopClicks() ?? 0, 0);
+        assert.equal(tailAsst.stopClicks(), 0);
+      }
+    });
+
+    it(`5b [${scopeKind}] Invalidation #2 (同问重新生成 / regenerated): replacing assistant row (new ID or same-ID new <article>) or user row invalidates stop request -> 0 clicks`, async () => {
+      for (const regenVariant of ["new_assistant_id", "same_assistant_id_new_element", "same_user_id_new_element"] as const) {
+        const h = createEndToEndFlowHarness();
+        const compCtrl = scopeKind === "composer_bound" ? h.enableAutoComposerGeneratingOnSubmit({ label: "停止生成" }) : null;
+        const sent = await h.attemptSend("同问重新生成测试");
+        assert.equal(sent.sent, true);
+        await h.flushMicrotasksAndTimers();
+
+        h.mountUserRow("u1", "同问重新生成测试");
+        const origAsst = h.mountAssistantRow("a1", "初版生成中", scopeKind === "tail_row" ? { label: "停止生成" } : false);
+        assert.equal(h.pollActiveJob()?.text, "初版生成中");
+        assert.ok(h.getActiveStopRequestSnapshot());
+
+        let regenClicks = () => 0;
+        if (regenVariant === "new_assistant_id") {
+          const rep = h.replaceMessageRowInPlace("a1", {
+            id: "a1_regen",
+            role: "assistant",
+            text: "重新生成版",
+            withStopButton: scopeKind === "tail_row" ? { label: "停止生成" } : false,
+          });
+          regenClicks = () => rep?.stopClicks() ?? 0;
+        } else if (regenVariant === "same_assistant_id_new_element") {
+          const rep = h.replaceMessageRowInPlace("a1", {
+            id: "a1",
+            role: "assistant",
+            text: "同 ID 新节点重新生成版",
+            withStopButton: scopeKind === "tail_row" ? { label: "停止生成" } : false,
+          });
+          regenClicks = () => rep?.stopClicks() ?? 0;
+        } else {
+          h.replaceMessageRowInPlace("u1", {
+            id: "u1",
+            role: "user",
+            text: "同问重新生成测试",
+          });
+        }
+
+        const stopRes = h.triggerExplicitStop("current_turn");
+        assert.equal(stopRes.clicked, false);
+        assert.equal(compCtrl?.getTotalStopClicks() ?? 0, 0);
+        assert.equal(origAsst.stopClicks(), 0);
+        assert.equal(regenClicks(), 0);
+      }
+    });
+
+    it(`5c [${scopeKind}] Invalidation #3 (忙→闲→忙 / busy_idle_busy): stop control disappearing/idle then reappearing (both sub-poll via MutationObserver and across polls) invalidates stop request -> 0 clicks`, async () => {
+      for (const subPoll of [true, false]) {
+        const h = createEndToEndFlowHarness();
+        const compCtrl = scopeKind === "composer_bound" ? h.enableAutoComposerGeneratingOnSubmit({ label: "停止生成" }) : null;
+        const sent = await h.attemptSend("忙闲忙测试");
+        assert.equal(sent.sent, true);
+        await h.flushMicrotasksAndTimers();
+
+        h.mountUserRow("u1", "忙闲忙测试");
+        const tailAsst = h.mountAssistantRow("a1", "第一轮忙输出", scopeKind === "tail_row" ? { label: "停止生成" } : false);
+        assert.equal(h.pollActiveJob()?.text, "第一轮忙输出");
+        assert.ok(h.getActiveStopRequestSnapshot());
+
+        let secondBusyTailClicks = () => 0;
+        if (scopeKind === "composer_bound") {
+          compCtrl!.transitionToIdle();
+          if (!subPoll) {
+            h.pollActiveJob();
+            assert.equal(h.getActiveStopRequestSnapshot(), null);
+          }
+          compCtrl!.transitionToGenerating({ label: "停止生成" });
+          if (!subPoll) {
+            h.pollActiveJob();
+            assert.equal(h.getActiveStopRequestSnapshot(), null);
+          }
+        } else {
+          tailAsst.removeStopButton();
+          if (!subPoll) {
+            h.pollActiveJob();
+          }
+          secondBusyTailClicks = tailAsst.addStopButton({ label: "停止生成" });
+          if (!subPoll) {
+            h.pollActiveJob();
+            assert.equal(h.getActiveStopRequestSnapshot(), null);
+          }
+        }
+
+        const stopRes = h.triggerExplicitStop("current_turn");
+        assert.equal(stopRes.clicked, false);
+        assert.equal(compCtrl?.getTotalStopClicks() ?? 0, 0);
+        assert.equal(tailAsst.stopClicks(), 0);
+        assert.equal(secondBusyTailClicks(), 0);
+      }
+    });
+
+    it(`5d [${scopeKind}] Invalidation #4 (历史缺段 / missing_segment): missing baseline row or missing intermediate assistant segment in [a1, a2, a3] invalidates stop request -> 0 clicks`, async () => {
+      for (const missingKind of ["baseline_row", "middle_assistant_segment"] as const) {
+        const h = createEndToEndFlowHarness();
+        const compCtrl = scopeKind === "composer_bound" ? h.enableAutoComposerGeneratingOnSubmit({ label: "停止生成" }) : null;
+        const sent = await h.attemptSend("历史缺段测试");
+        assert.equal(sent.sent, true);
+        await h.flushMicrotasksAndTimers();
+
+        h.mountUserRow("u1", "历史缺段测试");
+        const a1 = h.mountAssistantRow("a1", "段落一", false);
+        const a2 = h.mountAssistantRow("a2", "段落二", false);
+        const a3 = h.mountAssistantRow("a3", "段落三", scopeKind === "tail_row" ? { label: "停止生成" } : false);
+        assert.equal(h.pollActiveJob()?.text, "段落一\n\n段落二\n\n段落三");
+        assert.deepEqual(h.getActiveStopRequestSnapshot()?.assistantIds, ["a1", "a2", "a3"]);
+
+        if (missingKind === "baseline_row") {
+          assert.equal(h.removeMessageRow("ha"), true);
+        } else {
+          assert.equal(h.removeMessageRow("a2"), true);
+        }
+
+        const stopRes = h.triggerExplicitStop("current_turn");
+        assert.equal(stopRes.clicked, false);
+        assert.equal(compCtrl?.getTotalStopClicks() ?? 0, 0);
+        assert.equal(a1.stopClicks() + a2.stopClicks() + a3.stopClicks(), 0);
+      }
+    });
+
+    it(`5e [${scopeKind}] Invalidation #5 (控件替换 / control_replaced): replacing bound stop <button> with a new <button> element (0 idle gap) invalidates stop request -> 0 clicks`, async () => {
+      const h = createEndToEndFlowHarness();
+      const compCtrl = scopeKind === "composer_bound" ? h.enableAutoComposerGeneratingOnSubmit({ label: "停止生成" }) : null;
+      const sent = await h.attemptSend("控件替换测试");
+      assert.equal(sent.sent, true);
+      await h.flushMicrotasksAndTimers();
+
+      h.mountUserRow("u1", "控件替换测试");
+      const tailAsst = h.mountAssistantRow("a1", "持续输出中", scopeKind === "tail_row" ? { label: "停止生成" } : false);
+      assert.equal(h.pollActiveJob()?.text, "持续输出中");
+      assert.ok(h.getActiveStopRequestSnapshot());
+
+      let replacedTailClicks = () => 0;
+      if (scopeKind === "composer_bound") {
+        // Mount new stop button in <form> and remove old stop button with 0 idle transition (Send stays hidden!)
+        compCtrl!.replaceStopButtonInPlace({ label: "停止生成" });
+      } else {
+        replacedTailClicks = tailAsst.addStopButton({ label: "停止生成" });
+        // Remove the originally armed first button so only the replacement button remains:
+        const buttonsInRow = tailAsst.rowEl.querySelectorAll("button");
+        assert.equal(buttonsInRow.length, 2);
+        tailAsst.rowEl.removeChild(buttonsInRow[0]);
+      }
+
+      const stopRes = h.triggerExplicitStop("current_turn");
+      assert.equal(stopRes.clicked, false);
+      assert.equal(compCtrl?.getTotalStopClicks() ?? 0, 0);
+      assert.equal(tailAsst.stopClicks(), 0);
+      assert.equal(replacedTailClicks(), 0);
+    });
+
+    it(`5f [${scopeKind}] Invalidation #6 (出现下一问 / next_user_turn): mounting subsequent user row u2 after [u1, a1] invalidates stop request (both sub-poll and after poll) -> 0 clicks`, async () => {
+      for (const pollBeforeStop of [false, true]) {
+        const h = createEndToEndFlowHarness();
+        const compCtrl = scopeKind === "composer_bound" ? h.enableAutoComposerGeneratingOnSubmit({ label: "停止生成" }) : null;
+        const sent = await h.attemptSend("出现下一问测试");
+        assert.equal(sent.sent, true);
+        await h.flushMicrotasksAndTimers();
+
+        h.mountUserRow("u1", "出现下一问测试");
+        const tailAsst = h.mountAssistantRow("a1", "上一轮回答", scopeKind === "tail_row" ? { label: "停止生成" } : false);
+        assert.equal(h.pollActiveJob()?.text, "上一轮回答");
+        assert.ok(h.getActiveStopRequestSnapshot());
+
+        // Another user question u2 appears in the same chat!
+        h.mountUserRow("u2", "手动或下一轮新问题", { skipAutoEvidence: true });
+        if (pollBeforeStop) {
+          h.pollActiveJob();
+          assert.equal(h.getActiveStopRequestSnapshot(), null);
+        }
+
+        const stopRes = h.triggerExplicitStop("current_turn");
+        assert.equal(stopRes.clicked, false);
+        assert.equal(compCtrl?.getTotalStopClicks() ?? 0, 0);
+        assert.equal(tailAsst.stopClicks(), 0);
+      }
+    });
+  }
+});
+
+

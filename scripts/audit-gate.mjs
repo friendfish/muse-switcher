@@ -466,6 +466,21 @@ assert(
   "macOS PoC wires prose-free official-site protocol evidence collector exclusively on dedicated group WebViews with fail-closed .unknown fallback"
 );
 
+assert(
+  macGroupSession.includes("struct TargetedStopSnapshot:") &&
+    macGroupSession.includes("struct TargetedStopAuthorization:") &&
+    macGroupSession.includes("mutating func refreshTargetedStopRequest(") &&
+    macGroupSession.includes("mutating func consumeTargetedStopRequest(") &&
+    macGroupSession.includes("已停止本地采集；已触发本轮停止控件（current_turn），服务端是否中断仍待刷新确认") &&
+    macScriptsGuard.includes("resolveStrictComposerRoot") &&
+    macScriptsGuard.includes("composerEpisode") &&
+    macScriptsGuard.includes("isProvenComposerCandidate") &&
+    macScriptsGuard.includes("snapshotMatchesCurrentTurn") &&
+    macApp.includes("pendingTurnLedger.refreshTargetedStopRequest(") &&
+    macApp.includes("pendingTurnLedger.consumeTargetedStopRequest("),
+  "macOS PoC binds causal composer Send->generating transition, reuses a single one-time TargetedStopSnapshot per turn, and preserves unconfirmed remote stop wording"
+);
+
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);
 if (errors.length > 0) {
   for (const e of errors) console.error("  " + e);

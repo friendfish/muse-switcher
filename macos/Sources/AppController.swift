@@ -720,6 +720,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   var groupPollIntervalNs: UInt64 = 450_000_000
   var groupCreatePollIntervalNs: UInt64 = 350_000_000
   var persistThreadLedgerOverrideForTesting: ((GroupThreadLedgerSnapshot) -> Bool)?
+  var pocStopModeOverrideForTesting: GroupSession.StopMode?
   private var observedMainChatThreadIds: [String: Set<String>] = [:]
   private var externalAgentGenerations: [String: Int] = [:]
   private var groupMemberEpochs: [String: Int] = [:]
@@ -881,6 +882,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   func stopOfflineMessageForTesting(groupId: String, messageId: String) {
+    if let op = activeSubmitOperationForTesting(messageId: messageId) {
+      pendingTurnLedger.invalidateTargetedStopRequest(forOperation: op, permanent: true)
+    }
     guard let gIdx = store.groupChats.firstIndex(where: { $0.id == groupId }),
           let mIdx = store.groupChats[gIdx].messages.firstIndex(where: { $0.id == messageId }) else { return }
     store.groupChats[gIdx].messages[mIdx].status = "stopped"
@@ -889,15 +893,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     _ = StorePersistence.saveAtomic(store, to: storeUrl)
   }
 
+  func activeTargetedStopRequestForTesting(messageId: String) -> GroupSession.TargetedStopSnapshot? {
+    guard let op = activeSubmitOperationForTesting(messageId: messageId) else { return nil }
+    return pendingTurnLedger.activeTargetedStopRequest(forOperation: op)
+  }
+
+  var currentNoticeForTesting: String { notice }
+
+  func bumpMessageTurnGenForTesting(messageId: String) -> Int {
+    messageTurnGen[messageId, default: 0] += 1
+    return messageTurnGen[messageId] ?? 0
+  }
+
+  @discardableResult
+  func stopGroupGenerationForTesting(groupId: String) -> ManagerSnapshot {
+    stopGroupGeneration(groupId: groupId)
+  }
+
   func runOfflineSingleMemberTurnForTesting(
     groupId: String,
     member: EligibleMember,
     msgId: String,
     rawContent: String,
-    expectedGen: Int = 0,
-    expectedMsgGen: Int = 0
+    expectedGen: Int? = nil,
+    expectedMsgGen: Int? = nil
   ) async -> String? {
     let accGen = generation(member.key.id)
+    let effGen = expectedGen ?? (groupRunGen[groupId] ?? 0)
+    let effMsgGen = expectedMsgGen ?? (messageTurnGen[msgId] ?? 0)
     return await runSingleMemberTurn(
       groupId: groupId,
       member: member,
@@ -906,8 +929,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       stageInstr: nil,
       hopDepth: 0,
       attachments: [],
-      expectedGen: expectedGen,
-      expectedMsgGen: expectedMsgGen,
+      expectedGen: effGen,
+      expectedMsgGen: effMsgGen,
       expectedAccountGen: accGen,
       dispatchAccountGens: [member.key.id: accGen],
       requireGroupMembership: true
@@ -2135,22 +2158,50 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       jobId: info.jobId,
       attemptSeq: info.attemptSeq
     )
-    let turnIndependentlyConfirmed = info.lastFrameLedgerConfirmed && !formalTid.isEmpty && pendingTurnLedger.canExecuteTargetedStop(
-      slot: stopSlot,
-      formalThreadId: formalTid,
-      operation: stopOp,
-      currentSource: curSrc,
-      currentAccountGen: generation(accountId),
-      evidenceProvider: siteEvidenceProvider
-    )
-    let allowedAction: GroupSession.StopMode =
-      (experimentalAction != .none && m.status != "queued" && turnIndependentlyConfirmed)
-      ? experimentalAction
-      : .none
+    let currentAccGen = generation(accountId)
+    let stopAuth: GroupSession.TargetedStopAuthorization
+    let allowedAction: GroupSession.StopMode
+    if experimentalAction != .none {
+      let canExecute = m.status != "queued" &&
+        info.lastFrameLedgerConfirmed &&
+        !formalTid.isEmpty &&
+        pendingTurnLedger.canExecuteTargetedStop(
+          slot: stopSlot,
+          formalThreadId: formalTid,
+          operation: stopOp,
+          currentSource: curSrc,
+          currentAccountGen: currentAccGen,
+          evidenceProvider: siteEvidenceProvider
+        )
+      let consumedSnapshot: GroupSession.TargetedStopSnapshot?
+      if canExecute {
+        consumedSnapshot = pendingTurnLedger.consumeTargetedStopRequest(
+          slot: stopSlot,
+          formalThreadId: formalTid,
+          operation: stopOp,
+          currentSource: curSrc,
+          currentAccountGen: currentAccGen,
+          evidenceProvider: siteEvidenceProvider
+        )
+      } else {
+        pendingTurnLedger.invalidateTargetedStopRequest(forOperation: stopOp, permanent: true)
+        consumedSnapshot = nil
+      }
+      stopAuth = GroupSession.TargetedStopAuthorization(
+        authorized: consumedSnapshot != nil,
+        snapshot: consumedSnapshot
+      )
+      allowedAction = experimentalAction
+    } else {
+      pendingTurnLedger.invalidateTargetedStopRequest(forOperation: stopOp, permanent: true)
+      stopAuth = GroupSession.TargetedStopAuthorization(authorized: false, snapshot: nil)
+      allowedAction = .none
+    }
     return MuseScripts.buildStopGroupWebViewJs(
       adapter: adapter, cancelPendingGroupJobs: true,
       cancelJobIds: [info.jobId], expectedPath: info.expectedPath, sessionGen: info.sessionGen,
-      clickStopButton: false, experimentalAction: allowedAction.rawValue
+      clickStopButton: false, experimentalAction: allowedAction.rawValue,
+      stopAuthorization: stopAuth
     )
   }
 
@@ -5356,7 +5407,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         $0.role == "assistant" && ($0.status == "sending" || $0.status == "streaming") && $0.sender?.kind == "muse"
       }
       let diagEnabled = ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_STOP_DIAGNOSTICS"] == "1"
-      let requestedMode: GroupSession.StopMode = allowExperimentalStop ? POC_GROUP_STOP_MODE : .none
+      let configuredStopMode = pocStopModeOverrideForTesting ?? POC_GROUP_STOP_MODE
+      let requestedMode: GroupSession.StopMode = allowExperimentalStop ? configuredStopMode : .none
       for accId in Set(activeMsgs.compactMap { $0.sender?.id }) {
         guard let entry = groupTurnView(forAccountId: accId) else { continue }
         if POC_GROUP_WEBVIEW_ENABLED {
@@ -5424,6 +5476,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let requestedMode = item.requestedMode
       let expectedRunGen = item.expectedRunGen
       let expectedMsgGen = item.expectedMsgGen
+      guard groupPool[accId] === item.entry,
+            sessionSource(accId, for: item.entry.webView) == expectedSource,
+            groupRunGen[groupId] == expectedRunGen,
+            (messageTurnGen[messageId] ?? 0) == expectedMsgGen else {
+        continue
+      }
       item.entry.webView.evaluateJavaScript(item.stopJs) { [weak self, weak entry = item.entry] value, _ in
         guard let self, let entry, self.groupPool[accId] === entry,
               let raw = value as? String, raw.utf8.count <= 320,
@@ -7634,6 +7692,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
 
       let sentBaselineMessageIds = sendObj["baselineMessageIds"] as? [String]
+      let stopBaselineIds: [String] = {
+        if let sent = sentBaselineMessageIds, !sent.isEmpty { return sent }
+        return preSendProbedMessageIds
+      }()
       let currentSubmitOp = GroupSession.SubmitOperationKey(
         accountId: member.key.id,
         groupId: groupId,
@@ -7642,6 +7704,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         jobId: jobId,
         attemptSeq: submittedAttemptSeq
       )
+      defer {
+        if pocMuseMember {
+          pendingTurnLedger.invalidateTargetedStopRequest(forOperation: currentSubmitOp, permanent: true)
+        }
+      }
       groupContextSynced[syncKey] = fp
       updateMsg(groupId: groupId, msgId: msgId, status: "streaming", content: "", error: .some(nil), expectedMsgGen: expectedMsgGen)
 
@@ -7892,8 +7959,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           invalidateAccountSession(member.key.id, change: .expiry)
           return nil
         }
+        let stopEpisodeInvalidatedOnPage = (diag?["stopEpisodeInvalidated"] as? Bool) == true
+        let composerStopEligibleOnPage = (diag?["composerStopEligible"] as? Bool) == true
+        if pocMuseMember, stopEpisodeInvalidatedOnPage {
+          pendingTurnLedger.invalidateTargetedStopRequest(forOperation: currentSubmitOp, permanent: true)
+        }
         if pocMuseMember,
            (diag?["tailVerifyFailed"] as? Bool) == true || (diag?["tailMissingInDom"] as? Bool) == true {
+          pendingTurnLedger.invalidateTargetedStopRequest(forOperation: currentSubmitOp, permanent: true)
           continue
         }
 
@@ -7911,6 +7984,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         if pocMuseMember {
           switch pollSubEvidence {
           case .mismatch:
+            pendingTurnLedger.invalidateTargetedStopRequest(forOperation: currentSubmitOp, permanent: true)
             activeGroupJobByMsg.removeValue(forKey: msgId)
             updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("站点提交凭据与当前操作不匹配（PoC），保留未决并停止采集以免串写或误停"), persist: true, expectedMsgGen: expectedMsgGen)
             return nil
@@ -7940,14 +8014,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                   persist: persistThreadLedger
                 )
                 if !accepted {
-                  // Swift ledger rejected user-row swap, assistant-row swap, or multi-row assistant tail regression: stop consuming this frame.
+                  // Swift ledger rejected user-row swap, assistant-row swap, or multi-row assistant tail regression: invalidate stop request and skip frame.
+                  pendingTurnLedger.invalidateTargetedStopRequest(forOperation: currentSubmitOp, permanent: true)
                   continue
                 }
                 currentFrameLedgerConfirmed = true
               } else if pendingTurnLedger.confirmedTurn(forSlot: turnSlot, formalThreadId: formalTid, jobId: jobId) != nil {
-                // Previously confirmed user row is missing or replaced in DOM: wait without consuming stale text.
+                // Previously confirmed user row is missing or replaced in DOM: invalidate stop request and wait without consuming stale text.
+                pendingTurnLedger.invalidateTargetedStopRequest(forOperation: currentSubmitOp, permanent: true)
                 continue
               }
+            } else {
+              // Leaving the locked formal thread ("换页") permanently invalidates the turn's stop request even if it later returns.
+              pendingTurnLedger.invalidateTargetedStopRequest(forOperation: currentSubmitOp, permanent: true)
             }
           } else {
             // Unbound placeholder creation turn (`/c/new`):
@@ -7970,6 +8049,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                   persist: persistThreadLedger
                 )
                 guard claimed else {
+                  pendingTurnLedger.invalidateTargetedStopRequest(forOperation: currentSubmitOp, permanent: true)
                   activeGroupJobByMsg.removeValue(forKey: msgId)
                   updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("未能证明新旁聊创建与提交归属（目标线程不匹配或属于主聊/其他群聊/旧话题），已停止采集以免串绑"), persist: true, expectedMsgGen: expectedMsgGen)
                   return nil
@@ -8044,6 +8124,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
               continue
             }
           }
+          if currentFrameLedgerConfirmed,
+             let formalTid = boundFormalTid,
+             !stopEpisodeInvalidatedOnPage {
+            pendingTurnLedger.refreshTargetedStopRequest(
+              slot: turnSlot,
+              formalThreadId: formalTid,
+              operation: currentSubmitOp,
+              currentSource: curSrc,
+              currentAccountGen: curGen,
+              baselineIds: stopBaselineIds,
+              composerStopEligibleOnPage: composerStopEligibleOnPage,
+              evidenceProvider: siteEvidenceProvider
+            )
+          }
           if var info = activeGroupJobByMsg[msgId], info.jobId == jobId, info.sessionGen == sessionGenAtStart, info.msgGen == expectedMsgGen {
             info.lastFrameLedgerConfirmed = currentFrameLedgerConfirmed
             activeGroupJobByMsg[msgId] = info
@@ -8111,6 +8205,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         )
 
         if mismatchBlocked && state != "done" {
+          if pocMuseMember && boundFormalTid != nil {
+            pendingTurnLedger.invalidateTargetedStopRequest(forOperation: currentSubmitOp, permanent: true)
+          }
           let nowTs = nowMs()
           if mismatchSinceMs == nil { mismatchSinceMs = nowTs }
           let mismatchMs = Int(max(0, nowTs - (mismatchSinceMs ?? nowTs)))
