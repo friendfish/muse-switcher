@@ -898,7 +898,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     return pendingTurnLedger.activeTargetedStopRequest(forOperation: op)
   }
 
-  var currentNoticeForTesting: String { notice }
+  var currentNoticeForTesting: String? { notice }
 
   func bumpMessageTurnGenForTesting(messageId: String) -> Int {
     messageTurnGen[messageId, default: 0] += 1

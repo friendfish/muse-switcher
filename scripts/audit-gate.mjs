@@ -481,6 +481,31 @@ assert(
   "macOS PoC binds causal composer Send->generating transition, reuses a single one-time TargetedStopSnapshot per turn, and preserves unconfirmed remote stop wording"
 );
 
+const macGroupSessionTests = read("macos/Tests/GroupSessionTests.swift");
+function hasEnumComparisonAfterCall(src, fnName) {
+  let idx = 0;
+  while ((idx = src.indexOf(`${fnName}(`, idx)) !== -1) {
+    let depth = 1;
+    let k = idx + fnName.length + 1;
+    while (k < src.length && depth > 0) {
+      if (src[k] === "(") depth++;
+      else if (src[k] === ")") depth--;
+      k++;
+    }
+    const after = src.slice(k, k + 40);
+    if (/^\s*[!=]=\s*\.[A-Za-z_]/.test(after)) return true;
+    idx = k;
+  }
+  return false;
+}
+assert(
+  macApp.includes("var currentNoticeForTesting: String? { notice }") &&
+    !macApp.includes("var currentNoticeForTesting: String {") &&
+    !macGroupSessionTests.includes("book.recordVerifiedSubmission(") &&
+    !hasEnumComparisonAfterCall(macGroupSessionTests, "beginFormalSendAttempt"),
+  "macOS Swift targets preserve optional currentNoticeForTesting contract and Bool/MockSiteEvidenceBook type safety in GroupSessionTests"
+);
+
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);
 if (errors.length > 0) {
   for (const e of errors) console.error("  " + e);

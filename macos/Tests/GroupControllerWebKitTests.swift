@@ -1345,11 +1345,16 @@ struct GroupControllerWebKitTests {
               }
               return;
             }
-            if (kind === 'busy_idle_busy') {
-              for (const b of Array.from(form.querySelectorAll('.stop-btn'))) b.remove();
+            if (kind === 'busy_idle_busy_idle') {
+              const curStop = form.querySelector('.stop-btn');
+              if (curStop) curStop.style.display = 'none';
               sendBtn.style.display = 'inline-block';
+              return;
+            }
+            if (kind === 'busy_idle_busy_rebusy') {
+              const curStop = form.querySelector('.stop-btn');
               sendBtn.style.display = 'none';
-              form.appendChild(makeStopBtn('comp-stop-rebusy'));
+              if (curStop) curStop.style.display = 'inline-block';
               return;
             }
             if (kind === 'missing_segment') {
@@ -1676,9 +1681,18 @@ struct GroupControllerWebKitTests {
         _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testAppendSecondSegment(\(turnNum)); true")
         _ = try await waitForStopRequest(msgId: mid, expectedChain: ["a_s4_\(turnNum)_1", "a_s4_\(turnNum)_2"])
       }
-      _ = try await stopDedicatedView.webView.evaluateJavaScript(
-        "window.__testTriggerInvalidation(\(jsQuoted(invKind)), \(turnNum)); true"
-      )
+      if invKind == "busy_idle_busy" {
+        _ = try await stopDedicatedView.webView.evaluateJavaScript(
+          "window.__testTriggerInvalidation('busy_idle_busy_idle', \(turnNum)); true"
+        )
+        _ = try await stopDedicatedView.webView.evaluateJavaScript(
+          "window.__testTriggerInvalidation('busy_idle_busy_rebusy', \(turnNum)); true"
+        )
+      } else {
+        _ = try await stopDedicatedView.webView.evaluateJavaScript(
+          "window.__testTriggerInvalidation(\(jsQuoted(invKind)), \(turnNum)); true"
+        )
+      }
       _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
       _ = await tInv.value
       try await Task.sleep(nanoseconds: 40_000_000)

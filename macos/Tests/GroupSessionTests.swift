@@ -2928,8 +2928,8 @@ enum GroupSessionTests {
         knownEmptyThread: false,
         sendSource: src1,
         persist: { _ in true }
-      ) == .proceed)
-      book.recordVerifiedSubmission(operation: op1, formalThreadId: "side_stop", userId: "u_stop_1", verifiedSource: src1)
+      ))
+      book.recordSubmission(operation: op1, formalThreadId: "side_stop", userId: "u_stop_1")
 
       // Frame 0: only u_stop_1 confirmed (no assistant row yet) -> request created with allowComposerStop == false:
       try check(ledger.notePollConfirmed(
@@ -3082,8 +3082,8 @@ enum GroupSessionTests {
         knownEmptyThread: false,
         sendSource: src1,
         persist: { _ in true }
-      ) == .proceed)
-      book.recordVerifiedSubmission(operation: op2, formalThreadId: "side_stop", userId: "u_stop_2", verifiedSource: src1)
+      ))
+      book.recordSubmission(operation: op2, formalThreadId: "side_stop", userId: "u_stop_2")
       try check(ledger.notePollConfirmed(
         slot: slot,
         formalThreadId: "side_stop",
