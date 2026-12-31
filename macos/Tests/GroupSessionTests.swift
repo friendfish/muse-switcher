@@ -3356,6 +3356,133 @@ enum GroupSessionTests {
         in: &chats
       ) == nil)
       try check(chats[0].messages[1].error == GroupSession.unconfirmedStopMessageError)
+
+      // Independent consecutive questions each preceded by a unique `role: "user"` row keep single-turn wording,
+      // whereas multiple members sharing the same `role: "user"` row summarize across that round (`1/2` -> `2/2`):
+      let peerMember = MemberKey(kind: "muse", id: "acc_stop_sem_2")
+      chats[0].messages.append(
+        GroupChatMessage(
+          id: "u_round_single_2",
+          role: "user",
+          sender: nil,
+          senderName: "我",
+          content: "第二轮独立单成员提问",
+          createdAtMs: 1_700_000_000_110,
+          status: "done",
+          targets: [member],
+          error: nil,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      chats[0].messages.append(
+        GroupChatMessage(
+          id: "m_round_single_2",
+          role: "assistant",
+          sender: member,
+          senderName: "Muse",
+          content: "第二轮已采集正文",
+          createdAtMs: 1_700_000_000_111,
+          status: "stopped",
+          targets: [member],
+          error: GroupSession.unconfirmedStopMessageError,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      let singleTurnNotice2 = GroupSession.applyStopReceipt(
+        clickedReceipt,
+        requestedMode: .currentTurn,
+        groupId: "g_stop_sem",
+        messageId: "m_round_single_2",
+        expectedRunGen: 3,
+        currentRunGen: 3,
+        expectedMsgGen: 0,
+        generations: ["m_round_single_2": 0],
+        expectedSource: src1,
+        currentSource: src1,
+        in: &chats
+      )
+      try check(singleTurnNotice2 == expectedTriggeredWording)
+
+      chats[0].messages.append(
+        GroupChatMessage(
+          id: "u_round_multi_3",
+          role: "user",
+          sender: nil,
+          senderName: "我",
+          content: "第三轮同一提问发给两个成员",
+          createdAtMs: 1_700_000_000_120,
+          status: "done",
+          targets: [member, peerMember],
+          error: nil,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      chats[0].messages.append(
+        GroupChatMessage(
+          id: "m_round_multi_3a",
+          role: "assistant",
+          sender: member,
+          senderName: "Muse",
+          content: "成员 A 部分正文",
+          createdAtMs: 1_700_000_000_121,
+          status: "stopped",
+          targets: [member, peerMember],
+          error: GroupSession.unconfirmedStopMessageError,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      chats[0].messages.append(
+        GroupChatMessage(
+          id: "m_round_multi_3b",
+          role: "assistant",
+          sender: peerMember,
+          senderName: "Muse 2",
+          content: "成员 B 部分正文",
+          createdAtMs: 1_700_000_000_122,
+          status: "stopped",
+          targets: [member, peerMember],
+          error: GroupSession.unconfirmedStopMessageError,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      let multiNoticePartial = GroupSession.applyStopReceipt(
+        clickedReceipt,
+        requestedMode: .currentTurn,
+        groupId: "g_stop_sem",
+        messageId: "m_round_multi_3a",
+        expectedRunGen: 4,
+        currentRunGen: 4,
+        expectedMsgGen: 0,
+        generations: ["m_round_multi_3a": 0, "m_round_multi_3b": 0],
+        expectedSource: src1,
+        currentSource: src1,
+        in: &chats
+      )
+      try check(multiNoticePartial == "已停止本地采集；部分旁聊已尝试远端停止，其余远端状态仍待确认")
+      let multiNoticeAll = GroupSession.applyStopReceipt(
+        clickedReceipt,
+        requestedMode: .currentTurn,
+        groupId: "g_stop_sem",
+        messageId: "m_round_multi_3b",
+        expectedRunGen: 4,
+        currentRunGen: 4,
+        expectedMsgGen: 0,
+        generations: ["m_round_multi_3a": 0, "m_round_multi_3b": 0],
+        expectedSource: src1,
+        currentSource: src1,
+        in: &chats
+      )
+      try check(multiNoticeAll == "已停止本地采集；2/2 个旁聊已尝试远端停止，服务端是否中断仍待刷新确认")
     }
 
     test("Review #6570844391 Item 1: LiveSiteEvidenceBook.strictInt & ingestPageMessage accept NSNumber 0/1/2 and reject CFBoolean true/false, decimals, strings, and null") {
@@ -3425,6 +3552,46 @@ enum GroupSessionTests {
       _ = session.revoke(.configuration)
       let doc1 = UUID()
       let src1 = session.source(view: view, document: doc1)
+
+      // Submitting under topicEpoch=1 to topicEpoch=0's `side_ns_0` MUST be rejected by cross-topic conflict protection:
+      let crossTopicSub0 = book.ingestPageMessage(
+        [
+          "kind": "submission_verified",
+          "accountId": "acc_nsnum",
+          "groupId": "g_nsnum",
+          "topicEpoch": NSNumber(value: 1),
+          "sessionGen": NSNumber(value: 1),
+          "attemptSeq": NSNumber(value: 2),
+          "documentBinding": doc1.uuidString,
+          "jobId": "job_ns_cross_topic_conflict",
+          "formalThreadId": "side_ns_0",
+          "userId": "u_ns_conflict"
+        ],
+        accountId: "acc_nsnum",
+        currentGeneration: 1,
+        verifiedSource: src1,
+        expectedDocumentBinding: doc1.uuidString
+      )
+      try check(!crossTopicSub0)
+      let conflictOp = GroupSession.SubmitOperationKey(
+        accountId: "acc_nsnum",
+        groupId: "g_nsnum",
+        topicEpoch: 1,
+        sessionGen: 1,
+        jobId: "job_ns_cross_topic_conflict",
+        attemptSeq: 2
+      )
+      try check(
+        book.provider.submissionEvidence(
+          GroupSession.SubmissionEvidenceQuery(
+            operation: conflictOp,
+            expectedFormalThreadId: "side_ns_0",
+            expectedCreateActionId: nil
+          )
+        ) == .mismatch
+      )
+
+      // Independent job with the same bridged numeric values (1, 1, 2) targeting topic 1's own `side_ns_1` MUST succeed:
       let okSub1 = book.ingestPageMessage(
         [
           "kind": "submission_verified",
@@ -3435,7 +3602,7 @@ enum GroupSessionTests {
           "attemptSeq": NSNumber(value: 2),
           "documentBinding": doc1.uuidString,
           "jobId": "job_ns_1",
-          "formalThreadId": "side_ns_0",
+          "formalThreadId": "side_ns_1",
           "userId": "u_ns_1"
         ],
         accountId: "acc_nsnum",
@@ -3444,6 +3611,25 @@ enum GroupSessionTests {
         expectedDocumentBinding: doc1.uuidString
       )
       try check(okSub1)
+      let validOp = GroupSession.SubmitOperationKey(
+        accountId: "acc_nsnum",
+        groupId: "g_nsnum",
+        topicEpoch: 1,
+        sessionGen: 1,
+        jobId: "job_ns_1",
+        attemptSeq: 2
+      )
+      if case .verified(let vSub) = book.provider.submissionEvidence(
+        GroupSession.SubmissionEvidenceQuery(
+          operation: validOp,
+          expectedFormalThreadId: "side_ns_1",
+          expectedCreateActionId: nil
+        )
+      ) {
+        try check(vSub.formalThreadId == "side_ns_1" && vSub.userId == "u_ns_1")
+      } else {
+        try check(false)
+      }
     }
 
     print("GroupSession: \(total - failed)/\(total) passed")
