@@ -698,6 +698,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private var coldObservers: [String: GroupSessionObserver] = [:]
   private var coldRecoveryQueue = GroupSession.RecoveryQueue()
   private var coldRecoveryWaitTask: Task<Void, Never>?
+  private struct PendingInFlightStopIntent {
+    let accountId: String
+    let entry: WarmMuseView
+    let groupId: String
+    let messageId: String
+    let expectedJobId: String
+    let expectedAttemptSeq: Int
+    let expectedTopicEpoch: Int
+    let expectedAccountGen: Int
+    let expectedRunGen: Int
+    let expectedMsgGen: Int
+    let expectedSource: GroupSession.Source
+    let expectedRequestId: String?
+    let allowFirstFrameRequestMint: Bool
+    let requestedMode: GroupSession.StopMode
+    let observeReceipt: Bool
+  }
+
   // PoC: per-message group job identity so skip/reroute/stop revoke only the
   // corresponding job and verify view/session/route before clicking stop.
   private struct GroupJobInfo {
@@ -710,6 +728,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     let sessionGen: Int
     let msgGen: Int
     var lastFrameLedgerConfirmed: Bool = false
+    var pollFrameInFlight: Bool = false
+    var pendingStopIntent: PendingInFlightStopIntent? = nil
   }
   private var activeGroupJobByMsg: [String: GroupJobInfo] = [:]
   private var pendingTurnLedger = GroupSession.PendingTurnLedger()
@@ -721,6 +741,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   var groupCreatePollIntervalNs: UInt64 = 350_000_000
   var persistThreadLedgerOverrideForTesting: ((GroupThreadLedgerSnapshot) -> Bool)?
   var pocStopModeOverrideForTesting: GroupSession.StopMode?
+  var pollFrameTimeoutOverrideNsForTesting: UInt64?
+  var onPollFrameDispatchedForTesting: ((String) -> Void)?
   private var observedMainChatThreadIds: [String: Set<String>] = [:]
   private var externalAgentGenerations: [String: Int] = [:]
   private var groupMemberEpochs: [String: Int] = [:]
@@ -899,8 +921,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   var currentNoticeForTesting: String? { notice }
+  var storeFileUrlForTesting: URL { storeUrl }
 
   func bumpMessageTurnGenForTesting(messageId: String) -> Int {
+    if let op = activeSubmitOperationForTesting(messageId: messageId) {
+      pendingTurnLedger.invalidateTargetedStopRequest(forOperation: op, permanent: true)
+    }
     messageTurnGen[messageId, default: 0] += 1
     return messageTurnGen[messageId] ?? 0
   }
@@ -5383,6 +5409,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   // A UI association is diagnostic only by default. Never log page content, identifiers,
   // or raw JavaScript errors, and never authorize experimental stop actions outside explicit stopGroupGeneration.
+  @MainActor
+  private final class PollEvalContinuationBox {
+    private var continuation: CheckedContinuation<(raw: String?, timedOut: Bool), Never>?
+
+    init(_ continuation: CheckedContinuation<(raw: String?, timedOut: Bool), Never>) {
+      self.continuation = continuation
+    }
+
+    func finish(raw: String?, timedOut: Bool) {
+      guard let cont = continuation else { return }
+      continuation = nil
+      cont.resume(returning: (raw, timedOut))
+    }
+  }
+
   private struct PendingStopEval {
     let accountId: String
     let entry: WarmMuseView
@@ -5402,6 +5443,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       for (_, t) in tasks { t.cancel() }
     }
     var pending: [PendingStopEval] = []
+    if POC_GROUP_WEBVIEW_ENABLED && !allowExperimentalStop {
+      for (mid, info) in Array(activeGroupJobByMsg) where info.groupId == groupId {
+        let op = GroupSession.SubmitOperationKey(
+          accountId: info.accountId,
+          groupId: info.groupId,
+          topicEpoch: info.topicEpoch,
+          sessionGen: info.sessionGen,
+          jobId: info.jobId,
+          attemptSeq: info.attemptSeq
+        )
+        pendingTurnLedger.invalidateTargetedStopRequest(forOperation: op, permanent: true)
+        if info.pendingStopIntent != nil {
+          activeGroupJobByMsg.removeValue(forKey: mid)
+        }
+      }
+    }
     if let g = store.groupChats.first(where: { $0.id == groupId }) {
       let activeMsgs = g.messages.filter {
         $0.role == "assistant" && ($0.status == "sending" || $0.status == "streaming") && $0.sender?.kind == "muse"
@@ -5418,6 +5475,52 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           for m in activeMsgs where m.sender?.id == accId {
             let source = sessionSource(accId, for: entry.webView)
             let effectiveMode: GroupSession.StopMode = source != nil ? requestedMode : .none
+            if allowExperimentalStop,
+               effectiveMode != .none,
+               let curSrc = source,
+               var info = activeGroupJobByMsg[m.id],
+               info.pollFrameInFlight,
+               info.accountId == accId,
+               info.groupId == groupId,
+               info.topicEpoch == pendingTurnLedger.topicEpoch(forGroup: groupId),
+               info.sessionGen == generation(accId),
+               groupPool[accId] === entry,
+               info.msgGen == (messageTurnGen[m.id] ?? 0) {
+              // Unified single-task poll-and-stop state transition:
+              // Current frame is actively being read; record one-time stop intent without prematurely
+              // invalidating the turn's stop request, and settle strictly upon this single in-flight poll return.
+              let stopOp = GroupSession.SubmitOperationKey(
+                accountId: accId,
+                groupId: info.groupId,
+                topicEpoch: info.topicEpoch,
+                sessionGen: info.sessionGen,
+                jobId: info.jobId,
+                attemptSeq: info.attemptSeq
+              )
+              let existingReqId = pendingTurnLedger.activeTargetedStopRequest(forOperation: stopOp)?.requestId
+              let allowFirstFrameMint = existingReqId == nil &&
+                pendingTurnLedger.canSettleFirstFrameTargetedStop(forOperation: stopOp)
+              let shouldObserve = diagEnabled || effectiveMode != .none
+              info.pendingStopIntent = PendingInFlightStopIntent(
+                accountId: accId,
+                entry: entry,
+                groupId: groupId,
+                messageId: m.id,
+                expectedJobId: info.jobId,
+                expectedAttemptSeq: info.attemptSeq,
+                expectedTopicEpoch: info.topicEpoch,
+                expectedAccountGen: info.sessionGen,
+                expectedRunGen: run,
+                expectedMsgGen: info.msgGen,
+                expectedSource: curSrc,
+                expectedRequestId: existingReqId,
+                allowFirstFrameRequestMint: allowFirstFrameMint,
+                requestedMode: effectiveMode,
+                observeReceipt: shouldObserve
+              )
+              activeGroupJobByMsg[m.id] = info
+              continue
+            }
             if let stopJs = targetedGroupStopJs(
               groupId: groupId,
               messageId: m.id,
@@ -5462,6 +5565,234 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
     }
     return pending
+  }
+
+  private func settleInFlightStopIntent(
+    intent: PendingInFlightStopIntent,
+    pollObj: [String: Any]?,
+    pollTimedOut: Bool,
+    turnSlot: GroupSession.PendingTurnLedger.SlotKey,
+    currentSubmitOp: GroupSession.SubmitOperationKey,
+    boundFormalTid: String?,
+    boundThreadUrl: String?,
+    expectedSendPath: String,
+    stopBaselineIds: [String],
+    pollSubEvidence: GroupSession.SubmissionEvidence,
+    adapter: SiteAdapterConfig,
+    savePromotedBinding: ((String) -> Void)? = nil
+  ) {
+    defer {
+      pendingTurnLedger.invalidateTargetedStopRequest(forOperation: currentSubmitOp, permanent: true)
+    }
+    let diag = pollObj?["diag"] as? [String: Any]
+    if (diag?["authInvalid"] as? Bool) == true {
+      invalidateAccountSession(intent.accountId, change: .expiry)
+      return
+    }
+    let curGen = generation(intent.accountId)
+    let requestContinuityOk: Bool = {
+      if let expId = intent.expectedRequestId, !expId.isEmpty {
+        return pendingTurnLedger.activeTargetedStopRequest(forOperation: currentSubmitOp)?.requestId == expId
+      }
+      return intent.allowFirstFrameRequestMint &&
+        pendingTurnLedger.canSettleFirstFrameTargetedStop(forOperation: currentSubmitOp)
+    }()
+    guard intent.requestedMode != .none,
+          intent.expectedJobId == currentSubmitOp.jobId,
+          intent.expectedAttemptSeq == currentSubmitOp.attemptSeq,
+          intent.expectedTopicEpoch == turnSlot.topicEpoch,
+          pendingTurnLedger.topicEpoch(forGroup: intent.groupId) == intent.expectedTopicEpoch,
+          groupRunGen[intent.groupId] == intent.expectedRunGen,
+          (messageTurnGen[intent.messageId] ?? 0) == intent.expectedMsgGen,
+          curGen == intent.expectedAccountGen,
+          curGen == currentSubmitOp.sessionGen,
+          groupPool[intent.accountId] === intent.entry,
+          let curSrc = sessionSource(intent.accountId, for: intent.entry.webView),
+          curSrc == intent.expectedSource,
+          let g = store.groupChats.first(where: { $0.id == intent.groupId }),
+          let mIdx = g.messages.firstIndex(where: { $0.id == intent.messageId }),
+          g.messages[mIdx].status == "stopped",
+          !g.messages[(mIdx + 1)...].contains(where: { $0.role == "assistant" && $0.sender?.id == intent.accountId }),
+          requestContinuityOk else {
+      return
+    }
+    guard !pollTimedOut else {
+      return
+    }
+
+    var resolvedExpectedPath = expectedSendPath
+    let consumedSnapshot: GroupSession.TargetedStopSnapshot? = {
+      guard let pObj = pollObj,
+            (pObj["jobMissing"] as? Bool) != true else {
+        return nil
+      }
+      let state = (pObj["state"] as? String) ?? "streaming"
+      guard state == "streaming" else {
+        return nil
+      }
+      let stopEpisodeInvalidatedOnPage = (diag?["stopEpisodeInvalidated"] as? Bool) == true
+      let composerStopEligibleOnPage = (diag?["composerStopEligible"] as? Bool) == true
+      guard !stopEpisodeInvalidatedOnPage,
+            (diag?["tailVerifyFailed"] as? Bool) != true,
+            (diag?["tailMissingInDom"] as? Bool) != true,
+            (diag?["urlMatch"] as? Bool) != false else {
+        return nil
+      }
+      guard case .verified = pollSubEvidence else {
+        return nil
+      }
+      let pinnedId = ((diag?["pinnedRowId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !pinnedId.isEmpty else {
+        return nil
+      }
+      let firstAssistantId = diag?["firstAssistantId"] as? String
+      let tailId = (diag?["tailRowId"] as? String) ?? pinnedId
+      let tailRole = (diag?["tailRowRole"] as? String) ?? "user"
+      let turnAssistantIds = diag?["turnAssistantIds"] as? [String]
+      let jsLocationHref = diag?["locationHref"] as? String
+      let jsThreadIdRaw = diag?["jsThreadId"] as? String
+      let jsThreadId = (jsThreadIdRaw?.isEmpty == false) ? jsThreadIdRaw : nil
+      let wvUrlStr = intent.entry.webView.url?.absoluteString ?? ""
+
+      let resolvedFormalTid: String
+      if let existingTid = boundFormalTid, !existingTid.isEmpty {
+        let boundIdNow = boundThreadUrl.flatMap { GroupThreadHelper.threadIdFromUrl($0) }
+        let managerMismatch = GroupThreadHelper.boundThreadUrlMismatch(currentUrl: wvUrlStr, boundThreadUrl: boundThreadUrl)
+        let managerMatch = boundThreadUrl != nil && !managerMismatch
+        let anchorConfirmed = (diag?["anchorConfirmed"] as? Bool) ?? false
+        let diffFormal = boundIdNow != nil && jsThreadId != nil && boundIdNow != jsThreadId
+        let mismatchBlocked = GroupThreadHelper.urlMismatchBlocked(
+          managerUrlMismatch: managerMismatch,
+          managerUrlMatch: managerMatch,
+          jsUrlMismatch: (diag?["jsUrlMismatch"] as? Bool) ?? false,
+          jsUrlMatch: (diag?["urlMatch"] as? Bool) == true,
+          anchorTrusted: anchorConfirmed && !diffFormal,
+          boundThreadId: boundIdNow,
+          currentThreadId: jsThreadId,
+          staleBoundRecovery: false
+        )
+        guard !mismatchBlocked else {
+          return nil
+        }
+        let accepted = pendingTurnLedger.notePollConfirmed(
+          slot: turnSlot,
+          formalThreadId: existingTid,
+          operation: currentSubmitOp,
+          currentSource: curSrc,
+          currentAccountGen: curGen,
+          pinnedUserId: pinnedId,
+          firstAssistantId: firstAssistantId,
+          tailRowId: tailId,
+          tailRowRole: tailRole,
+          turnAssistantIds: turnAssistantIds,
+          evidenceProvider: siteEvidenceProvider,
+          persist: persistThreadLedger
+        )
+        guard accepted else {
+          return nil
+        }
+        resolvedFormalTid = existingTid
+      } else if let newFormalTid = jsThreadId, !newFormalTid.isEmpty {
+        let mainIds = knownMainChatThreadIds(for: intent.accountId)
+        let claimed = pendingTurnLedger.claimFormalThreadFromPlaceholder(
+          slot: turnSlot,
+          jobId: currentSubmitOp.jobId,
+          formalThreadId: newFormalTid,
+          currentSource: curSrc,
+          currentAccountGen: curGen,
+          mainChatThreadIds: mainIds,
+          pinnedUserId: pinnedId,
+          firstAssistantId: firstAssistantId,
+          tailRowId: tailId,
+          tailRowRole: tailRole,
+          turnAssistantIds: turnAssistantIds,
+          evidenceProvider: siteEvidenceProvider,
+          persist: persistThreadLedger
+        )
+        guard claimed else {
+          return nil
+        }
+        let capturedUrl = GroupThreadHelper.captureThreadUrl(
+          wvUrl: wvUrlStr,
+          jsLocationHref: jsLocationHref,
+          anchored: true,
+          patterns: adapter.threadUrlPatterns
+        ) ?? "https://muse.ai/thread/\(newFormalTid)"
+        resolvedExpectedPath = URL(string: capturedUrl)?.path ?? "/thread/\(newFormalTid)"
+        savePromotedBinding?(capturedUrl)
+        resolvedFormalTid = newFormalTid
+      } else {
+        return nil
+      }
+
+      guard let refreshed = pendingTurnLedger.refreshTargetedStopRequest(
+        slot: turnSlot,
+        formalThreadId: resolvedFormalTid,
+        operation: currentSubmitOp,
+        currentSource: curSrc,
+        currentAccountGen: curGen,
+        baselineIds: stopBaselineIds,
+        composerStopEligibleOnPage: composerStopEligibleOnPage,
+        evidenceProvider: siteEvidenceProvider
+      ) else {
+        return nil
+      }
+      if let expId = intent.expectedRequestId, !expId.isEmpty, refreshed.requestId != expId {
+        return nil
+      }
+      guard pendingTurnLedger.canExecuteTargetedStop(
+        slot: turnSlot,
+        formalThreadId: resolvedFormalTid,
+        operation: currentSubmitOp,
+        currentSource: curSrc,
+        currentAccountGen: curGen,
+        evidenceProvider: siteEvidenceProvider
+      ) else {
+        return nil
+      }
+      guard let consumed = pendingTurnLedger.consumeTargetedStopRequest(
+        slot: turnSlot,
+        formalThreadId: resolvedFormalTid,
+        operation: currentSubmitOp,
+        currentSource: curSrc,
+        currentAccountGen: curGen,
+        evidenceProvider: siteEvidenceProvider
+      ) else {
+        return nil
+      }
+      if let expId = intent.expectedRequestId, !expId.isEmpty, consumed.requestId != expId {
+        return nil
+      }
+      return consumed
+    }()
+
+    let stopAuth = GroupSession.TargetedStopAuthorization(
+      authorized: consumedSnapshot != nil,
+      snapshot: consumedSnapshot
+    )
+    let stopJs = MuseScripts.buildStopGroupWebViewJs(
+      adapter: adapter,
+      cancelPendingGroupJobs: true,
+      cancelJobIds: [currentSubmitOp.jobId],
+      expectedPath: resolvedExpectedPath,
+      sessionGen: currentSubmitOp.sessionGen,
+      clickStopButton: false,
+      experimentalAction: intent.requestedMode.rawValue,
+      stopAuthorization: stopAuth
+    )
+    dispatchPendingStopEvals([
+      PendingStopEval(
+        accountId: intent.accountId,
+        entry: intent.entry,
+        messageId: intent.messageId,
+        stopJs: stopJs,
+        requestedMode: intent.requestedMode,
+        observeReceipt: intent.observeReceipt,
+        expectedRunGen: intent.expectedRunGen,
+        expectedMsgGen: intent.expectedMsgGen,
+        expectedSource: curSrc
+      )
+    ], groupId: intent.groupId)
   }
 
   private func dispatchPendingStopEvals(_ evals: [PendingStopEval], groupId: String) {
@@ -5523,6 +5854,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   }
 
   private func stopGroupGeneration(groupId: String) -> ManagerSnapshot {
+    if POC_GROUP_WEBVIEW_ENABLED,
+       let g = store.groupChats.first(where: { $0.id == groupId }) {
+      let hasActiveOrQueuedRow = g.messages.contains {
+        $0.role == "assistant" && ($0.status == "queued" || $0.status == "sending" || $0.status == "streaming")
+      }
+      let hasLiveTasks = !(activeGroupTasks[groupId]?.isEmpty ?? true)
+      let hasUnstoppedInFlightJobs = activeGroupJobByMsg.values.contains {
+        $0.groupId == groupId && $0.pendingStopIntent == nil
+      }
+      let lastAssistantStopped = g.messages.last(where: { $0.role == "assistant" })?.status == "stopped"
+      if lastAssistantStopped && !hasActiveOrQueuedRow && !hasLiveTasks && !hasUnstoppedInFlightJobs {
+        return makeSnapshot()
+      }
+    }
     let evals = prepareGroupCancellation(groupId: groupId, allowExperimentalStop: true)
     notice = GroupSession.beginStop(groupId: groupId, pocEnabled: POC_GROUP_WEBVIEW_ENABLED, in: &store.groupChats)
     let snap = persistAndEmit()
@@ -7708,6 +8053,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         if pocMuseMember {
           pendingTurnLedger.invalidateTargetedStopRequest(forOperation: currentSubmitOp, permanent: true)
         }
+        if let info = activeGroupJobByMsg[msgId], info.jobId == jobId {
+          activeGroupJobByMsg.removeValue(forKey: msgId)
+        }
       }
       groupContextSynced[syncKey] = fp
       updateMsg(groupId: groupId, msgId: msgId, status: "streaming", content: "", error: .some(nil), expectedMsgGen: expectedMsgGen)
@@ -7734,6 +8082,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         ) {
           _ = persistAndEmit()
         }
+      }
+
+      func evalPollJsonObj(_ js: String) async -> (parsed: [String: Any]?, timedOut: Bool) {
+        let sourceAtDispatch = sessionSource(member.key.id, for: entry.webView)
+        guard !pocMuseMember || sourceAtDispatch != nil else {
+          return (nil, false)
+        }
+        let timeoutNs = pollFrameTimeoutOverrideNsForTesting ?? 2_000_000_000
+        let outcome: (raw: String?, timedOut: Bool) = await withCheckedContinuation { cont in
+          let box = PollEvalContinuationBox(cont)
+          let timeoutTask = Task { @MainActor in
+            do {
+              try await Task.sleep(nanoseconds: timeoutNs)
+              box.finish(raw: nil, timedOut: true)
+            } catch {}
+          }
+          entry.webView.evaluateJavaScript(js) { value, _ in
+            timeoutTask.cancel()
+            box.finish(raw: value as? String, timedOut: false)
+          }
+          self.onPollFrameDispatchedForTesting?(msgId)
+        }
+        if outcome.timedOut {
+          return (nil, true)
+        }
+        guard let raw = outcome.raw,
+              !pocMuseMember || sourceAtDispatch == sessionSource(member.key.id, for: entry.webView),
+              let parsed = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
+          return (nil, false)
+        }
+        return (parsed, false)
       }
 
       func tryRecoverJobAfterReload() async -> String {
@@ -7836,14 +8215,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         }
 
         if pocMuseMember {
-          if var info = activeGroupJobByMsg[msgId], info.jobId == jobId {
-            info.lastFrameLedgerConfirmed = false
-            activeGroupJobByMsg[msgId] = info
-          }
           // Verify session validity & bound source before any page-side script evaluation.
           guard let prePollSrc = sessionSource(member.key.id, for: entry.webView),
                 prePollSrc.generation == sessionGenAtStart,
                 generation(member.key.id) == sessionGenAtStart else {
+            if var info = activeGroupJobByMsg[msgId], info.jobId == jobId {
+              info.lastFrameLedgerConfirmed = false
+              info.pollFrameInFlight = false
+              activeGroupJobByMsg[msgId] = info
+            }
             _ = abortIfCancelledOrDisqualified(flushStoppedSampleIfNeeded)
             return nil
           }
@@ -7861,6 +8241,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             updateMsg(groupId: groupId, msgId: msgId, status: "error", content: lastRealText, error: .some("站点提交凭据与当前操作不匹配（PoC），保留未决并停止采集以免串写或误停"), persist: true, expectedMsgGen: expectedMsgGen)
             return nil
           case .unknown:
+            if var info = activeGroupJobByMsg[msgId], info.jobId == jobId {
+              info.lastFrameLedgerConfirmed = false
+              info.pollFrameInFlight = false
+              activeGroupJobByMsg[msgId] = info
+            }
             let livenessJs = MuseScripts.buildGroupUnknownEvidenceCheckJs(jobId: jobId, sessionGen: sessionGenAtStart)
             let liveness = await evalJsonObj(livenessJs)
             if abortIfCancelledOrDisqualified(flushStoppedSampleIfNeeded) { return nil }
@@ -7884,6 +8269,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         }
 
         if awaitingReloadRecovery {
+          if pocMuseMember, var info = activeGroupJobByMsg[msgId], info.jobId == jobId {
+            info.lastFrameLedgerConfirmed = false
+            info.pollFrameInFlight = false
+            activeGroupJobByMsg[msgId] = info
+          }
           let recSt = await tryRecoverJobAfterReload()
           if abortIfCancelledOrDisqualified(flushStoppedSampleIfNeeded) { return nil }
           if recSt == "recovered" {
@@ -7913,6 +8303,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           return ""
         }()
         if pocMuseMember && pollVerifiedUid.isEmpty {
+          if var info = activeGroupJobByMsg[msgId], info.jobId == jobId {
+            info.lastFrameLedgerConfirmed = false
+            info.pollFrameInFlight = false
+            activeGroupJobByMsg[msgId] = info
+          }
           continue
         }
 
@@ -7924,7 +8319,48 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
           expectedNewThread: expectedNewThread,
           verifiedUserId: pollVerifiedUid
         )
-        guard var pObj = await evalJsonObj(pollJs) else { continue }
+        if pocMuseMember {
+          if var info = activeGroupJobByMsg[msgId], info.jobId == jobId {
+            info.lastFrameLedgerConfirmed = false
+            info.pollFrameInFlight = true
+            activeGroupJobByMsg[msgId] = info
+          }
+        }
+        let (pollResOpt, pollTimedOut) = await evalPollJsonObj(pollJs)
+        if pocMuseMember,
+           let currentInfo = activeGroupJobByMsg[msgId],
+           currentInfo.jobId == jobId,
+           let intent = currentInfo.pendingStopIntent {
+          activeGroupJobByMsg.removeValue(forKey: msgId)
+          flushStoppedSampleIfNeeded()
+          settleInFlightStopIntent(
+            intent: intent,
+            pollObj: pollResOpt,
+            pollTimedOut: pollTimedOut,
+            turnSlot: turnSlot,
+            currentSubmitOp: currentSubmitOp,
+            boundFormalTid: boundFormalTid,
+            boundThreadUrl: boundThreadUrl,
+            expectedSendPath: expectedSendPath,
+            stopBaselineIds: stopBaselineIds,
+            pollSubEvidence: pollSubEvidence,
+            adapter: adapter,
+            savePromotedBinding: saveThreadBinding
+          )
+          return nil
+        }
+        if pocMuseMember {
+          if var info = activeGroupJobByMsg[msgId], info.jobId == jobId {
+            info.pollFrameInFlight = false
+            activeGroupJobByMsg[msgId] = info
+          }
+        }
+        guard var pObj = pollResOpt else {
+          if abortIfCancelledOrDisqualified(flushStoppedSampleIfNeeded) {
+            return nil
+          }
+          continue
+        }
         if abortIfCancelledOrDisqualified(flushStoppedSampleIfNeeded) {
           return nil
         }

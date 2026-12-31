@@ -482,6 +482,10 @@ assert(
 );
 
 const macGroupSessionTests = read("macos/Tests/GroupSessionTests.swift");
+const probeBody = macScriptsGuard.slice(
+  macScriptsGuard.indexOf("static func buildGroupThreadProbeJs("),
+  macScriptsGuard.indexOf("static func buildGroupUnknownEvidenceCheckJs(")
+);
 function hasEnumComparisonAfterCall(src, fnName) {
   let idx = 0;
   while ((idx = src.indexOf(`${fnName}(`, idx)) !== -1) {
@@ -501,9 +505,15 @@ function hasEnumComparisonAfterCall(src, fnName) {
 assert(
   macApp.includes("var currentNoticeForTesting: String? { notice }") &&
     !macApp.includes("var currentNoticeForTesting: String {") &&
-    !macGroupSessionTests.includes("book.recordVerifiedSubmission(") &&
+    macGroupSession.includes("CFGetTypeID(n) == CFBooleanGetTypeID()") &&
+    probeBody.includes("el.getAttribute('data-message-role') || el.getAttribute('data-message-author-role')") &&
+    macApp.includes("struct PendingInFlightStopIntent") &&
+    macApp.includes("func settleInFlightStopIntent(") &&
+    macApp.includes("hasUnstoppedInFlightJobs") &&
+    macGroupSessionTests.includes("let book = GroupSession.LiveSiteEvidenceBook()") &&
+    macGroupSessionTests.includes("verifiedSource: src1") &&
     !hasEnumComparisonAfterCall(macGroupSessionTests, "beginFormalSendAttempt"),
-  "macOS Swift targets preserve optional currentNoticeForTesting contract and Bool/MockSiteEvidenceBook type safety in GroupSessionTests"
+  "macOS Swift targets enforce CFBooleanGetTypeID strictInt, probe author-role parity, repeated-stop guard, unified in-flight poll/stop state machine, and LiveSiteEvidenceBook verifiedSource tests"
 );
 
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);

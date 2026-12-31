@@ -2905,7 +2905,7 @@ enum GroupSessionTests {
       let src1 = session.source(view: view, document: doc1)
       let src2 = session.source(view: view, document: doc2)
       var ledger = GroupSession.PendingTurnLedger()
-      let book = GroupSession.MockSiteEvidenceBook()
+      let book = GroupSession.LiveSiteEvidenceBook()
       let provider = book.provider
       let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc_stop", groupId: "g_stop", topicEpoch: 0)
 
@@ -2929,7 +2929,7 @@ enum GroupSessionTests {
         sendSource: src1,
         persist: { _ in true }
       ))
-      book.recordSubmission(operation: op1, formalThreadId: "side_stop", userId: "u_stop_1")
+      try check(book.recordVerifiedSubmission(operation: op1, formalThreadId: "side_stop", userId: "u_stop_1", verifiedSource: src1))
 
       // Frame 0: only u_stop_1 confirmed (no assistant row yet) -> request created with allowComposerStop == false:
       try check(ledger.notePollConfirmed(
@@ -3083,7 +3083,7 @@ enum GroupSessionTests {
         sendSource: src1,
         persist: { _ in true }
       ))
-      book.recordSubmission(operation: op2, formalThreadId: "side_stop", userId: "u_stop_2")
+      try check(book.recordVerifiedSubmission(operation: op2, formalThreadId: "side_stop", userId: "u_stop_2", verifiedSource: src1))
       try check(ledger.notePollConfirmed(
         slot: slot,
         formalThreadId: "side_stop",
@@ -3322,6 +3322,128 @@ enum GroupSessionTests {
       try check(chats[0].messages[1].status == "streaming")
       try check(chats[0].messages[1].content == "新一轮正在生成的回复")
       try check(chats[0].messages[1].error == nil)
+
+      // Also reject late receipt on an earlier stopped row when a newer assistant row for the same member already exists ("换轮"):
+      chats[0].messages[1].status = "stopped"
+      chats[0].messages[1].error = GroupSession.unconfirmedStopMessageError
+      chats[0].messages.append(
+        GroupChatMessage(
+          id: "m_round_2",
+          role: "assistant",
+          sender: member,
+          senderName: "Muse",
+          content: "",
+          createdAtMs: 1_700_000_000_099,
+          status: "queued",
+          targets: [member],
+          error: nil,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      try check(GroupSession.applyStopReceipt(
+        clickedReceipt,
+        requestedMode: .currentTurn,
+        groupId: "g_stop_sem",
+        messageId: "m_round_1",
+        expectedRunGen: 1,
+        currentRunGen: 1,
+        expectedMsgGen: 0,
+        generations: ["m_round_1": 0],
+        expectedSource: src1,
+        currentSource: src1,
+        in: &chats
+      ) == nil)
+      try check(chats[0].messages[1].error == GroupSession.unconfirmedStopMessageError)
+    }
+
+    test("Review #6570844391 Item 1: LiveSiteEvidenceBook.strictInt & ingestPageMessage accept NSNumber 0/1/2 and reject CFBoolean true/false, decimals, strings, and null") {
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt(NSNumber(value: 0)) == 0)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt(NSNumber(value: 1)) == 1)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt(NSNumber(value: 2)) == 2)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt(0) == 0)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt(1) == 1)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt(2) == 2)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt(NSNumber(value: true)) == nil)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt(NSNumber(value: false)) == nil)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt(true) == nil)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt(false) == nil)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt(NSNumber(value: 1.5)) == nil)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt("0") == nil)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt("1") == nil)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt(NSNull()) == nil)
+      try check(GroupSession.LiveSiteEvidenceBook.strictInt(nil) == nil)
+
+      var session = GroupSession()
+      let doc0 = UUID()
+      let src0 = session.source(view: view, document: doc0)
+      let book = GroupSession.LiveSiteEvidenceBook()
+
+      // Bridged NSNumber(0) and NSNumber(1) payloads (matching real WKScriptMessage bridge behavior):
+      let okCreate0 = book.ingestPageMessage(
+        [
+          "kind": "creation_verified",
+          "accountId": "acc_nsnum",
+          "groupId": "g_nsnum",
+          "topicEpoch": NSNumber(value: 0),
+          "sessionGen": NSNumber(value: 0),
+          "documentBinding": doc0.uuidString,
+          "createActionId": "act_ns_0",
+          "targetKind": "direct_formal",
+          "formalThreadId": "side_ns_0"
+        ],
+        accountId: "acc_nsnum",
+        currentGeneration: 0,
+        verifiedSource: src0,
+        expectedDocumentBinding: doc0.uuidString
+      )
+      try check(okCreate0)
+
+      // Boolean true/false bridged as NSNumber(value: true/false), fractional 1.5, string "0", and NSNull must all be rejected:
+      for badVal: Any in [NSNumber(value: true), NSNumber(value: false), NSNumber(value: 1.5), "0", NSNull()] {
+        let rejected = book.ingestPageMessage(
+          [
+            "kind": "creation_verified",
+            "accountId": "acc_nsnum",
+            "groupId": "g_nsnum",
+            "topicEpoch": badVal,
+            "sessionGen": NSNumber(value: 0),
+            "documentBinding": doc0.uuidString,
+            "createActionId": "act_bad",
+            "targetKind": "direct_formal",
+            "formalThreadId": "side_bad"
+          ],
+          accountId: "acc_nsnum",
+          currentGeneration: 0,
+          verifiedSource: src0,
+          expectedDocumentBinding: doc0.uuidString
+        )
+        try check(!rejected)
+      }
+
+      _ = session.revoke(.configuration)
+      let doc1 = UUID()
+      let src1 = session.source(view: view, document: doc1)
+      let okSub1 = book.ingestPageMessage(
+        [
+          "kind": "submission_verified",
+          "accountId": "acc_nsnum",
+          "groupId": "g_nsnum",
+          "topicEpoch": NSNumber(value: 1),
+          "sessionGen": NSNumber(value: 1),
+          "attemptSeq": NSNumber(value: 2),
+          "documentBinding": doc1.uuidString,
+          "jobId": "job_ns_1",
+          "formalThreadId": "side_ns_0",
+          "userId": "u_ns_1"
+        ],
+        accountId: "acc_nsnum",
+        currentGeneration: 1,
+        verifiedSource: src1,
+        expectedDocumentBinding: doc1.uuidString
+      )
+      try check(okSub1)
     }
 
     print("GroupSession: \(total - failed)/\(total) passed")

@@ -3420,7 +3420,7 @@ enum MuseScripts {
         let hasDuplicateMessageIds = false;
         for (const el of Array.from(strictSearchRoot.querySelectorAll('[data-message-id], [data-message-role]'))) {
           const id = (el.getAttribute('data-message-id') || '').trim();
-          const role = (el.getAttribute('data-message-role') || '').trim().toLowerCase();
+          const role = (el.getAttribute('data-message-role') || el.getAttribute('data-message-author-role') || '').trim().toLowerCase();
           if (id) {
             if (strictSeenIds.has(id)) hasDuplicateMessageIds = true;
             else strictSeenIds.add(id);
@@ -4443,7 +4443,7 @@ enum MuseScripts {
               jobRec.lastDomMutAt = Date.now();
               if (typeof jobRec.syncStopEpisode === 'function') jobRec.syncStopEpisode();
             });
-            obs.observe(getSearchRoot(), { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['aria-busy', 'aria-disabled', 'aria-label', 'title', 'disabled', 'hidden', 'style', 'class', 'data-state', 'data-message-id', 'data-message-role'] });
+            obs.observe(getSearchRoot(), { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['aria-busy', 'aria-disabled', 'aria-label', 'title', 'disabled', 'hidden', 'style', 'class', 'data-state', 'data-message-id', 'data-message-role', 'data-message-author-role'] });
             jobRec.observer = obs;
           }
         } catch (_) {}

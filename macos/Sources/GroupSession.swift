@@ -453,8 +453,8 @@ struct GroupSession {
 
     init() {}
 
-    private static func strictInt(_ raw: Any?) -> Int? {
-      if raw is Bool { return nil }
+    static func strictInt(_ raw: Any?) -> Int? {
+      if let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
       if let i = raw as? Int { return i }
       if let n = raw as? NSNumber {
         let d = n.doubleValue
@@ -1485,6 +1485,7 @@ struct GroupSession {
     private var initialSendSourcesByOperation: [SubmitOperationKey: Source] = [:]
     private var activeStopRequestsByOperation: [SubmitOperationKey: ActiveTargetedStopRequest] = [:]
     private var permanentlyInvalidatedStopOperations: Set<SubmitOperationKey> = []
+    private var everIssuedStopOperations: Set<SubmitOperationKey> = []
     private var consumedStopRequestIds: Set<String> = []
     private var nextStopRequestSeq: Int = 1
 
@@ -1815,6 +1816,7 @@ struct GroupSession {
         activeStopRequestsByOperation.removeValue(forKey: op)
       }
       permanentlyInvalidatedStopOperations = permanentlyInvalidatedStopOperations.filter { $0.accountId != accountId }
+      everIssuedStopOperations = everIssuedStopOperations.filter { $0.accountId != accountId }
       initialSendSourcesByOperation = initialSendSourcesByOperation.filter { $0.key.accountId != accountId }
     }
 
@@ -3773,6 +3775,7 @@ struct GroupSession {
         tailRowRole: confirmed.tailRole,
         allowComposerStop: allowComposer
       )
+      everIssuedStopOperations.insert(operation)
       activeStopRequestsByOperation[operation] = ActiveTargetedStopRequest(
         requestId: requestId,
         slot: slot,
@@ -3791,6 +3794,12 @@ struct GroupSession {
         return nil
       }
       return req.snapshot
+    }
+
+    func canSettleFirstFrameTargetedStop(forOperation operation: SubmitOperationKey) -> Bool {
+      !permanentlyInvalidatedStopOperations.contains(operation) &&
+        !everIssuedStopOperations.contains(operation) &&
+        activeStopRequestsByOperation[operation] == nil
     }
 
     /// Invalidates the active one-time targeted stop request for `operation`.
@@ -3968,6 +3977,10 @@ struct GroupSession {
           let gIdx = chats.firstIndex(where: { $0.id == groupId }),
           let mIdx = chats[gIdx].messages.firstIndex(where: { $0.id == messageId }),
           chats[gIdx].messages[mIdx].status == "stopped" else {
+      return nil
+    }
+    if let rowSender = chats[gIdx].messages[mIdx].sender,
+       chats[gIdx].messages[(mIdx + 1)...].contains(where: { $0.role == "assistant" && $0.sender == rowSender }) {
       return nil
     }
     let aborted = receipt.abortedStreams ?? 0

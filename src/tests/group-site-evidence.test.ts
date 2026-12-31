@@ -633,4 +633,115 @@ describe("Official-site protocol evidence correlation (groupSiteEvidenceInitJs)"
     assert.equal(env.bridgeMessages[2].kind, "submission_mismatch");
     assert.equal(env.bridgeMessages[2].jobId, "job_turn_C");
   });
+
+  it("8. buildGroupThreadProbeJs reads data-message-role || data-message-author-role in poll order while preserving duplicate-ID and unknown-role detection", () => {
+    const probeMatch = swiftSource.match(
+      /static func buildGroupThreadProbeJs\(adapter:\s*SiteAdapterConfig\)\s*->\s*String\s*\{[\s\S]*?return\s*#"""([\s\S]*?)"""#/
+    );
+    assert.ok(probeMatch, "buildGroupThreadProbeJs present in MuseScripts.swift");
+    const probeTemplate = probeMatch[1];
+
+    function runProbeOnRows(rawRows: Array<{ id: string; roleAttr?: string; authorRoleAttr?: string }>) {
+      const makeRowNode = (spec: { id: string; roleAttr?: string; authorRoleAttr?: string }) => ({
+        isConnected: true,
+        nodeType: 1,
+        parentElement: null,
+        getBoundingClientRect: () => ({ width: 640, height: 48, top: 0, bottom: 48, left: 0, right: 640 }),
+        getAttribute(name: string) {
+          if (name === "data-message-id") return spec.id;
+          if (name === "data-message-role") return spec.roleAttr ?? null;
+          if (name === "data-message-author-role") return spec.authorRoleAttr ?? null;
+          return null;
+        },
+        closest: () => null,
+      });
+      const rowEls = rawRows.map(makeRowNode);
+      const composerEl = {
+        tagName: "TEXTAREA",
+        isConnected: true,
+        nodeType: 1,
+        disabled: false,
+        readOnly: false,
+        value: "",
+        parentElement: null,
+        getBoundingClientRect: () => ({ width: 640, height: 44, top: 500, bottom: 544, left: 0, right: 640 }),
+        getAttribute: () => "",
+        contains: () => false,
+      };
+      const feedRoot = {
+        isConnected: true,
+        nodeType: 1,
+        innerText: "",
+        getBoundingClientRect: () => ({ width: 800, height: 600, top: 0, bottom: 600, left: 0, right: 800 }),
+        querySelector(sel: string) {
+          if (sel.includes("message-list")) return feedRoot;
+          return null;
+        },
+        querySelectorAll(sel: string) {
+          if (sel === "[data-message-id], [data-message-role]") return rowEls;
+          if (sel.includes("textarea")) return [composerEl];
+          return [];
+        },
+      };
+      const doc = {
+        title: "Muse Side Chat",
+        body: feedRoot,
+        documentElement: { clientHeight: 800 },
+        querySelector(sel: string) {
+          if (sel.includes("main")) return feedRoot;
+          return null;
+        },
+        querySelectorAll(sel: string) {
+          if (sel.includes("textarea")) return [composerEl];
+          if (sel.includes("data-message-author-role")) return rowEls;
+          return [];
+        },
+        createTreeWalker: () => ({ nextNode: () => null }),
+      };
+      const ctx = vm.createContext({
+        window: { innerHeight: 800, innerWidth: 1000 },
+        document: doc,
+        location: { href: "https://muse.ai/thread/side_3c", pathname: "/thread/side_3c", search: "", hash: "" },
+        NodeFilter: { SHOW_TEXT: 4 },
+        getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+        Set,
+        Array,
+        String,
+        Boolean,
+        Number,
+        Math,
+        JSON,
+      });
+      const js = probeTemplate.replace("__PAYLOAD__", JSON.stringify({ adapter: {} }));
+      const rawJson = vm.runInContext(js, ctx);
+      return JSON.parse(String(rawJson));
+    }
+
+    const resAuthorRole = runProbeOnRows([
+      { id: "u_1", authorRoleAttr: "user" },
+      { id: "a_1", authorRoleAttr: "assistant" },
+    ]);
+    assert.equal(resAuthorRole.ok, true);
+    assert.equal(resAuthorRole.hasDuplicateMessageIds, false);
+    assert.deepEqual(resAuthorRole.messageIds, ["u_1", "a_1"]);
+    assert.deepEqual(resAuthorRole.messageRows, [
+      { id: "u_1", role: "user" },
+      { id: "a_1", role: "assistant" },
+    ]);
+
+    // Precedence + duplicate-ID + missing/unknown role preservation:
+    const resMixed = runProbeOnRows([
+      { id: "u_dup", roleAttr: "user", authorRoleAttr: "assistant" },
+      { id: "u_dup", authorRoleAttr: "system" },
+      { id: "no_role_row" },
+    ]);
+    assert.equal(resMixed.ok, true);
+    assert.equal(resMixed.hasDuplicateMessageIds, true);
+    assert.deepEqual(resMixed.messageRows, [
+      { id: "u_dup", role: "user" },
+      { id: "u_dup", role: "system" },
+      { id: "no_role_row", role: "" },
+    ]);
+  });
 });
+

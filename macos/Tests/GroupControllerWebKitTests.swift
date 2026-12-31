@@ -1208,6 +1208,10 @@ struct GroupControllerWebKitTests {
     )
     hostWindow.contentView?.addSubview(stopDedicatedView.webView)
 
+    let stopBridge = OfflineEventBridge()
+    stopDedicatedView.webView.configuration.userContentController.add(stopBridge, name: "offlineEvent")
+    defer { stopDedicatedView.webView.configuration.userContentController.removeScriptMessageHandler(forName: "offlineEvent") }
+
     stopController.configureOfflineTestEnvironment(
       account: account,
       group: stopGroup,
@@ -1250,6 +1254,18 @@ struct GroupControllerWebKitTests {
           const origNow = Date.now.bind(Date);
           Date.now = () => origNow() + clockOffsetMs;
           window.__testAdvanceClock = (ms) => { clockOffsetMs += Number(ms || 0); };
+
+          const origQsa = Document.prototype.querySelectorAll;
+          window.__testBusyDelayNextQueryMs = 0;
+          Document.prototype.querySelectorAll = function(...args) {
+            if (window.__testBusyDelayNextQueryMs > 0) {
+              const delayMs = Number(window.__testBusyDelayNextQueryMs || 0);
+              window.__testBusyDelayNextQueryMs = 0;
+              const deadline = origNow() + delayMs;
+              while (origNow() < deadline) {}
+            }
+            return origQsa.apply(this, args);
+          };
 
           const feed = document.getElementById('feed');
           const form = document.getElementById('composer-form');
@@ -1470,10 +1486,95 @@ struct GroupControllerWebKitTests {
       preconditionFailure("Timed out waiting for message \(msgId) error containing '\(substring)'; current=\(String(describing: cur))")
     }
 
+    // 4.0: Real `WKScriptMessage` numeric vs CFBoolean bridging regression (Review #6570844391 Item 1 & Note):
+    var wkScriptSamples: [String: Any]? = nil
+    stopBridge.onEvent = { payload in
+      if (payload["type"] as? String) == "wk_strict_int_samples" {
+        wkScriptSamples = payload
+      }
+    }
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+      window.webkit.messageHandlers.offlineEvent.postMessage({
+        type: 'wk_strict_int_samples',
+        zero: 0,
+        one: 1,
+        two: 2,
+        boolTrue: true,
+        boolFalse: false,
+        frac: 1.5,
+        strOne: '1',
+        nullVal: null
+      });
+      true
+    """)
+    for _ in 0..<100 {
+      if wkScriptSamples != nil { break }
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    guard let wkSamples = wkScriptSamples else {
+      preconditionFailure("Did not receive real WKScriptMessage numeric sample payload")
+    }
+    precondition(
+      GroupSession.LiveSiteEvidenceBook.strictInt(wkSamples["zero"]) == 0 &&
+        GroupSession.LiveSiteEvidenceBook.strictInt(wkSamples["one"]) == 1 &&
+        GroupSession.LiveSiteEvidenceBook.strictInt(wkSamples["two"]) == 2 &&
+        GroupSession.LiveSiteEvidenceBook.strictInt(wkSamples["boolTrue"]) == nil &&
+        GroupSession.LiveSiteEvidenceBook.strictInt(wkSamples["boolFalse"]) == nil &&
+        GroupSession.LiveSiteEvidenceBook.strictInt(wkSamples["frac"]) == nil &&
+        GroupSession.LiveSiteEvidenceBook.strictInt(wkSamples["strOne"]) == nil &&
+        GroupSession.LiveSiteEvidenceBook.strictInt(wkSamples["nullVal"]) == nil,
+      "Expected real WKScriptMessage values 0/1/2 to pass strictInt and true/false/1.5/string/null to be rejected, got \(wkSamples)"
+    )
+    let wkSampleBook = GroupSession.LiveSiteEvidenceBook()
+    guard let stopViewSrc = stopController.sessionSourceForTesting(accountId: account.id, webView: stopDedicatedView.webView) else {
+      preconditionFailure("Missing stopViewSrc for WKScriptMessage ingestPageMessage check")
+    }
+    precondition(
+      wkSampleBook.ingestPageMessage(
+        [
+          "kind": "creation_verified",
+          "accountId": account.id,
+          "groupId": "g_wk_num",
+          "topicEpoch": wkSamples["zero"] as Any,
+          "sessionGen": wkSamples["zero"] as Any,
+          "documentBinding": stopViewSrc.document.uuidString,
+          "createActionId": "act_wk_0",
+          "targetKind": "direct_formal",
+          "formalThreadId": "side_wk_0"
+        ],
+        accountId: account.id,
+        currentGeneration: 0,
+        verifiedSource: stopViewSrc,
+        expectedDocumentBinding: stopViewSrc.document.uuidString
+      ),
+      "Expected ingestPageMessage to accept real WKScriptMessage numeric 0 fields"
+    )
+    for badKey in ["boolTrue", "boolFalse", "frac", "strOne", "nullVal"] {
+      let acceptedBad = wkSampleBook.ingestPageMessage(
+        [
+          "kind": "creation_verified",
+          "accountId": account.id,
+          "groupId": "g_wk_num",
+          "topicEpoch": wkSamples[badKey] as Any,
+          "sessionGen": wkSamples["zero"] as Any,
+          "documentBinding": stopViewSrc.document.uuidString,
+          "createActionId": "act_wk_bad_\(badKey)",
+          "targetKind": "direct_formal",
+          "formalThreadId": "side_wk_bad_\(badKey)"
+        ],
+        accountId: account.id,
+        currentGeneration: 0,
+        verifiedSource: stopViewSrc,
+        expectedDocumentBinding: stopViewSrc.document.uuidString
+      )
+      precondition(!acceptedBad, "Expected ingestPageMessage to reject real WKScriptMessage field '\(badKey)'")
+    }
+    print("PASS WKWebView 4.0: real WKScriptMessage values 0/1/2 accepted and true/false/1.5/string/null rejected")
+
     let expectedClickedWording = "已停止本地采集；已触发本轮停止控件（current_turn），服务端是否中断仍待刷新确认"
 
-    // 4A: Proven composer stop (`Send -> 停止生成` in `<form>`), multi-segment `[a1] -> [a1, a2]` reusing `requestId`,
-    //     1 click, preserves `本地已停、远端未确认`, and repeated stop does 0 extra clicks:
+    // 4A (Scheduling Point 1 — post-confirmation writeback): Proven composer stop (`Send -> 停止生成` in `<form>`),
+    //     multi-segment `[a1] -> [a1, a2]` reusing `requestId`, immediate double-click before receipt + post-receipt repeat stop:
     _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testPrepareStopTurn('composer_proven', 1, false); true")
     stopController.prepareOfflineTurnRowForTesting(
       groupId: stopGroup.id,
@@ -1508,11 +1609,17 @@ struct GroupControllerWebKitTests {
       snap4A2.requestId == snap4A1.requestId && snap4A2.allowComposerStop,
       "Expected reusable one-time stop requestId to stay identical across [a1] -> [a1, a2]"
     )
+    // Immediate double-click before first stop receipt returns ("首个回执返回之前连续点两次"):
+    _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
     _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
     _ = await task4A.value
     let msg4A = try await waitForMessageError(msgId: "m_s4_composer_ok", containing: "已触发本轮停止控件（current_turn）")
     let clicks4A = try await evalStopInt("window.__testStopClicks")
-    // Repeated explicit stop MUST NOT click again ("重复停止不补点"):
+    precondition(
+      stopController.currentNoticeForTesting == expectedClickedWording,
+      "Expected immediate double-click before receipt to preserve receipt notice, got \(String(describing: stopController.currentNoticeForTesting))"
+    )
+    // Post-receipt repeat stop ("回执后再点"): MUST NOT click again AND MUST NOT overwrite notice!
     _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
     try await Task.sleep(nanoseconds: 40_000_000)
     let clicks4AAfterRepeat = try await evalStopInt("window.__testStopClicks")
@@ -1521,7 +1628,7 @@ struct GroupControllerWebKitTests {
         msg4A.status == "stopped" &&
         msg4A.error == expectedClickedWording &&
         stopController.currentNoticeForTesting == expectedClickedWording,
-      "Expected proven composer stop to click once and preserve unconfirmed remote wording, got clicks=\(clicks4A)->\(clicks4AAfterRepeat), msg=\(msg4A)"
+      "Expected proven composer stop to click once and preserve unconfirmed remote wording across double-click & repeat stop, got clicks=\(clicks4A)->\(clicks4AAfterRepeat), notice=\(String(describing: stopController.currentNoticeForTesting)), msg=\(msg4A)"
     )
     _ = try await stopDedicatedView.webView.evaluateJavaScript("""
       window.__testCommitTurnToCanonical([
@@ -1530,9 +1637,9 @@ struct GroupControllerWebKitTests {
         { id: 'a_s4_1_2', role: 'assistant', text: '第 2 段继续输出中' }
       ]); true
     """)
-    print("PASS WKWebView 4A: proven composer stop reused single requestId across [a1, a2], clicked once, preserved 本地已停、远端未确认, and repeated stop did 0 extra clicks")
+    print("PASS WKWebView 4A: proven composer stop reused single requestId across [a1, a2], clicked once, and preserved accurate notice across immediate double-click & post-receipt repeat stop")
 
-    // 4B: Tail-row stop (`末行`) -> 1 click, preserves `本地已停、远端未确认`, repeated stop 0 extra clicks:
+    // 4B: Tail-row stop (`末行`) -> 1 click, preserves `本地已停、远端未确认`, immediate double-click + repeated stop 0 extra clicks:
     _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testPrepareStopTurn('tail_proven', 2, false); true")
     stopController.prepareOfflineTurnRowForTesting(
       groupId: stopGroup.id,
@@ -1562,14 +1669,18 @@ struct GroupControllerWebKitTests {
     let snap4B = try await waitForStopRequest(msgId: "m_s4_tail_ok", expectedChain: ["a_s4_2_1"])
     precondition(!snap4B.allowComposerStop, "Tail-row stop turn without composer transition must keep allowComposerStop == false")
     _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+    _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
     _ = await task4B.value
     let msg4B = try await waitForMessageError(msgId: "m_s4_tail_ok", containing: "已触发本轮停止控件（current_turn）")
     _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
     try await Task.sleep(nanoseconds: 40_000_000)
     let clicks4B = try await evalStopInt("window.__testStopClicks")
     precondition(
-      clicks4B == 1 && msg4B.status == "stopped" && msg4B.error == expectedClickedWording,
-      "Expected tail-row stop to click once and preserve unconfirmed remote wording, got clicks=\(clicks4B), msg=\(msg4B)"
+      clicks4B == 1 &&
+        msg4B.status == "stopped" &&
+        msg4B.error == expectedClickedWording &&
+        stopController.currentNoticeForTesting == expectedClickedWording,
+      "Expected tail-row stop to click once and preserve unconfirmed remote wording, got clicks=\(clicks4B), notice=\(String(describing: stopController.currentNoticeForTesting)), msg=\(msg4B)"
     )
     _ = try await stopDedicatedView.webView.evaluateJavaScript("""
       window.__testCommitTurnToCanonical([
@@ -1577,7 +1688,7 @@ struct GroupControllerWebKitTests {
         { id: 'a_s4_2_1', role: 'assistant', text: '本轮第 1 段回复生成中' }
       ]); true
     """)
-    print("PASS WKWebView 4B: tail-row stop clicked once and repeated stop did 0 extra clicks")
+    print("PASS WKWebView 4B: tail-row stop clicked once and preserved notice across double-click & post-receipt repeat stop")
 
     // 4C & 4D: Unattributed composer (`target=unscoped`, 0 clicks) & Dual candidates (`target=ambiguous`, 0 clicks):
     let negativeCases: [(mode: String, turnNum: Int, expectedTarget: String)] = [
@@ -1717,7 +1828,9 @@ struct GroupControllerWebKitTests {
     }
     print("PASS WKWebView 4E: all 6 invalidations (route_departed, regenerated, busy_idle_busy, missing_segment, control_replaced, next_user_turn) executed 0 clicks")
 
-    // 4F: Consecutive new turn after prior explicit stop ("旧停止对新轮无效"): Turn 12 completes cleanly with 0 stale clicks & 0 status overwrite:
+    // 4F (Review #6570844391 Item 4): Consecutive new turn after prior explicit stop ("旧停止对新轮无效"):
+    //     Update Turn 12 row from progress wording to unique complete final reply, wait until native poll reads it,
+    //     then advance clock and verify return value, in-memory store, and re-read disk store all match with status=done, error=nil, 0 clicks:
     _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testPrepareStopTurn('composer_proven', 12, true); true")
     stopController.prepareOfflineTurnRowForTesting(
       groupId: stopGroup.id,
@@ -1745,19 +1858,596 @@ struct GroupControllerWebKitTests {
       )
     }
     _ = try await waitForStopRequest(msgId: "m_s4_fresh_after_stop", expectedChain: ["a_s4_12_1"])
-    // Simulate natural completion of Turn 12 (remove composer stop button, restore Send, advance clock):
+    let finalReply4F = "第十二轮停后新问已完整收答且不含任何临时进度提示。"
     _ = try await stopDedicatedView.webView.evaluateJavaScript("""
-      for (const b of Array.from(document.querySelectorAll('.stop-btn'))) b.remove();
-      document.getElementById('send').style.display = 'inline-block';
-      window.__testAdvanceClock(25000);
+      (() => {
+        const prose = document.querySelector('#feed [data-message-id="a_s4_12_1"] .prose');
+        if (prose) prose.textContent = \(jsQuoted(finalReply4F));
+        for (const b of Array.from(document.querySelectorAll('.stop-btn'))) b.remove();
+        document.getElementById('send').style.display = 'inline-block';
+      })();
       true
     """)
+    var observedFinal4FInMemory = false
+    for _ in 0..<200 {
+      if let m = stopController.currentStoreForTesting.groupChats
+        .first(where: { $0.id == stopGroup.id })?.messages
+        .first(where: { $0.id == "m_s4_fresh_after_stop" }),
+         m.content == finalReply4F {
+        observedFinal4FInMemory = true
+        break
+      }
+      try await Task.sleep(nanoseconds: 15_000_000)
+    }
+    precondition(observedFinal4FInMemory, "Timed out waiting for native poll to read finalReply4F before advancing clock")
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testAdvanceClock(25000); true")
     let reply4F = await task4F.value
     let clicks4F = try await evalStopInt("window.__testStopClicks")
+    let memMsg4F = stopController.currentStoreForTesting.groupChats
+      .first(where: { $0.id == stopGroup.id })?.messages
+      .first(where: { $0.id == "m_s4_fresh_after_stop" })
+    let diskStore4F = try JSONDecoder().decode(MuseStoreFile.self, from: Data(contentsOf: stopController.storeFileUrlForTesting))
+    let diskMsg4F = diskStore4F.groupChats
+      .first(where: { $0.id == stopGroup.id })?.messages
+      .first(where: { $0.id == "m_s4_fresh_after_stop" })
     precondition(
-      reply4F == "本轮第 1 段回复生成中" && clicks4F == 0,
-      "Expected fresh turn after prior stops to complete cleanly with 0 stale clicks, got reply=\(String(describing: reply4F)), clicks=\(clicks4F)"
+      reply4F == finalReply4F &&
+        clicks4F == 0 &&
+        memMsg4F?.content == finalReply4F &&
+        memMsg4F?.status == "done" &&
+        memMsg4F?.error == nil &&
+        diskMsg4F?.content == finalReply4F &&
+        diskMsg4F?.status == "done" &&
+        diskMsg4F?.error == nil,
+      "Expected 4F return/memory/disk to match finalReply4F with done/nil/0 clicks, got reply=\(String(describing: reply4F)), clicks=\(clicks4F), mem=\(String(describing: memMsg4F)), disk=\(String(describing: diskMsg4F))"
     )
-    print("PASS WKWebView 4F: fresh turn after prior stops completed cleanly with 0 stale clicks and 0 stale callback overwrites")
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+      window.__testCommitTurnToCanonical([
+        { id: 'u_s4_12', role: 'user', text: '旧停止之后的新一轮正常生成' },
+        { id: 'a_s4_12_1', role: 'assistant', text: \(jsQuoted(finalReply4F)) }
+      ]); true
+    """)
+    print("PASS WKWebView 4F: fresh turn after prior stops read complete final reply, matched across return/memory/disk (done, error=nil), and had 0 stale clicks")
+
+    // 4G (Review #6570844391 Item 5): Unified single-task poll-and-stop scheduling matrix
+    //     (Scheduling Point 2: stop invoked WHILE next pollJs is already dispatched & in flight before returning,
+    //      covering immediate double-click, post-receipt repeat stop, proven composer, tail row, unscoped/ambiguous,
+    //      all 6 invalidations, natural completion `done`, poll timeout, turn advancement, and post-matrix fresh turn):
+
+    // 4G-1: Proven composer `[a1] -> [a1, a2]` stopped mid-flight during next pollJs + immediate double-click + post-receipt repeat click:
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testPrepareStopTurn('composer_proven', 13, false); true")
+    stopController.prepareOfflineTurnRowForTesting(
+      groupId: stopGroup.id,
+      message: GroupChatMessage(
+        id: "m_s4_inflight_comp",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_002_400,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    let task4G1 = Task { @MainActor in
+      await stopController.runOfflineSingleMemberTurnForTesting(
+        groupId: stopGroup.id,
+        member: eligibleMember,
+        msgId: "m_s4_inflight_comp",
+        rawContent: "在途轮询调度点输入栏停止第 13 轮"
+      )
+    }
+    let snap4G1A = try await waitForStopRequest(msgId: "m_s4_inflight_comp", expectedChain: ["a_s4_13_1"])
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testAppendSecondSegment(13); true")
+    let snap4G1B = try await waitForStopRequest(msgId: "m_s4_inflight_comp", expectedChain: ["a_s4_13_1", "a_s4_13_2"])
+    precondition(snap4G1B.requestId == snap4G1A.requestId && snap4G1B.allowComposerStop, "Expected reused requestId on Turn 13")
+    var firedMidPoll13 = false
+    stopController.onPollFrameDispatchedForTesting = { dispatchedMsgId in
+      guard dispatchedMsgId == "m_s4_inflight_comp", !firedMidPoll13 else { return }
+      firedMidPoll13 = true
+      // Double-click stop while pollJs is genuinely in flight (`lastFrameLedgerConfirmed == false, pollFrameInFlight == true`):
+      _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+      _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+    }
+    _ = await task4G1.value
+    stopController.onPollFrameDispatchedForTesting = nil
+    let msg4G1 = try await waitForMessageError(msgId: "m_s4_inflight_comp", containing: "已触发本轮停止控件（current_turn）")
+    _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+    try await Task.sleep(nanoseconds: 40_000_000)
+    let clicks4G1 = try await evalStopInt("window.__testStopClicks")
+    precondition(
+      firedMidPoll13 &&
+        clicks4G1 == 1 &&
+        msg4G1.status == "stopped" &&
+        msg4G1.error == expectedClickedWording &&
+        stopController.currentNoticeForTesting == expectedClickedWording,
+      "Expected in-flight poll composer stop to click exactly once and preserve notice across double-click & repeat stop, got fired=\(firedMidPoll13), clicks=\(clicks4G1), notice=\(String(describing: stopController.currentNoticeForTesting)), msg=\(msg4G1)"
+    )
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+      window.__testCommitTurnToCanonical([
+        { id: 'u_s4_13', role: 'user', text: '在途轮询调度点输入栏停止第 13 轮' },
+        { id: 'a_s4_13_1', role: 'assistant', text: '本轮第 1 段回复生成中' },
+        { id: 'a_s4_13_2', role: 'assistant', text: '第 2 段继续输出中' }
+      ]); true
+    """)
+
+    // 4G-2: Tail-row stop invoked mid-flight during next pollJs + immediate double-click + post-receipt repeat click:
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testPrepareStopTurn('tail_proven', 14, false); true")
+    stopController.prepareOfflineTurnRowForTesting(
+      groupId: stopGroup.id,
+      message: GroupChatMessage(
+        id: "m_s4_inflight_tail",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_002_410,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    let task4G2 = Task { @MainActor in
+      await stopController.runOfflineSingleMemberTurnForTesting(
+        groupId: stopGroup.id,
+        member: eligibleMember,
+        msgId: "m_s4_inflight_tail",
+        rawContent: "在途轮询调度点末行停止第 14 轮"
+      )
+    }
+    _ = try await waitForStopRequest(msgId: "m_s4_inflight_tail", expectedChain: ["a_s4_14_1"])
+    var firedMidPoll14 = false
+    stopController.onPollFrameDispatchedForTesting = { dispatchedMsgId in
+      guard dispatchedMsgId == "m_s4_inflight_tail", !firedMidPoll14 else { return }
+      firedMidPoll14 = true
+      _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+      _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+    }
+    _ = await task4G2.value
+    stopController.onPollFrameDispatchedForTesting = nil
+    let msg4G2 = try await waitForMessageError(msgId: "m_s4_inflight_tail", containing: "已触发本轮停止控件（current_turn）")
+    _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+    try await Task.sleep(nanoseconds: 40_000_000)
+    let clicks4G2 = try await evalStopInt("window.__testStopClicks")
+    precondition(
+      firedMidPoll14 &&
+        clicks4G2 == 1 &&
+        msg4G2.status == "stopped" &&
+        msg4G2.error == expectedClickedWording &&
+        stopController.currentNoticeForTesting == expectedClickedWording,
+      "Expected in-flight poll tail-row stop to click once and preserve notice, got fired=\(firedMidPoll14), clicks=\(clicks4G2), msg=\(msg4G2)"
+    )
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+      window.__testCommitTurnToCanonical([
+        { id: 'u_s4_14', role: 'user', text: '在途轮询调度点末行停止第 14 轮' },
+        { id: 'a_s4_14_1', role: 'assistant', text: '本轮第 1 段回复生成中' }
+      ]); true
+    """)
+
+    // 4G-3: In-flight poll negative counterexamples (unscoped, ambiguous, all 6 invalidations, natural done, poll timeout, turn swap -> ALL 0 clicks):
+    let inFlightNegModes: [(mode: String, turnNum: Int, expectedTarget: String)] = [
+      ("composer_unscoped", 15, "unscoped"),
+      ("dual_tail_and_composer", 16, "ambiguous")
+    ]
+    for item in inFlightNegModes {
+      let mid = "m_s4_inflight_neg_\(item.turnNum)"
+      let prompt = "在途负向_\(item.mode)"
+      _ = try await stopDedicatedView.webView.evaluateJavaScript(
+        "window.__testPrepareStopTurn(\(jsQuoted(item.mode)), \(item.turnNum), false); true"
+      )
+      stopController.prepareOfflineTurnRowForTesting(
+        groupId: stopGroup.id,
+        message: GroupChatMessage(
+          id: mid,
+          role: "assistant",
+          sender: memberKey,
+          senderName: account.alias,
+          content: "",
+          createdAtMs: 1_700_000_002_400 + Int64(item.turnNum * 10),
+          status: "queued",
+          targets: [memberKey],
+          error: nil,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      let tIfNeg = Task { @MainActor in
+        await stopController.runOfflineSingleMemberTurnForTesting(
+          groupId: stopGroup.id,
+          member: eligibleMember,
+          msgId: mid,
+          rawContent: prompt
+        )
+      }
+      _ = try await waitForStopRequest(msgId: mid, expectedChain: ["a_s4_\(item.turnNum)_1"])
+      var firedIfNeg = false
+      stopController.onPollFrameDispatchedForTesting = { dispatchedMsgId in
+        guard dispatchedMsgId == mid, !firedIfNeg else { return }
+        firedIfNeg = true
+        _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+      }
+      _ = await tIfNeg.value
+      stopController.onPollFrameDispatchedForTesting = nil
+      let msgIfNeg = try await waitForMessageError(msgId: mid, containing: "target=\(item.expectedTarget)")
+      let clicksIfNeg = try await evalStopInt("window.__testStopClicks")
+      precondition(firedIfNeg && clicksIfNeg == 0 && msgIfNeg.status == "stopped", "Expected 0 clicks for in-flight \(item.mode)")
+      _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+        window.__testCommitTurnToCanonical([
+          { id: 'u_s4_\(item.turnNum)', role: 'user', text: \(jsQuoted(prompt)) },
+          { id: 'a_s4_\(item.turnNum)_1', role: 'assistant', text: '本轮第 1 段回复生成中' }
+        ]); true
+      """)
+    }
+
+    for (offset, invKind) in invalidationKinds.enumerated() {
+      let turnNum = 17 + offset
+      let mid = "m_s4_inflight_inv_\(invKind)"
+      let prompt = "在途失效_\(invKind)"
+      _ = try await stopDedicatedView.webView.evaluateJavaScript(
+        "window.__testPrepareStopTurn('composer_proven', \(turnNum), false); true"
+      )
+      stopController.prepareOfflineTurnRowForTesting(
+        groupId: stopGroup.id,
+        message: GroupChatMessage(
+          id: mid,
+          role: "assistant",
+          sender: memberKey,
+          senderName: account.alias,
+          content: "",
+          createdAtMs: 1_700_000_002_600 + Int64(offset * 10),
+          status: "queued",
+          targets: [memberKey],
+          error: nil,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      let tIfInv = Task { @MainActor in
+        await stopController.runOfflineSingleMemberTurnForTesting(
+          groupId: stopGroup.id,
+          member: eligibleMember,
+          msgId: mid,
+          rawContent: prompt
+        )
+      }
+      _ = try await waitForStopRequest(msgId: mid, expectedChain: ["a_s4_\(turnNum)_1"])
+      if invKind == "missing_segment" {
+        _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testAppendSecondSegment(\(turnNum)); true")
+        _ = try await waitForStopRequest(msgId: mid, expectedChain: ["a_s4_\(turnNum)_1", "a_s4_\(turnNum)_2"])
+      }
+      if invKind == "busy_idle_busy" {
+        _ = try await stopDedicatedView.webView.evaluateJavaScript(
+          "window.__testTriggerInvalidation('busy_idle_busy_idle', \(turnNum)); true"
+        )
+        _ = try await stopDedicatedView.webView.evaluateJavaScript(
+          "window.__testTriggerInvalidation('busy_idle_busy_rebusy', \(turnNum)); true"
+        )
+      } else {
+        _ = try await stopDedicatedView.webView.evaluateJavaScript(
+          "window.__testTriggerInvalidation(\(jsQuoted(invKind)), \(turnNum)); true"
+        )
+      }
+      var firedIfInv = false
+      stopController.onPollFrameDispatchedForTesting = { dispatchedMsgId in
+        guard dispatchedMsgId == mid, !firedIfInv else { return }
+        firedIfInv = true
+        _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+      }
+      _ = await tIfInv.value
+      stopController.onPollFrameDispatchedForTesting = nil
+      try await Task.sleep(nanoseconds: 40_000_000)
+      let clicksIfInv = try await evalStopInt("window.__testStopClicks")
+      precondition(firedIfInv && clicksIfInv == 0, "Expected in-flight invalidation '\(invKind)' to execute 0 clicks, got \(clicksIfInv)")
+      if invKind == "missing_segment" {
+        _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+          window.__testCommitTurnToCanonical([
+            { id: 'u_s4_\(turnNum)', role: 'user', text: \(jsQuoted(prompt)) },
+            { id: 'a_s4_\(turnNum)_1', role: 'assistant', text: '本轮第 1 段回复生成中' },
+            { id: 'a_s4_\(turnNum)_2', role: 'assistant', text: '第 2 段继续输出中' }
+          ]); true
+        """)
+      } else {
+        _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+          window.__testCommitTurnToCanonical([
+            { id: 'u_s4_\(turnNum)', role: 'user', text: \(jsQuoted(prompt)) },
+            { id: 'a_s4_\(turnNum)_1', role: 'assistant', text: '本轮第 1 段回复生成中' }
+          ]); true
+        """)
+      }
+    }
+
+    // Turn 23: Natural completion (`state == "done"`) returning on the in-flight poll -> clears intent & 0 clicks:
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testPrepareStopTurn('composer_proven', 23, true); true")
+    stopController.prepareOfflineTurnRowForTesting(
+      groupId: stopGroup.id,
+      message: GroupChatMessage(
+        id: "m_s4_inflight_done",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_002_800,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    let task23 = Task { @MainActor in
+      await stopController.runOfflineSingleMemberTurnForTesting(
+        groupId: stopGroup.id,
+        member: eligibleMember,
+        msgId: "m_s4_inflight_done",
+        rawContent: "在途轮询已自然结束第 23 轮"
+      )
+    }
+    _ = try await waitForStopRequest(msgId: "m_s4_inflight_done", expectedChain: ["a_s4_23_1"])
+    let doneText23 = "第二十三轮在在途轮询返回时已自然生成完毕。"
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+      (() => {
+        const prose = document.querySelector('#feed [data-message-id="a_s4_23_1"] .prose');
+        if (prose) prose.textContent = \(jsQuoted(doneText23));
+        for (const b of Array.from(document.querySelectorAll('.stop-btn'))) b.remove();
+        document.getElementById('send').style.display = 'inline-block';
+      })();
+      true
+    """)
+    for _ in 0..<200 {
+      if stopController.currentStoreForTesting.groupChats
+        .first(where: { $0.id == stopGroup.id })?.messages
+        .first(where: { $0.id == "m_s4_inflight_done" })?.content == doneText23 {
+        break
+      }
+      try await Task.sleep(nanoseconds: 15_000_000)
+    }
+    var firedDone23 = false
+    stopDedicatedView.webView.evaluateJavaScript("window.__testAdvanceClock(25000); true", completionHandler: nil)
+    stopController.onPollFrameDispatchedForTesting = { dispatchedMsgId in
+      guard dispatchedMsgId == "m_s4_inflight_done", !firedDone23 else { return }
+      firedDone23 = true
+      _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+    }
+    _ = await task23.value
+    stopController.onPollFrameDispatchedForTesting = nil
+    let msg23 = try await waitForMessageError(msgId: "m_s4_inflight_done", containing: "未触发停止控件")
+    let clicks23 = try await evalStopInt("window.__testStopClicks")
+    precondition(firedDone23 && clicks23 == 0 && msg23.status == "stopped", "Expected natural done on in-flight poll to clear intent with 0 clicks")
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+      window.__testCommitTurnToCanonical([
+        { id: 'u_s4_23', role: 'user', text: '在途轮询已自然结束第 23 轮' },
+        { id: 'a_s4_23_1', role: 'assistant', text: \(jsQuoted(doneText23)) }
+      ]); true
+    """)
+
+    // Turn 24: In-flight poll timeout -> clears intent & executes 0 clicks even though proven composer stop button remains mounted:
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testPrepareStopTurn('composer_proven', 24, false); true")
+    stopController.prepareOfflineTurnRowForTesting(
+      groupId: stopGroup.id,
+      message: GroupChatMessage(
+        id: "m_s4_inflight_timeout",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_002_810,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    let task24 = Task { @MainActor in
+      await stopController.runOfflineSingleMemberTurnForTesting(
+        groupId: stopGroup.id,
+        member: eligibleMember,
+        msgId: "m_s4_inflight_timeout",
+        rawContent: "在途轮询超时清理意图第 24 轮"
+      )
+    }
+    _ = try await waitForStopRequest(msgId: "m_s4_inflight_timeout", expectedChain: ["a_s4_24_1"])
+    var firedTimeout24 = false
+    stopController.pollFrameTimeoutOverrideNsForTesting = 2_000_000
+    stopDedicatedView.webView.evaluateJavaScript("window.__testBusyDelayNextQueryMs = 50; true", completionHandler: nil)
+    stopController.onPollFrameDispatchedForTesting = { dispatchedMsgId in
+      guard dispatchedMsgId == "m_s4_inflight_timeout", !firedTimeout24 else { return }
+      firedTimeout24 = true
+      _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+    }
+    _ = await task24.value
+    stopController.onPollFrameDispatchedForTesting = nil
+    stopController.pollFrameTimeoutOverrideNsForTesting = nil
+    try await Task.sleep(nanoseconds: 70_000_000)
+    let clicks24 = try await evalStopInt("window.__testStopClicks")
+    precondition(firedTimeout24 && clicks24 == 0, "Expected in-flight poll timeout to clear stop intent with 0 clicks, got \(clicks24)")
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+      window.__testCommitTurnToCanonical([
+        { id: 'u_s4_24', role: 'user', text: '在途轮询超时清理意图第 24 轮' },
+        { id: 'a_s4_24_1', role: 'assistant', text: '本轮第 1 段回复生成中' }
+      ]); true
+    """)
+
+    // Turn 25: Turn advancement ("换轮") while in-flight stop intent is pending -> clears intent & executes 0 clicks:
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testPrepareStopTurn('composer_proven', 25, false); true")
+    stopController.prepareOfflineTurnRowForTesting(
+      groupId: stopGroup.id,
+      message: GroupChatMessage(
+        id: "m_s4_inflight_turnswap",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_002_820,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    let task25 = Task { @MainActor in
+      await stopController.runOfflineSingleMemberTurnForTesting(
+        groupId: stopGroup.id,
+        member: eligibleMember,
+        msgId: "m_s4_inflight_turnswap",
+        rawContent: "在途轮询换轮清理意图第 25 轮"
+      )
+    }
+    _ = try await waitForStopRequest(msgId: "m_s4_inflight_turnswap", expectedChain: ["a_s4_25_1"])
+    var firedSwap25 = false
+    stopController.onPollFrameDispatchedForTesting = { dispatchedMsgId in
+      guard dispatchedMsgId == "m_s4_inflight_turnswap", !firedSwap25 else { return }
+      firedSwap25 = true
+      _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+      _ = stopController.bumpMessageTurnGenForTesting(messageId: "m_s4_inflight_turnswap")
+    }
+    _ = await task25.value
+    stopController.onPollFrameDispatchedForTesting = nil
+    try await Task.sleep(nanoseconds: 40_000_000)
+    let clicks25 = try await evalStopInt("window.__testStopClicks")
+    precondition(firedSwap25 && clicks25 == 0, "Expected turn advancement during in-flight stop to execute 0 clicks, got \(clicks25)")
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+      window.__testCommitTurnToCanonical([
+        { id: 'u_s4_25', role: 'user', text: '在途轮询换轮清理意图第 25 轮' },
+        { id: 'a_s4_25_1', role: 'assistant', text: '本轮第 1 段回复生成中' }
+      ]); true
+    """)
+
+    // Turn 25b: Stop pressed during Poll Frame #1 (very first poll frame right after send, before any prior snapshot existed) -> mints & consumes once (1 click):
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testPrepareStopTurn('composer_proven', 250, false); true")
+    stopController.prepareOfflineTurnRowForTesting(
+      groupId: stopGroup.id,
+      message: GroupChatMessage(
+        id: "m_s4_inflight_frame1",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_002_850,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    var firedFrame1 = false
+    stopController.onPollFrameDispatchedForTesting = { dispatchedMsgId in
+      guard dispatchedMsgId == "m_s4_inflight_frame1", !firedFrame1 else { return }
+      firedFrame1 = true
+      _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+      _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+    }
+    let task25b = Task { @MainActor in
+      await stopController.runOfflineSingleMemberTurnForTesting(
+        groupId: stopGroup.id,
+        member: eligibleMember,
+        msgId: "m_s4_inflight_frame1",
+        rawContent: "首帧轮询在途按停第 250 轮"
+      )
+    }
+    _ = await task25b.value
+    stopController.onPollFrameDispatchedForTesting = nil
+    let msg25b = try await waitForMessageError(msgId: "m_s4_inflight_frame1", containing: "已触发本轮停止控件（current_turn）")
+    _ = stopController.stopGroupGenerationForTesting(groupId: stopGroup.id)
+    try await Task.sleep(nanoseconds: 40_000_000)
+    let clicks25b = try await evalStopInt("window.__testStopClicks")
+    precondition(
+      firedFrame1 &&
+        clicks25b == 1 &&
+        msg25b.status == "stopped" &&
+        msg25b.error == expectedClickedWording &&
+        stopController.currentNoticeForTesting == expectedClickedWording,
+      "Expected Poll Frame #1 in-flight stop to click once and preserve notice, got fired=\(firedFrame1), clicks=\(clicks25b), msg=\(msg25b)"
+    )
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+      window.__testCommitTurnToCanonical([
+        { id: 'u_s4_250', role: 'user', text: '首帧轮询在途按停第 250 轮' },
+        { id: 'a_s4_250_1', role: 'assistant', text: '本轮第 1 段回复生成中' }
+      ]); true
+    """)
+
+    // Turn 26: Final fresh turn after the entire in-flight scheduling matrix completes cleanly across return, memory, and disk:
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testPrepareStopTurn('composer_proven', 26, true); true")
+    stopController.prepareOfflineTurnRowForTesting(
+      groupId: stopGroup.id,
+      message: GroupChatMessage(
+        id: "m_s4_post_matrix_done",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_002_900,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    let task26 = Task { @MainActor in
+      await stopController.runOfflineSingleMemberTurnForTesting(
+        groupId: stopGroup.id,
+        member: eligibleMember,
+        msgId: "m_s4_post_matrix_done",
+        rawContent: "全矩阵验证后的最终正常轮次"
+      )
+    }
+    _ = try await waitForStopRequest(msgId: "m_s4_post_matrix_done", expectedChain: ["a_s4_26_1"])
+    let finalReply26 = "第二十六轮全矩阵停后新问完整收答落盘。"
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("""
+      (() => {
+        const prose = document.querySelector('#feed [data-message-id="a_s4_26_1"] .prose');
+        if (prose) prose.textContent = \(jsQuoted(finalReply26));
+        for (const b of Array.from(document.querySelectorAll('.stop-btn'))) b.remove();
+        document.getElementById('send').style.display = 'inline-block';
+      })();
+      true
+    """)
+    for _ in 0..<200 {
+      if stopController.currentStoreForTesting.groupChats
+        .first(where: { $0.id == stopGroup.id })?.messages
+        .first(where: { $0.id == "m_s4_post_matrix_done" })?.content == finalReply26 {
+        break
+      }
+      try await Task.sleep(nanoseconds: 15_000_000)
+    }
+    _ = try await stopDedicatedView.webView.evaluateJavaScript("window.__testAdvanceClock(25000); true")
+    let reply26 = await task26.value
+    let clicks26 = try await evalStopInt("window.__testStopClicks")
+    let memMsg26 = stopController.currentStoreForTesting.groupChats
+      .first(where: { $0.id == stopGroup.id })?.messages
+      .first(where: { $0.id == "m_s4_post_matrix_done" })
+    let diskStore26 = try JSONDecoder().decode(MuseStoreFile.self, from: Data(contentsOf: stopController.storeFileUrlForTesting))
+    let diskMsg26 = diskStore26.groupChats
+      .first(where: { $0.id == stopGroup.id })?.messages
+      .first(where: { $0.id == "m_s4_post_matrix_done" })
+    precondition(
+      reply26 == finalReply26 &&
+        clicks26 == 0 &&
+        memMsg26?.content == finalReply26 &&
+        memMsg26?.status == "done" &&
+        memMsg26?.error == nil &&
+        diskMsg26?.content == finalReply26 &&
+        diskMsg26?.status == "done" &&
+        diskMsg26?.error == nil,
+      "Expected Turn 26 post-matrix turn to complete cleanly across return/memory/disk with 0 clicks"
+    )
+    print("PASS WKWebView 4G: unified in-flight poll-and-stop scheduling matrix (both scheduling points, immediate double-click, post-receipt repeat click, and all negative/timeout/done/turn-swap cases) verified")
   }
 }
