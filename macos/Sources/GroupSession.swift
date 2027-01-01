@@ -3949,6 +3949,41 @@ struct GroupSession {
     case abortStream = "abort_stream"
   }
 
+  /// Resolves whether dedicated group WebViews are enabled on controller startup.
+  /// Release builds pass `candidateBuildDefault: false` (default OFF per #1 unless
+  /// `MUSE_SWITCHER_POC_GROUP_WEBVIEW` is `1`/`true`/`yes`); separate candidate builds
+  /// pass `candidateBuildDefault: true` so ordinary launch (no mode argument, no env var)
+  /// uses the verified dedicated view while `0`/`false`/`no` still explicitly disables it.
+  static func resolveDefaultPocGroupWebViewEnabled(
+    environment: [String: String] = ProcessInfo.processInfo.environment,
+    candidateBuildDefault: Bool
+  ) -> Bool {
+    if let raw = environment["MUSE_SWITCHER_POC_GROUP_WEBVIEW"]?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased(),
+       !raw.isEmpty {
+      if raw == "1" || raw == "true" || raw == "yes" { return true }
+      if raw == "0" || raw == "false" || raw == "no" { return false }
+    }
+    return candidateBuildDefault
+  }
+
+  /// Resolves P05b opt-in remote-stop mode gated on the controller's effective `pocEnabled`
+  /// state rather than requiring `MUSE_SWITCHER_POC_GROUP_WEBVIEW=1` in the environment.
+  static func resolveConfiguredPocStopMode(
+    pocEnabled: Bool,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> StopMode {
+    guard pocEnabled else { return .none }
+    switch environment["MUSE_SWITCHER_POC_STOP_MODE"]?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased() {
+    case "current_turn": return .currentTurn
+    case "abort_stream": return .abortStream
+    default: return .none
+    }
+  }
+
   enum StopTarget: String, Equatable, Decodable {
     case unavailable, none, unscoped, ambiguous, currentTurn = "current_turn"
   }

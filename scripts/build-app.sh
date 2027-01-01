@@ -3,12 +3,25 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Muse Switcher"
-APP_DIR="$ROOT_DIR/dist/${APP_NAME}.app"
+CANDIDATE_BUILD=0
+if [[ "${1:-}" == "--candidate" ]]; then
+  CANDIDATE_BUILD=1
+fi
+if [ "$CANDIDATE_BUILD" -eq 1 ]; then
+  OUT_ROOT="$ROOT_DIR/dist/candidate"
+  SWIFT_EXTRA_FLAGS=(-DMUSE_POC_CANDIDATE_BUILD)
+  BUILD_LABEL="candidate (dedicated group WebView enabled by default; MUSE_SWITCHER_POC_GROUP_WEBVIEW=0 disables)"
+else
+  OUT_ROOT="$ROOT_DIR/dist"
+  SWIFT_EXTRA_FLAGS=()
+  BUILD_LABEL="release (global PoC switch OFF by default)"
+fi
+APP_DIR="$OUT_ROOT/${APP_NAME}.app"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
 
-echo "[1/4] Running audit gate & building Web UI + Mobile PWA (Vite)..."
+echo "[1/4] Running audit gate & building Web UI + Mobile PWA (Vite) [$BUILD_LABEL]..."
 cd "$ROOT_DIR"
 npm run audit:gate
 npm run test:group-session
@@ -19,7 +32,7 @@ echo "[2/4] Rendering AppIcon.icns..."
 swift "$ROOT_DIR/tools/render_icon.swift"
 iconutil -c icns "$ROOT_DIR/icons/AppIcon.iconset" -o "$ROOT_DIR/icons/AppIcon.icns"
 
-echo "[3/4] Compiling native macOS Swift binary..."
+echo "[3/4] Compiling native macOS Swift binary [$BUILD_LABEL]..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RES_DIR/ui" "$RES_DIR/mobile"
 
@@ -31,6 +44,7 @@ else
 fi
 
 swiftc -O \
+  "${SWIFT_EXTRA_FLAGS[@]}" \
   -target "$SWIFT_TARGET" \
   -framework AppKit \
   -framework WebKit \

@@ -240,10 +240,12 @@ assert(
   "Both platforms: require >=2 core-auth 401 failures and never invalidate on quota action or arbitrary /api/* errors"
 );
 
-// 12. PoC dedicated group-chat WebView invariants (friendfish/muse-switcher#1, default off)
+// 12. PoC dedicated group-chat WebView invariants (friendfish/muse-switcher#1, release default off + separate candidate build)
 assert(
-  macApp.includes('ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_GROUP_WEBVIEW"] == "1"'),
-  "macOS AppController: PoC group WebView flag is env-gated and default off"
+  macApp.includes("#if MUSE_POC_CANDIDATE_BUILD") &&
+    macApp.includes("let IS_POC_CANDIDATE_BUILD = false") &&
+    macApp.includes("pocGroupWebViewEnabled: Bool = resolveDefaultPocGroupWebViewEnabled()"),
+  "macOS AppController: release PoC global switch stays default OFF while separate candidate build defaults ordinary startup ON"
 );
 assert(
   macApp.includes("POC_GROUP_WEBVIEW_ENABLED ? groupPool[accountId] : warmPool[accountId]"),
@@ -350,7 +352,8 @@ const stopJsBody = macScriptsGuard.slice(
   macScriptsGuard.indexOf("for (const sel of (adapter.stopButtonSelectors")
 );
 assert(
-  macApp.includes('ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_STOP_MODE"]') &&
+  macGroupSession.includes('environment["MUSE_SWITCHER_POC_STOP_MODE"]') &&
+    macApp.includes("let POC_GROUP_STOP_MODE = owningController.effectivePocStopMode") &&
     macApp.includes("if role == .group && POC_GROUP_STOP_MODE == .abortStream") &&
     macApp.includes("experimentalAction: allowedAction.rawValue") &&
     macApp.includes("GroupSession.beginStop(") &&
@@ -530,6 +533,27 @@ assert(
     macGroupWebKitTests.includes("MainWindowStartupCase.allCases") &&
     macGroupWebKitTests.includes("GroupSession.unverifiedHistoricalBindingError"),
   "macOS PoC forbids synthesizing or persisting bare URLs as confirmed side-chat ownership, unifies reuse gates on canReuseFormalThreadForSend, and covers legacy-to-PoC 3-state WebKit regression"
+);
+
+const buildAppSh = read("scripts/build-app.sh");
+const testGroupSessionSh = read("scripts/test-group-session.sh");
+const pkgJson = read("package.json");
+assert(
+  pkgJson.includes('"build:app": "bash scripts/build-app.sh"') &&
+    pkgJson.includes('"build:app:candidate": "bash scripts/build-app.sh --candidate"') &&
+    buildAppSh.includes('if [[ "${1:-}" == "--candidate" ]]; then') &&
+    buildAppSh.includes('OUT_ROOT="$ROOT_DIR/dist/candidate"') &&
+    buildAppSh.includes("SWIFT_EXTRA_FLAGS=(-DMUSE_POC_CANDIDATE_BUILD)") &&
+    testGroupSessionSh.includes("-DMUSE_POC_CANDIDATE_BUILD") &&
+    testGroupSessionSh.includes('env -u MUSE_SWITCHER_POC_GROUP_WEBVIEW "$BUILD_DIR/GroupControllerWebKitTests"') &&
+    macGroupSession.includes("static func resolveDefaultPocGroupWebViewEnabled(") &&
+    macGroupSession.includes('if raw == "0" || raw == "false" || raw == "no" { return false }') &&
+    macGroupWebKitTests.includes('unsetenv("MUSE_SWITCHER_POC_GROUP_WEBVIEW")') &&
+    macGroupWebKitTests.includes("delayNewChatMs: 1300") &&
+    macGroupWebKitTests.includes("no_composer_then_switch") &&
+    macGroupWebKitTests.includes("switch_before_delayed_click") &&
+    macGroupWebKitTests.includes("switch_before_enter_fallback"),
+  "macOS candidate build defaults ordinary startup (no mode param, no env var) to verified dedicated group WebView while keeping release build default OFF and explicit MUSE_SWITCHER_POC_GROUP_WEBVIEW=0 comparison"
 );
 
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);

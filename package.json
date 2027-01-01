@@ -10,6 +10,7 @@
     "typecheck": "tsc -p tsconfig.renderer.json --noEmit",
     "test:group-session": "bash scripts/test-group-session.sh",
     "build:app": "bash scripts/build-app.sh",
+    "build:app:candidate": "bash scripts/build-app.sh --candidate",
     "build:dmg": "bash scripts/build-dmg.sh",
     "build:win": "npm run audit:gate && npm run build:ui && npm run build:mobile && cd windows && npx --yes @tauri-apps/cli@2 build --bundles nsis",
     "start": "npm run build:app && open \"dist/Muse Switcher.app\"",

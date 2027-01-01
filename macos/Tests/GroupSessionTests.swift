@@ -4115,6 +4115,44 @@ enum GroupSessionTests {
       ))
     }
 
+    test("Review #6584226577: candidate build defaults ordinary startup to dedicated group WebView while keeping release default OFF and explicit env overrides") {
+      // 1. Release build (`candidateBuildDefault: false`): ordinary launch stays OFF; explicit 1/true/yes turns ON:
+      try check(!GroupSession.resolveDefaultPocGroupWebViewEnabled(environment: [:], candidateBuildDefault: false))
+      try check(!GroupSession.resolveDefaultPocGroupWebViewEnabled(environment: ["MUSE_SWITCHER_POC_GROUP_WEBVIEW": ""], candidateBuildDefault: false))
+      try check(!GroupSession.resolveDefaultPocGroupWebViewEnabled(environment: ["MUSE_SWITCHER_POC_GROUP_WEBVIEW": "  "], candidateBuildDefault: false))
+      for onVal in ["1", "true", "TRUE", "yes", " YES "] {
+        try check(GroupSession.resolveDefaultPocGroupWebViewEnabled(
+          environment: ["MUSE_SWITCHER_POC_GROUP_WEBVIEW": onVal],
+          candidateBuildDefault: false
+        ))
+      }
+
+      // 2. Candidate build (`candidateBuildDefault: true`): ordinary launch (no mode param, no env var) defaults ON;
+      //    explicit 0/false/no disables PoC for baseline comparison:
+      try check(GroupSession.resolveDefaultPocGroupWebViewEnabled(environment: [:], candidateBuildDefault: true))
+      try check(GroupSession.resolveDefaultPocGroupWebViewEnabled(environment: ["MUSE_SWITCHER_POC_GROUP_WEBVIEW": ""], candidateBuildDefault: true))
+      for offVal in ["0", "false", "FALSE", "no", " 0 "] {
+        try check(!GroupSession.resolveDefaultPocGroupWebViewEnabled(
+          environment: ["MUSE_SWITCHER_POC_GROUP_WEBVIEW": offVal],
+          candidateBuildDefault: true
+        ))
+      }
+
+      // 3. Opt-in P05b stop mode follows resolved `pocEnabled` even when `MUSE_SWITCHER_POC_GROUP_WEBVIEW` is unset:
+      try check(GroupSession.resolveConfiguredPocStopMode(
+        pocEnabled: true,
+        environment: ["MUSE_SWITCHER_POC_STOP_MODE": "current_turn"]
+      ) == .currentTurn)
+      try check(GroupSession.resolveConfiguredPocStopMode(
+        pocEnabled: true,
+        environment: ["MUSE_SWITCHER_POC_STOP_MODE": "abort_stream"]
+      ) == .abortStream)
+      try check(GroupSession.resolveConfiguredPocStopMode(
+        pocEnabled: false,
+        environment: ["MUSE_SWITCHER_POC_STOP_MODE": "current_turn"]
+      ) == .none)
+    }
+
     print("GroupSession: \(total - failed)/\(total) passed")
     if failed > 0 { exit(1) }
   }

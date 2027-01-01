@@ -31,6 +31,7 @@ if [[ "${1:-}" == "--webkit" ]]; then
   "$BUILD_DIR/GroupDocumentTests"
 
   swiftc -parse-as-library \
+    -DMUSE_POC_CANDIDATE_BUILD \
     -target "$SWIFT_TARGET" \
     -framework AppKit \
     -framework WebKit \
@@ -58,5 +59,5 @@ if [[ "${1:-}" == "--webkit" ]]; then
     "$ROOT_DIR/macos/Sources/AppController.swift" \
     "$ROOT_DIR/macos/Tests/GroupControllerWebKitTests.swift" \
     -o "$BUILD_DIR/GroupControllerWebKitTests"
-  MUSE_SWITCHER_POC_GROUP_WEBVIEW=1 "$BUILD_DIR/GroupControllerWebKitTests"
+  env -u MUSE_SWITCHER_POC_GROUP_WEBVIEW "$BUILD_DIR/GroupControllerWebKitTests"
 fi

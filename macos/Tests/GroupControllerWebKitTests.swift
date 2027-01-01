@@ -20,11 +20,25 @@ private final class OfflineEventBridge: NSObject, WKScriptMessageHandler {
 struct GroupControllerWebKitTests {
   @MainActor
   static func main() async throws {
-    setenv("MUSE_SWITCHER_POC_GROUP_WEBVIEW", "1", 1)
+    #if MUSE_POC_CANDIDATE_BUILD
+    unsetenv("MUSE_SWITCHER_POC_GROUP_WEBVIEW")
     precondition(
-      ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_GROUP_WEBVIEW"] == "1",
-      "GroupControllerWebKitTests must be launched with MUSE_SWITCHER_POC_GROUP_WEBVIEW=1"
+      IS_POC_CANDIDATE_BUILD &&
+        ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_GROUP_WEBVIEW"] == nil,
+      "Candidate GroupControllerWebKitTests must run with MUSE_SWITCHER_POC_GROUP_WEBVIEW unset"
     )
+    #else
+    unsetenv("MUSE_SWITCHER_POC_GROUP_WEBVIEW")
+    let relVerifyDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("muse-rel-default-\(UUID().uuidString)", isDirectory: true)
+    let relVerifyCtrl = AppController(userDataDir: relVerifyDir)
+    precondition(
+      !IS_POC_CANDIDATE_BUILD && !relVerifyCtrl.POC_GROUP_WEBVIEW_ENABLED,
+      "Release build without MUSE_POC_CANDIDATE_BUILD must default POC_GROUP_WEBVIEW_ENABLED to false"
+    )
+    try? FileManager.default.removeItem(at: relVerifyDir)
+    setenv("MUSE_SWITCHER_POC_GROUP_WEBVIEW", "1", 1)
+    #endif
     NSApplication.shared.setActivationPolicy(.prohibited)
 
     let tempRoot = FileManager.default.temporaryDirectory
@@ -32,8 +46,10 @@ struct GroupControllerWebKitTests {
     try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-    // 0. Production default adapter invariant: `AppController.siteEvidenceProvider` MUST default to `.unknown`.
+    // 0. Production default adapter invariant: `AppController.siteEvidenceProvider` MUST default to `.unknown`
+    //    and ordinary candidate startup (no mode param, no env var) MUST enable POC_GROUP_WEBVIEW_ENABLED.
     let prodCheckController = AppController(userDataDir: tempRoot.appendingPathComponent("prod-default", isDirectory: true))
+    precondition(prodCheckController.POC_GROUP_WEBVIEW_ENABLED, "Expected dedicated group WebView enabled on controller startup")
     let dummyView = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
     let dummySrc = GroupSession().source(view: dummyView, document: UUID())
     let dummyCreateOp = GroupSession.CreateOperationKey(
@@ -2984,7 +3000,7 @@ struct GroupControllerWebKitTests {
       expectSessionSource: Bool
     ) async throws {
       for _ in 0..<200 {
-        let hasSrc = targetController.sessionSourceForTesting(accountId: account.id, webView: view.webView) != nil
+        let hasSrc = targetController.sessionSourceForTesting(accountId: view.accountId, webView: view.webView) != nil
         if view.ready && !view.webView.isLoading && (!expectSessionSource || hasSrc) {
           return
         }
@@ -3839,6 +3855,1330 @@ struct GroupControllerWebKitTests {
         "Expected 5B-4 unsettled receipt after restart to run read-only reconciliation only with 0 inputs, 0 resends, 0 old-answer writes, and unsettled pendingAttempt preserved on disk"
       )
       print("PASS WKWebView 5B-4 (回执未明不补发): rebuilt controller entered read-only reconciliation only (inputs=0, fills=0, sends=0, oldAnswerWrites=0, pendingAttempt preserved on disk)")
+    }
+
+    // =========================================================================
+    // 6. Review #6584226577: Candidate Ordinary Startup Regression
+    //    (NO mode parameter, NO environment variable; explicit PoC-off control;
+    //     13-member Commander 1.3s delayed new-chat entry + summary + 2-round
+    //     continuation + retry + unconfirmed/unsettled fail-closed; page-switch
+    //     retry, delayed click, and Enter fallback leaving main chat untouched
+    //     with 0 inputs, 0 submits, 0 Enter events, and draft + attachment intact).
+    // =========================================================================
+    let s6FetchStubJs = #"""
+    (() => {
+      window.__s6AllocThreadId = window.__s6AllocThreadId || 'side_s6_default';
+      window.__s6HistoryByThread = window.__s6HistoryByThread || {};
+      window.fetch = async function(input, init) {
+        const rawUrl = typeof input === 'string' ? input : ((input && input.url) || '');
+        const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+        let pathname = '/';
+        try { pathname = new URL(rawUrl, location.origin).pathname; } catch (_) {}
+        if (pathname === '/api/client-version' || pathname === '/api/auth/check') {
+          return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (method === 'POST' && pathname === '/api/conversations') {
+          const tid = String(window.__s6AllocThreadId || 'side_s6_default');
+          return new Response(JSON.stringify({ id: tid, messages: [] }), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        if (method === 'POST' && pathname === '/api/chat') {
+          let bodyObj = {};
+          try { bodyObj = JSON.parse(String((init && init.body) || '{}')); } catch (_) {}
+          const tid = String(bodyObj.thread_id || 'side_s6_default');
+          const turnIdx = Number(bodyObj.turn_index || 1);
+          const uid = 'u_' + tid + '_' + turnIdx;
+          const aid = 'a_' + tid + '_' + turnIdx;
+          const prev = Array.isArray(window.__s6HistoryByThread[tid]) ? window.__s6HistoryByThread[tid].slice() : [];
+          const withUser = prev.concat([{ id: uid, role: 'user' }]);
+          window.__s6HistoryByThread[tid] = withUser.concat([{ id: aid, role: 'assistant' }]);
+          const enc = new TextEncoder();
+          const stream = new ReadableStream({
+            start(ctrl) {
+              ctrl.enqueue(enc.encode('data: ' + JSON.stringify({ thread_id: tid, messages: withUser }) + '\n\n'));
+              ctrl.enqueue(enc.encode('data: ' + JSON.stringify({ type: 'content_block_delta', assistant_message_id: aid, delta: 'ok' }) + '\n\n'));
+              ctrl.close();
+            }
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          });
+        }
+        return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } });
+      };
+    })();
+    """#
+
+    let s6PageTemplate = #"""
+    <!doctype html>
+    <html>
+    <head>
+      <meta charset="utf-8">
+      <title>Candidate Startup Harness</title>
+      <style>
+        body { margin: 0; padding: 16px; font-family: sans-serif; width: 1040px; min-height: 800px; }
+        header { height: 48px; margin-bottom: 12px; }
+        #new-chat { width: 160px; height: 36px; display: inline-block; }
+        main { width: 1000px; min-height: 700px; display: block; }
+        #feed { width: 960px; min-height: 500px; display: block; padding: 8px; }
+        article { width: 900px; min-height: 44px; margin: 8px 0; padding: 8px; display: block; }
+        form { width: 960px; height: 110px; display: block; margin-top: 12px; }
+        #att-chip { min-height: 18px; font-size: 12px; }
+        #composer { width: 760px; height: 64px; display: inline-block; }
+        #send { width: 88px; height: 44px; display: inline-block; }
+      </style>
+    </head>
+    <body>
+      <header>
+        <button id="new-chat" type="button" aria-label="建立副聊天室">+ 副聊天室</button>
+      </header>
+      <main role="main">
+        <div id="feed" data-testid="message-list"></div>
+        <form id="composer-form" onsubmit="return false;">
+          <input id="file-in" type="file" multiple style="width:2px;height:2px;opacity:0.01;">
+          <div id="att-chip" data-att-name=""></div>
+          <textarea id="composer" placeholder="Message Muse"></textarea>
+          <button id="send" type="button" aria-label="Send">Send</button>
+        </form>
+      </main>
+      <script>
+        (() => {
+          let clockOffsetMs = 0;
+          const origNow = Date.now.bind(Date);
+          Date.now = () => origNow() + clockOffsetMs;
+          window.__testAdvanceClock = (ms) => { clockOffsetMs += Number(ms || 0); };
+
+          const feed = document.getElementById('feed');
+          const newBtn = document.getElementById('new-chat');
+          const fileIn = document.getElementById('file-in');
+          const attChip = document.getElementById('att-chip');
+          const composer = document.getElementById('composer');
+          const sendBtn = document.getElementById('send');
+
+          const delayNewChatMs = Number(__DELAY_NEW_CHAT_MS__);
+          window.__s6AllocThreadId = __ALLOC_TID_JSON__;
+          window.__testNextCreatedTid = __ALLOC_TID_JSON__;
+          window.__testMode = __INITIAL_MODE_JSON__;
+          window.__hazardMode = '';
+          window.__sawNoComposerAttempt = false;
+          window.__s6TurnSeqByThread = {};
+          window.__testReplyPrefix = __REPLY_PREFIX_JSON__;
+
+          if (delayNewChatMs > 0) {
+            newBtn.style.display = 'none';
+            window.__newChatRevealed = false;
+            setTimeout(() => {
+              newBtn.style.display = 'inline-block';
+              window.__newChatRevealed = true;
+            }, delayNewChatMs);
+          } else {
+            window.__newChatRevealed = true;
+          }
+
+          const curTid = () => {
+            const m = String(location.pathname || '').match(/^\/(?:thread|c|chat|s)\/([^/?#]+)/);
+            return m ? m[1] : '_root';
+          };
+
+          const taProto = HTMLTextAreaElement.prototype;
+          const origDesc = Object.getOwnPropertyDescriptor(taProto, 'value');
+          const origSet = origDesc && typeof origDesc.set === 'function'
+            ? origDesc.set
+            : function(v) { this.textContent = v; };
+
+          let suppressCounterMutations = false;
+          let lastObservedVal = '';
+          window.__testNewChatClicks = 0;
+          window.__testComposerFills = 0;
+          window.__testRawInputEvents = 0;
+          window.__testSendClicks = 0;
+          window.__testEnterKeyEvents = 0;
+          window.__testFileChanges = 0;
+          window.__testInputsByThread = {};
+          window.__testSubmitsByThread = {};
+          window.__testEntersByThread = {};
+          window.__testFileChangesByThread = {};
+
+          const recordFillTransition = (nextVal) => {
+            if (suppressCounterMutations) return;
+            const s = String(nextVal || '');
+            if (s.length > 0 && s !== lastObservedVal) {
+              window.__testComposerFills += 1;
+            }
+            lastObservedVal = s;
+          };
+
+          if (origDesc && typeof origDesc.get === 'function' && typeof origDesc.set === 'function') {
+            Object.defineProperty(composer, 'value', {
+              configurable: true,
+              enumerable: true,
+              get() { return origDesc.get.call(this); },
+              set(v) { origDesc.set.call(this, v); recordFillTransition(v); }
+            });
+            Object.defineProperty(taProto, 'value', {
+              configurable: true,
+              enumerable: origDesc.enumerable,
+              get() { return origDesc.get.call(this); },
+              set(v) { origDesc.set.call(this, v); if (this === composer) recordFillTransition(v); }
+            });
+          }
+
+          window.__testMountRow = (id, role, text) => {
+            const art = document.createElement('article');
+            art.setAttribute('data-message-id', id);
+            art.setAttribute('data-message-author-role', role);
+            if (role === 'user') {
+              const p = document.createElement('p');
+              p.textContent = text;
+              art.appendChild(p);
+            } else {
+              const d = document.createElement('div');
+              d.className = 'prose';
+              d.textContent = text;
+              art.appendChild(d);
+            }
+            feed.appendChild(art);
+          };
+
+          window.__testResetS6Counters = () => {
+            window.__testNewChatClicks = 0;
+            window.__testComposerFills = 0;
+            window.__testRawInputEvents = 0;
+            window.__testSendClicks = 0;
+            window.__testEnterKeyEvents = 0;
+            window.__testFileChanges = 0;
+            window.__testInputsByThread = {};
+            window.__testSubmitsByThread = {};
+            window.__testEntersByThread = {};
+            window.__testFileChangesByThread = {};
+            lastObservedVal = origDesc ? origDesc.get.call(composer) : (composer.value || '');
+          };
+
+          window.__testInputsForThread = (tid) => Number(window.__testInputsByThread[tid] || 0);
+          window.__testSubmitsForThread = (tid) => Number(window.__testSubmitsByThread[tid] || 0);
+          window.__testEntersForThread = (tid) => Number(window.__testEntersByThread[tid] || 0);
+          window.__testFileChangesForThread = (tid) => Number(window.__testFileChangesByThread[tid] || 0);
+
+          window.__testSeedMainDraftAndAttachment = (draftText, fileName) => {
+            suppressCounterMutations = true;
+            try {
+              origSet.call(composer, String(draftText || ''));
+              lastObservedVal = String(draftText || '');
+              const dt = new DataTransfer();
+              dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], String(fileName || 'draft.png'), { type: 'image/png' }));
+              fileIn.files = dt.files;
+              attChip.setAttribute('data-att-name', String(fileName || 'draft.png'));
+              attChip.textContent = String(fileName || 'draft.png');
+            } finally {
+              suppressCounterMutations = false;
+            }
+          };
+
+          window.__testSwitchToMainChatWithDraftAndAttachment = (mainTid, draftText, fileName) => {
+            history.pushState({}, '', '/thread/' + String(mainTid));
+            composer.style.display = 'inline-block';
+            sendBtn.style.display = 'inline-block';
+            sendBtn.disabled = false;
+            window.__testSeedMainDraftAndAttachment(draftText, fileName);
+          };
+
+          window.__testVerifyMainDraftAndAttachment = (expectedDraft, expectedFileName) => {
+            const curVal = origDesc ? origDesc.get.call(composer) : (composer.value || '');
+            const hasExactDraft = curVal === String(expectedDraft);
+            const hasExactFile = Boolean(
+              fileIn.files &&
+              fileIn.files.length === 1 &&
+              fileIn.files[0] &&
+              fileIn.files[0].name === String(expectedFileName)
+            );
+            const hasExactChip = Boolean(
+              attChip &&
+              attChip.isConnected &&
+              attChip.getAttribute('data-att-name') === String(expectedFileName) &&
+              attChip.textContent === String(expectedFileName)
+            );
+            return hasExactDraft && hasExactFile && hasExactChip;
+          };
+
+          const origJsonStringify = JSON.stringify.bind(JSON);
+          JSON.stringify = function(val, ...rest) {
+            if (val && typeof val === 'object' && val.status === 'no_composer' &&
+                window.__hazardMode === 'no_composer_then_switch' && !window.__sawNoComposerAttempt) {
+              window.__sawNoComposerAttempt = true;
+              const targetMain = String(window.__hazardMainTid || 'main_s6c');
+              const targetDraft = String(window.__hazardMainDraft || '主聊重要草稿_切勿覆盖');
+              const targetFile = String(window.__hazardMainFile || 'main-draft-spec.png');
+              queueMicrotask(() => {
+                window.__testSwitchToMainChatWithDraftAndAttachment(targetMain, targetDraft, targetFile);
+              });
+            }
+            return origJsonStringify(val, ...rest);
+          };
+
+          fileIn.addEventListener('change', () => {
+            if (suppressCounterMutations) return;
+            window.__testFileChanges += 1;
+            const tid = curTid();
+            window.__testFileChangesByThread[tid] = Number(window.__testFileChangesByThread[tid] || 0) + 1;
+          });
+
+          composer.addEventListener('paste', () => {
+            if (suppressCounterMutations) return;
+            window.__testFileChanges += 1;
+            const tid = curTid();
+            window.__testFileChangesByThread[tid] = Number(window.__testFileChangesByThread[tid] || 0) + 1;
+          });
+
+          ['keydown', 'keypress', 'keyup'].forEach((evName) => {
+            composer.addEventListener(evName, (ev) => {
+              if (ev.key === 'Enter' || ev.code === 'Enter' || ev.keyCode === 13) {
+                window.__testEnterKeyEvents += 1;
+                const tid = curTid();
+                window.__testEntersByThread[tid] = Number(window.__testEntersByThread[tid] || 0) + 1;
+              }
+            });
+          });
+
+          composer.addEventListener('input', () => {
+            if (suppressCounterMutations) return;
+            window.__testRawInputEvents += 1;
+            const tid = curTid();
+            window.__testInputsByThread[tid] = Number(window.__testInputsByThread[tid] || 0) + 1;
+            recordFillTransition(origDesc ? origDesc.get.call(composer) : (composer.value || ''));
+            if (window.__hazardMode === 'switch_before_delayed_click' ||
+                window.__hazardMode === 'switch_before_enter_fallback') {
+              const modeNow = window.__hazardMode;
+              window.__hazardMode = modeNow + '_armed';
+              const targetMain = String(window.__hazardMainTid || 'main_s6c');
+              const targetDraft = String(window.__hazardMainDraft || '主聊重要草稿_切勿覆盖');
+              const targetFile = String(window.__hazardMainFile || 'main-draft-spec.png');
+              setTimeout(() => {
+                window.__testSwitchToMainChatWithDraftAndAttachment(targetMain, targetDraft, targetFile);
+                if (modeNow === 'switch_before_enter_fallback') {
+                  sendBtn.disabled = true;
+                }
+              }, 20);
+            }
+          });
+
+          newBtn.addEventListener('click', () => {
+            window.__testNewChatClicks += 1;
+            const targetTid = String(window.__testNextCreatedTid || 'side_s6_default');
+            if (window.__testMode === 'url_only_unverified') {
+              feed.innerHTML = '';
+              history.pushState({}, '', '/thread/' + targetTid);
+              return;
+            }
+            if (window.__testMode === 'official') {
+              window.__s6AllocThreadId = targetTid;
+              window.fetch('/api/conversations', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: '{}'
+              }).then(() => {
+                feed.innerHTML = '';
+                history.pushState({}, '', '/thread/' + targetTid);
+              });
+            }
+          });
+
+          sendBtn.addEventListener('click', () => {
+            window.__testSendClicks += 1;
+            const text = String(origDesc ? origDesc.get.call(composer) : (composer.value || ''));
+            const tid = curTid();
+            window.__testSubmitsByThread[tid] = Number(window.__testSubmitsByThread[tid] || 0) + 1;
+
+            if (window.__hazardMode === 'first_click_no_receipt_then_switch') {
+              window.__hazardMode = 'first_click_no_receipt_switched';
+              const targetMain = String(window.__hazardMainTid || 'main_s6c');
+              const targetDraft = String(window.__hazardMainDraft || '主聊超过二十字的重要长草稿_绝不可被450ms回车误提交');
+              const targetFile = String(window.__hazardMainFile || 'main-draft-spec.png');
+              window.__testSwitchToMainChatWithDraftAndAttachment(targetMain, targetDraft, targetFile);
+              try {
+                window.webkit.messageHandlers.offlineEvent.postMessage({
+                  type: 's6_unsettled_submitted',
+                  threadId: tid
+                });
+              } catch (_) {}
+              return;
+            }
+
+            suppressCounterMutations = true;
+            origSet.call(composer, '');
+            lastObservedVal = '';
+            suppressCounterMutations = false;
+
+            if (window.__testMode === 'unsettled_no_receipt') {
+              try {
+                window.webkit.messageHandlers.offlineEvent.postMessage({
+                  type: 's6_unsettled_submitted',
+                  threadId: tid
+                });
+              } catch (_) {}
+              return;
+            }
+
+            if (window.__testMode === 'official') {
+              const nextSeq = Number(window.__s6TurnSeqByThread[tid] || 0) + 1;
+              window.__s6TurnSeqByThread[tid] = nextSeq;
+              const uid = 'u_' + tid + '_' + nextSeq;
+              const aid = 'a_' + tid + '_' + nextSeq;
+              const ans = String(window.__testReplyPrefix || '旁聊回复') + '#' + nextSeq;
+              window.fetch('/api/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ thread_id: tid, turn_index: nextSeq })
+              }).then(() => {
+                window.__testMountRow(uid, 'user', text);
+                window.__testMountRow(aid, 'assistant', ans);
+                try {
+                  window.webkit.messageHandlers.offlineEvent.postMessage({
+                    type: 's6_rows_mounted',
+                    threadId: tid,
+                    tailId: aid
+                  });
+                } catch (_) {}
+              });
+            }
+          });
+        })();
+      </script>
+    </body>
+    </html>
+    """#
+
+    func makeS6PageHtml(
+      allocTid: String,
+      delayNewChatMs: Int = 0,
+      initialMode: String = "official",
+      replyPrefix: String = "专用旁聊完成"
+    ) -> String {
+      s6PageTemplate
+        .replacingOccurrences(of: "__DELAY_NEW_CHAT_MS__", with: "\(delayNewChatMs)")
+        .replacingOccurrences(of: "__ALLOC_TID_JSON__", with: jsQuoted(allocTid))
+        .replacingOccurrences(of: "__INITIAL_MODE_JSON__", with: jsQuoted(initialMode))
+        .replacingOccurrences(of: "__REPLY_PREFIX_JSON__", with: jsQuoted(replyPrefix))
+    }
+
+    func evalBoolOn(_ wv: WKWebView, _ expr: String) async throws -> Bool {
+      if let b = try await wv.evaluateJavaScript(expr) as? Bool { return b }
+      if let n = try await wv.evaluateJavaScript(expr) as? NSNumber { return n.boolValue }
+      return false
+    }
+
+    // -------------------------------------------------------------------------
+    // 6A. Candidate Ordinary Startup (NO mode parameter, NO environment variable),
+    //     Explicit PoC-Off Override (`MUSE_SWITCHER_POC_GROUP_WEBVIEW=0`), and
+    //     Historical Disk File Re-check (using 5A's explicit `pocGroupWebViewEnabled: false` seed).
+    // -------------------------------------------------------------------------
+    do {
+      #if MUSE_POC_CANDIDATE_BUILD
+      unsetenv("MUSE_SWITCHER_POC_GROUP_WEBVIEW")
+      precondition(
+        ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_GROUP_WEBVIEW"] == nil,
+        "Expected MUSE_SWITCHER_POC_GROUP_WEBVIEW unset in candidate startup regression"
+      )
+      let ordinaryCandidate = AppController(
+        userDataDir: tempRoot.appendingPathComponent("s6a-ordinary-candidate", isDirectory: true)
+      )
+      precondition(
+        ordinaryCandidate.POC_GROUP_WEBVIEW_ENABLED == true,
+        "Candidate build ordinary startup (no mode arg, no env var) must enable dedicated group WebView"
+      )
+
+      setenv("MUSE_SWITCHER_POC_GROUP_WEBVIEW", "0", 1)
+      let explicitOffCandidate = AppController(
+        userDataDir: tempRoot.appendingPathComponent("s6a-explicit-off", isDirectory: true)
+      )
+      unsetenv("MUSE_SWITCHER_POC_GROUP_WEBVIEW")
+      precondition(
+        explicitOffCandidate.POC_GROUP_WEBVIEW_ENABLED == false &&
+          ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_GROUP_WEBVIEW"] == nil,
+        "Candidate build must honor explicit MUSE_SWITCHER_POC_GROUP_WEBVIEW=0 override and restore unset env"
+      )
+      #else
+      precondition(
+        GroupSession.resolveDefaultPocGroupWebViewEnabled(environment: [:], candidateBuildDefault: true) == true &&
+          GroupSession.resolveDefaultPocGroupWebViewEnabled(
+            environment: ["MUSE_SWITCHER_POC_GROUP_WEBVIEW": "0"],
+            candidateBuildDefault: true
+          ) == false,
+        "Expected candidateBuildDefault resolution to default ON and allow explicit 0 override"
+      )
+      #endif
+
+      // Rebuild AppController with NO mode parameter from 5A's legacy disk file (`legacySeedDir`):
+      let candLegacyDir = tempRoot.appendingPathComponent("s6a-cand-from-legacy", isDirectory: true)
+      try FileManager.default.copyItem(at: legacySeedDir, to: candLegacyDir)
+      let candFromLegacy = AppController(userDataDir: candLegacyDir)
+      candFromLegacy.groupWakeSettleDelayNs = 10_000_000
+      candFromLegacy.groupSendRetryDelayNs = 20_000_000
+      candFromLegacy.groupPollIntervalNs = 25_000_000
+      candFromLegacy.groupCreatePollIntervalNs = 20_000_000
+      precondition(
+        candFromLegacy.POC_GROUP_WEBVIEW_ENABLED &&
+          candFromLegacy.ledgerSnapshotForTesting.threads.isEmpty,
+        "Expected no-arg candidate AppController to enable dedicated view and synthesize 0 bare threads from legacy file"
+      )
+
+      let ded6A = WarmMuseView(
+        accountId: account.id,
+        account: account,
+        frame: viewFrame,
+        controller: candFromLegacy,
+        role: .group,
+        websiteDataStoreOverride: .nonPersistent(),
+        preInitUserScriptForTesting: s6FetchStubJs
+      )
+      let main6A = WarmMuseView(
+        accountId: account.id,
+        account: account,
+        frame: viewFrame,
+        controller: candFromLegacy,
+        role: .main,
+        websiteDataStoreOverride: .nonPersistent(),
+        preInitUserScriptForTesting: s6FetchStubJs
+      )
+      hostWindow.contentView?.addSubview(ded6A.webView)
+      hostWindow.contentView?.addSubview(main6A.webView)
+      defer { candFromLegacy.teardownOfflineViewsForTesting() }
+
+      ded6A.webView.loadHTMLString(
+        makeS6PageHtml(allocTid: "side_unused_6a", initialMode: "passive"),
+        baseURL: URL(string: "https://muse.ai/thread/main_legacy_a")!
+      )
+      main6A.webView.loadHTMLString(
+        makeS6PageHtml(allocTid: "side_unused_main_6a", initialMode: "passive"),
+        baseURL: URL(string: "https://muse.ai/thread/main_other_6a")!
+      )
+      try await waitForOfflineViewReady(ded6A, on: candFromLegacy, expectSessionSource: true)
+      try await waitForOfflineViewReady(main6A, on: candFromLegacy, expectSessionSource: true)
+      _ = try await ded6A.webView.evaluateJavaScript(
+        """
+        window.__testMountRow('u_legacy_main_1', 'user', '旧版默认模式空页首问');
+        window.__testMountRow('a_legacy_main_1', 'assistant', 'LEGACY_MAIN_CHAT_A_OLD_ANSWER');
+        window.__testResetS6Counters();
+        true
+        """
+      )
+      _ = try await main6A.webView.evaluateJavaScript(
+        """
+        window.__testSeedMainDraftAndAttachment('候选启动主聊草稿_6A', 'main-6a.png');
+        window.__testResetS6Counters();
+        true
+        """
+      )
+      candFromLegacy.attachOfflineViewsForTesting(accountId: account.id, dedicatedView: ded6A, mainView: main6A)
+      candFromLegacy.resetEnsureAccountViewCallCountForTesting()
+
+      _ = try await candFromLegacy.sendGroupMessageForTesting(
+        groupId: s5LegacyGroup.id,
+        content: "候选普通启动遇到旧绑定应明确报错且不退回主窗口"
+      )
+      let drained6A = await candFromLegacy.waitForGroupTasksForTesting(groupId: s5LegacyGroup.id)
+      let dedInputs6A = try await evalIntOn(ded6A.webView, "window.__testRawInputEvents")
+      let dedSubmits6A = try await evalIntOn(ded6A.webView, "window.__testSendClicks")
+      let mainInputs6A = try await evalIntOn(main6A.webView, "window.__testRawInputEvents")
+      let mainSubmits6A = try await evalIntOn(main6A.webView, "window.__testSendClicks")
+      let mainIntact6A = try await evalBoolOn(
+        main6A.webView,
+        "window.__testVerifyMainDraftAndAttachment('候选启动主聊草稿_6A', 'main-6a.png')"
+      )
+      let disk6A = try JSONDecoder().decode(MuseStoreFile.self, from: Data(contentsOf: candFromLegacy.storeFileUrlForTesting))
+      let lastAsst6A = disk6A.groupChats.first(where: { $0.id == s5LegacyGroup.id })?.messages.last(where: { $0.role == "assistant" })
+      precondition(
+        drained6A &&
+          candFromLegacy.ensureAccountViewCallCountForTesting == 0 &&
+          dedInputs6A == 0 &&
+          dedSubmits6A == 0 &&
+          mainInputs6A == 0 &&
+          mainSubmits6A == 0 &&
+          mainIntact6A &&
+          lastAsst6A?.status == "error" &&
+          lastAsst6A?.error == GroupSession.unverifiedHistoricalBindingError &&
+          disk6A.groupThreadLedger.threads.isEmpty,
+        "Expected 6A candidate ordinary startup to block unverified historical binding with 0 inputs/submits and 0 ensureAccountView calls"
+      )
+      print("PASS WKWebView 6A (候选普通启动与显式关闭对照): no-arg/no-env startup enabled dedicated view, MUSE_SWITCHER_POC_GROUP_WEBVIEW=0 disabled it, legacy binding blocked with 0 inputs/submits & main draft+attachment intact")
+    }
+
+    // -------------------------------------------------------------------------
+    // 6B. 13-Member Commander Dispatch (2 preloaded + 11 cold pages with 1.3s
+    //     delayed new-chat entry) + Summary ("指挥官拍板") + 2-Round Continuation
+    //     (`discussionRounds: 2`) + Unconfirmed Fail-Closed + `retryGroupMessage`
+    //     Recovery + Unsettled `retryGroupMessage` Read-Only No-Resend
+    //     (ALL on NO-mode-arg, NO-env-var Candidate `AppController`).
+    // -------------------------------------------------------------------------
+    do {
+      #if MUSE_POC_CANDIDATE_BUILD
+      precondition(
+        ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_GROUP_WEBVIEW"] == nil,
+        "6B must run with MUSE_SWITCHER_POC_GROUP_WEBVIEW unset"
+      )
+      #endif
+      let cmdStoreDir = tempRoot.appendingPathComponent("s6b-commander-13", isDirectory: true)
+      let cmdController = AppController(userDataDir: cmdStoreDir)
+      precondition(cmdController.POC_GROUP_WEBVIEW_ENABLED, "Expected candidate default ON in 6B")
+      cmdController.groupWakeSettleDelayNs = 10_000_000
+      cmdController.groupSendRetryDelayNs = 20_000_000
+      cmdController.groupPollIntervalNs = 25_000_000
+      cmdController.groupCreatePollIntervalNs = 20_000_000
+
+      let memberCount = 13
+      var cmdAccounts: [MuseAccountRecord] = []
+      var cmdMemberKeys: [MemberKey] = []
+      var cmdRoles: [GroupMemberRole] = []
+      for i in 0..<memberCount {
+        let accId = "acc_cmd_\(i)"
+        let alias = i == 0 ? "Commander0" : "Worker\(i)"
+        cmdAccounts.append(
+          MuseAccountRecord(
+            id: accId,
+            alias: alias,
+            email: nil,
+            displayName: alias,
+            note: "",
+            createdAtMs: 1_700_000_010_000 + Int64(i),
+            autoAlias: false,
+            proxyUrl: nil,
+            timezone: nil,
+            avatarUrl: nil,
+            quotaText: nil,
+            quotaPercent: 80,
+            quotaDetail: nil,
+            authState: "authenticated",
+            cookieExpiresAtMs: nil,
+            cookieSessionOnly: true,
+            lastSyncedAtMs: nil
+          )
+        )
+        let mk = MemberKey(kind: "muse", id: accId)
+        cmdMemberKeys.append(mk)
+        cmdRoles.append(GroupMemberRole(member: mk, role: i == 0 ? "总指挥" : "领域专家\(i)"))
+      }
+
+      let cmdGroup = GroupChatRecord(
+        id: "g_s6b_commander",
+        name: "13-Member Candidate Commander Group",
+        members: cmdMemberKeys,
+        createdAtMs: 1_700_000_010_500,
+        messages: [],
+        sharedContext: "",
+        sharedSkills: [],
+        memberRoles: cmdRoles,
+        workflowMode: "commander",
+        maxRelayHops: 2,
+        threadBindings: []
+      )
+
+      var mainViewsByAcc: [String: WarmMuseView] = [:]
+      var dedicatedViewsByAcc: [String: WarmMuseView] = [:]
+      var bridgesByAcc: [String: OfflineEventBridge] = [:]
+      var coldFactoryCreatedIds: [String] = []
+
+      func attachAutoClockBridge(for view: WarmMuseView, accountId: String) {
+        let bridge = OfflineEventBridge()
+        view.webView.configuration.userContentController.add(bridge, name: "offlineEvent")
+        bridgesByAcc[accountId] = bridge
+        let weakWv = view.webView
+        bridge.onEvent = { [weak cmdController, weak weakWv] body in
+          guard let cmdController, let wv = weakWv else { return }
+          if (body["type"] as? String) == "s6_rows_mounted",
+             let expectedTail = body["tailId"] as? String,
+             let tid = body["threadId"] as? String {
+            Task { @MainActor in
+              for _ in 0..<250 {
+                let tail = cmdController.ledgerSnapshotForTesting.threads
+                  .first(where: { $0.threadId == tid })?.confirmedBoundary?.tailId
+                if tail == expectedTail { break }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+              }
+              _ = try? await wv.evaluateJavaScript("window.__testAdvanceClock(25000); true")
+            }
+          }
+        }
+      }
+
+      defer {
+        for (accId, _) in bridgesByAcc {
+          dedicatedViewsByAcc[accId]?.webView.configuration.userContentController.removeScriptMessageHandler(forName: "offlineEvent")
+        }
+        cmdController.makeOfflineGroupViewForTesting = nil
+        cmdController.teardownOfflineViewsForTesting()
+      }
+
+      // Mount all 13 `.main` views in `warmPool` with distinct drafts & file attachments:
+      for i in 0..<memberCount {
+        let acc = cmdAccounts[i]
+        let mv = WarmMuseView(
+          accountId: acc.id,
+          account: acc,
+          frame: viewFrame,
+          controller: cmdController,
+          role: .main,
+          websiteDataStoreOverride: .nonPersistent(),
+          preInitUserScriptForTesting: s6FetchStubJs
+        )
+        hostWindow.contentView?.addSubview(mv.webView)
+        mv.webView.loadHTMLString(
+          makeS6PageHtml(allocTid: "main_unused_\(i)", initialMode: "passive"),
+          baseURL: URL(string: "https://muse.ai/thread/main_win_\(i)")!
+        )
+        mainViewsByAcc[acc.id] = mv
+      }
+
+      // Preload ONLY 2 dedicated `.group` pages (`acc_cmd_0` and `acc_cmd_1`) with immediate new-chat button;
+      // the remaining 11 (`acc_cmd_2`..`acc_cmd_12`) are created on demand via `ensureGroupView` and only
+      // reveal `#new-chat` 1.3s (`1300ms`) after `#composer` appears!
+      var preloadedDedicated: [String: WarmMuseView] = [:]
+      for i in 0..<2 {
+        let acc = cmdAccounts[i]
+        let dv = WarmMuseView(
+          accountId: acc.id,
+          account: acc,
+          frame: viewFrame,
+          controller: cmdController,
+          role: .group,
+          websiteDataStoreOverride: .nonPersistent(),
+          preInitUserScriptForTesting: s6FetchStubJs
+        )
+        hostWindow.contentView?.addSubview(dv.webView)
+        attachAutoClockBridge(for: dv, accountId: acc.id)
+        dv.webView.loadHTMLString(
+          makeS6PageHtml(allocTid: "side_cmd_\(i)", delayNewChatMs: 0, initialMode: "official", replyPrefix: "成员\(i)旁聊回复"),
+          baseURL: URL(string: "https://muse.ai/thread/main_entry_\(i)")!
+        )
+        preloadedDedicated[acc.id] = dv
+        dedicatedViewsByAcc[acc.id] = dv
+      }
+
+      cmdController.makeOfflineGroupViewForTesting = { [weak cmdController] accId, acc in
+        guard let cmdController else { preconditionFailure("cmdController released unexpectedly") }
+        let idxStr = accId.replacingOccurrences(of: "acc_cmd_", with: "")
+        let idx = Int(idxStr) ?? 99
+        coldFactoryCreatedIds.append(accId)
+        let dv = WarmMuseView(
+          accountId: accId,
+          account: acc,
+          frame: viewFrame,
+          controller: cmdController,
+          role: .group,
+          websiteDataStoreOverride: .nonPersistent(),
+          preInitUserScriptForTesting: s6FetchStubJs
+        )
+        hostWindow.contentView?.addSubview(dv.webView)
+        attachAutoClockBridge(for: dv, accountId: accId)
+        dv.webView.loadHTMLString(
+          makeS6PageHtml(
+            allocTid: "side_cmd_\(idx)",
+            delayNewChatMs: 1300,
+            initialMode: "official",
+            replyPrefix: "延迟成员\(idx)旁聊回复"
+          ),
+          baseURL: URL(string: "https://muse.ai/thread/main_entry_\(idx)")!
+        )
+        dedicatedViewsByAcc[accId] = dv
+        return dv
+      }
+
+      cmdController.configureOfflineMultiAccountTestEnvironment(
+        accounts: cmdAccounts,
+        group: cmdGroup,
+        dedicatedViews: preloadedDedicated,
+        mainViews: mainViewsByAcc
+      )
+      for i in 0..<memberCount {
+        let accId = "acc_cmd_\(i)"
+        if let mv = mainViewsByAcc[accId] {
+          try await waitForOfflineViewReady(mv, on: cmdController, expectSessionSource: true)
+          _ = try await mv.webView.evaluateJavaScript(
+            """
+            window.__testSeedMainDraftAndAttachment('主聊草稿_成员\(i)', 'main-spec-\(i).png');
+            window.__testResetS6Counters();
+            true
+            """
+          )
+        }
+        if let dv = preloadedDedicated[accId] {
+          try await waitForOfflineViewReady(dv, on: cmdController, expectSessionSource: true)
+          _ = try await dv.webView.evaluateJavaScript("window.__testResetS6Counters(); true")
+        }
+      }
+      cmdController.resetEnsureAccountViewCallCountForTesting()
+
+      // 1) Execute 13-member Commander dispatch (1 dispatch + 12 workers + 1 "指挥官拍板" summary = 14 turns):
+      _ = try await cmdController.sendGroupMessageForTesting(
+        groupId: cmdGroup.id,
+        content: "候选版 13 成员指挥官派活与拍板汇总回归"
+      )
+      let cmdDrained = await cmdController.waitForGroupTasksForTesting(groupId: cmdGroup.id, timeoutMs: 45_000)
+      precondition(cmdDrained, "13-member Commander dispatch timed out waiting for group tasks")
+
+      var totalMainWinInputs = 0
+      var totalMainWinSubmits = 0
+      var totalMainEntrySubmits = 0
+      var totalCorrectSideSubmits = 0
+      for i in 0..<memberCount {
+        let accId = "acc_cmd_\(i)"
+        guard let mv = mainViewsByAcc[accId], let dv = dedicatedViewsByAcc[accId] else {
+          preconditionFailure("Missing main or dedicated view for \(accId)")
+        }
+        let mvIn = try await evalIntOn(mv.webView, "window.__testRawInputEvents")
+        let mvSend = try await evalIntOn(mv.webView, "window.__testSendClicks")
+        let mvEnter = try await evalIntOn(mv.webView, "window.__testEnterKeyEvents")
+        let mvIntact = try await evalBoolOn(
+          mv.webView,
+          "window.__testVerifyMainDraftAndAttachment('主聊草稿_成员\(i)', 'main-spec-\(i).png')"
+        )
+        precondition(mvEnter == 0 && mvIntact, "Main window \(i) draft/attachment or Enter counter mutated")
+        totalMainWinInputs += mvIn
+        totalMainWinSubmits += mvSend
+
+        let entryIn = try await evalIntOn(dv.webView, "window.__testInputsForThread('main_entry_\(i)')")
+        let entrySend = try await evalIntOn(dv.webView, "window.__testSubmitsForThread('main_entry_\(i)')")
+        let sideSend = try await evalIntOn(dv.webView, "window.__testSubmitsForThread('side_cmd_\(i)')")
+        let revealed = try await evalBoolOn(dv.webView, "Boolean(window.__newChatRevealed)")
+        precondition(
+          entryIn == 0 && entrySend == 0 && revealed,
+          "Expected 0 inputs/submits on initial main_entry_\(i) and revealed delayed new-chat button"
+        )
+        let expectedSideSends = (i == 0) ? 2 : 1 // Commander dispatches (1) + synthesizes (1) = 2; 12 workers = 1 each
+        precondition(
+          sideSend == expectedSideSends,
+          "Expected \(expectedSideSends) side-chat submits for member \(i), got \(sideSend)"
+        )
+        totalMainEntrySubmits += entrySend
+        totalCorrectSideSubmits += sideSend
+      }
+
+      let cmdDisk1 = try JSONDecoder().decode(MuseStoreFile.self, from: Data(contentsOf: cmdController.storeFileUrlForTesting))
+      let cmdGroupDisk1 = cmdDisk1.groupChats.first(where: { $0.id == cmdGroup.id })
+      let asstMsgs1 = cmdGroupDisk1?.messages.filter { $0.role == "assistant" } ?? []
+      let synthMsgs1 = asstMsgs1.filter { $0.stageLabel == "指挥官拍板" && $0.status == "done" }
+      var correctlyBoundMembers = 0
+      for i in 0..<memberCount {
+        let mk = MemberKey(kind: "muse", id: "acc_cmd_\(i)")
+        let expectedUrl = "https://muse.ai/thread/side_cmd_\(i)"
+        let boundOk = cmdGroupDisk1?.threadBindings.first(where: { $0.member == mk })?.threadUrl == expectedUrl
+        let ledgerOk = cmdDisk1.groupThreadLedger.threads.first(where: {
+          $0.accountId == mk.id && $0.threadId == "side_cmd_\(i)" && !$0.retired
+        })?.confirmedBoundary != nil
+        if boundOk && ledgerOk { correctlyBoundMembers += 1 }
+      }
+      precondition(
+        coldFactoryCreatedIds.count == 11 &&
+          cmdController.ensureAccountViewCallCountForTesting == 0 &&
+          totalMainWinInputs == 0 &&
+          totalMainWinSubmits == 0 &&
+          totalMainEntrySubmits == 0 &&
+          totalCorrectSideSubmits == 14 &&
+          correctlyBoundMembers == 13 &&
+          asstMsgs1.count == 14 &&
+          asstMsgs1.allSatisfy({ $0.status == "done" && !$0.content.isEmpty }) &&
+          synthMsgs1.count == 1,
+        "Expected 0 main submits, 14 side-chat submits, 13/13 bound members, and 1 done synthesis row; got mainWinSubmits=\(totalMainWinSubmits), sideSubmits=\(totalCorrectSideSubmits), bound=\(correctlyBoundMembers)/13, asstCount=\(asstMsgs1.count)"
+      )
+      print("PASS WKWebView 6B-1 (13成员指挥官+1.3s延迟入口+汇总拍板): mainSubmits=0, sideSubmits=14, bound=13/13, ensureAccountViewCalls=0")
+
+      // 2) Multi-round continuation (`discussionRounds: 2` -> Round 1 + `runExtraDiscussionRounds` Round 2)
+      //    reuses the exact same dedicated views (`side_cmd_0`, `side_cmd_1`) with 0 new-chat clicks and 0 main touches:
+      for i in 0..<2 {
+        if let dv = dedicatedViewsByAcc["acc_cmd_\(i)"] {
+          _ = try await dv.webView.evaluateJavaScript("window.__testResetS6Counters(); true")
+        }
+      }
+      _ = try await cmdController.sendGroupMessageForTesting(
+        groupId: cmdGroup.id,
+        content: "@Commander0 @Worker1 候选版两轮续轮复核",
+        targetMembers: [cmdMemberKeys[0], cmdMemberKeys[1]],
+        discussionRounds: 2
+      )
+      let roundsDrained = await cmdController.waitForGroupTasksForTesting(groupId: cmdGroup.id, timeoutMs: 30_000)
+      let dv0NewClicksR2 = try await evalIntOn(dedicatedViewsByAcc["acc_cmd_0"]!.webView, "window.__testNewChatClicks")
+      let dv1NewClicksR2 = try await evalIntOn(dedicatedViewsByAcc["acc_cmd_1"]!.webView, "window.__testNewChatClicks")
+      let dv0SideSendsR2 = try await evalIntOn(dedicatedViewsByAcc["acc_cmd_0"]!.webView, "window.__testSubmitsForThread('side_cmd_0')")
+      let dv1SideSendsR2 = try await evalIntOn(dedicatedViewsByAcc["acc_cmd_1"]!.webView, "window.__testSubmitsForThread('side_cmd_1')")
+      let cmdDisk2 = try JSONDecoder().decode(MuseStoreFile.self, from: Data(contentsOf: cmdController.storeFileUrlForTesting))
+      let extraRoundRows = cmdDisk2.groupChats.first(where: { $0.id == cmdGroup.id })?.messages.filter {
+        $0.stageLabel == "托管讨论 2/2" && $0.status == "done"
+      } ?? []
+      // Note: Commander workflow with 2 members runs Round 1 (dispatch + 1 worker + synthesis = 3 turns on [0,1,0])
+      // PLUS Round 2 continuation (`托管讨论 2/2` = 1 turn on 0 + 1 turn on 1) -> 3 submits on side_cmd_0, 2 on side_cmd_1!
+      precondition(
+        roundsDrained &&
+          cmdController.ensureAccountViewCallCountForTesting == 0 &&
+          dv0NewClicksR2 == 0 &&
+          dv1NewClicksR2 == 0 &&
+          dv0SideSendsR2 == 3 &&
+          dv1SideSendsR2 == 2 &&
+          extraRoundRows.count == 2,
+        "Expected 2-round continuation to reuse dedicated side chats (newClicks=0, dv0=3, dv1=2, extraRoundRows=2), got newClicks=(\(dv0NewClicksR2),\(dv1NewClicksR2)), sends=(\(dv0SideSendsR2),\(dv1SideSendsR2)), extraRows=\(extraRoundRows.count)"
+      )
+      print("PASS WKWebView 6B-2 (候选版多轮续轮): reused dedicated views across Commander + Round 2 continuation (newClicks=0, extraRoundDone=2, ensureAccountViewCalls=0)")
+
+      // 3) Topic switch -> unconfirmed new-chat fails closed (0 fallback to `ensureAccountView`) ->
+      //    `retryGroupMessage` recovers on the same dedicated view -> unsettled receipt `retryGroupMessage`
+      //    runs read-only reconciliation ONLY (0 resends!):
+      try await cmdController.startGroupNewTopicForTesting(groupId: cmdGroup.id)
+      let dvRetry = dedicatedViewsByAcc["acc_cmd_1"]!
+      let mvRetry = mainViewsByAcc["acc_cmd_1"]!
+      var retryUnsettledSubmitted = false
+      bridgesByAcc["acc_cmd_1"]?.onEvent = { [weak cmdController, weak dvRetry] body in
+        guard let cmdController, let wv = dvRetry?.webView else { return }
+        let evType = (body["type"] as? String) ?? ""
+        if evType == "s6_rows_mounted",
+           let expectedTail = body["tailId"] as? String,
+           let tid = body["threadId"] as? String {
+          Task { @MainActor in
+            for _ in 0..<250 {
+              let tail = cmdController.ledgerSnapshotForTesting.threads
+                .first(where: { $0.threadId == tid })?.confirmedBoundary?.tailId
+              if tail == expectedTail { break }
+              try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            _ = try? await wv.evaluateJavaScript("window.__testAdvanceClock(25000); true")
+          }
+        } else if evType == "s6_unsettled_submitted" {
+          retryUnsettledSubmitted = true
+        }
+      }
+
+      _ = try await dvRetry.webView.evaluateJavaScript(
+        """
+        window.__testMode = 'url_only_unverified';
+        window.__testNextCreatedTid = 'side_unverified_topic1';
+        window.__testResetS6Counters();
+        true
+        """
+      )
+      _ = try await cmdController.sendGroupMessageForTesting(
+        groupId: cmdGroup.id,
+        content: "@Worker1 新话题缺少独立创建证据时应报错且不退回主视图",
+        targetMembers: [cmdMemberKeys[1]]
+      )
+      let unverifiedDrained = await cmdController.waitForGroupTasksForTesting(groupId: cmdGroup.id, timeoutMs: 25_000)
+      let unvInputs = try await evalIntOn(dvRetry.webView, "window.__testRawInputEvents")
+      let unvSubmits = try await evalIntOn(dvRetry.webView, "window.__testSendClicks")
+      let cmdDiskUnv = try JSONDecoder().decode(MuseStoreFile.self, from: Data(contentsOf: cmdController.storeFileUrlForTesting))
+      guard let failedRow = cmdDiskUnv.groupChats.first(where: { $0.id == cmdGroup.id })?.messages.last(where: { $0.role == "assistant" }) else {
+        preconditionFailure("Expected failed assistant row after unverified new-chat click")
+      }
+      precondition(
+        unverifiedDrained &&
+          cmdController.ensureAccountViewCallCountForTesting == 0 &&
+          unvInputs == 0 &&
+          unvSubmits == 0 &&
+          failedRow.status == "error" &&
+          (cmdDiskUnv.groupChats.first(where: { $0.id == cmdGroup.id })?.threadBindings.isEmpty == true),
+        "Expected unverified new-chat click to fail closed with 0 binds, 0 inputs, 0 submits, and 0 ensureAccountView calls"
+      )
+
+      // Now switch dedicated view back to a clean pre-create route with official evidence and run `retryGroupMessage`:
+      _ = try await dvRetry.webView.evaluateJavaScript(
+        """
+        history.pushState({}, '', '/thread/main_entry_1_topic1');
+        window.__testMode = 'official';
+        window.__s6AllocThreadId = 'side_cmd_1_topic1';
+        window.__testNextCreatedTid = 'side_cmd_1_topic1';
+        window.__testResetS6Counters();
+        true
+        """
+      )
+      _ = try await cmdController.retryGroupMessageForTesting(groupId: cmdGroup.id, messageId: failedRow.id)
+      let retryOkDrained = await cmdController.waitForGroupTasksForTesting(groupId: cmdGroup.id, timeoutMs: 25_000)
+      let retrySideSends = try await evalIntOn(dvRetry.webView, "window.__testSubmitsForThread('side_cmd_1_topic1')")
+      let mvRetryIn = try await evalIntOn(mvRetry.webView, "window.__testRawInputEvents")
+      let mvRetrySend = try await evalIntOn(mvRetry.webView, "window.__testSendClicks")
+      let cmdDiskRetryOk = try JSONDecoder().decode(MuseStoreFile.self, from: Data(contentsOf: cmdController.storeFileUrlForTesting))
+      let retriedRowDisk = cmdDiskRetryOk.groupChats.first(where: { $0.id == cmdGroup.id })?.messages.first(where: { $0.id == failedRow.id })
+      precondition(
+        retryOkDrained &&
+          cmdController.ensureAccountViewCallCountForTesting == 0 &&
+          retrySideSends == 1 &&
+          mvRetryIn == 0 &&
+          mvRetrySend == 0 &&
+          retriedRowDisk?.status == "done" &&
+          !(retriedRowDisk?.content.isEmpty ?? true),
+        "Expected retryGroupMessage to succeed on the same dedicated view with 1 side-chat submit and 0 main-view touches"
+      )
+
+      // Next, submit a turn with unknown receipt (`unsettled_no_receipt`), stop local polling, and invoke `retryGroupMessage`:
+      // retry MUST perform read-only reconciliation ONLY (0 inputs, 0 resends!):
+      retryUnsettledSubmitted = false
+      _ = try await dvRetry.webView.evaluateJavaScript(
+        """
+        window.__testMode = 'unsettled_no_receipt';
+        window.__testResetS6Counters();
+        true
+        """
+      )
+      _ = try await cmdController.sendGroupMessageForTesting(
+        groupId: cmdGroup.id,
+        content: "@Worker1 回执未明时点击重试只核对不补发",
+        targetMembers: [cmdMemberKeys[1]]
+      )
+      for _ in 0..<250 {
+        if retryUnsettledSubmitted,
+           cmdController.ledgerSnapshotForTesting.threads
+             .first(where: { $0.threadId == "side_cmd_1_topic1" })?.pendingAttempt != nil {
+          break
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+      }
+      guard let unsettledRowId = cmdController.currentStoreForTesting.groupChats
+        .first(where: { $0.id == cmdGroup.id })?.messages
+        .last(where: { $0.role == "assistant" })?.id else {
+        preconditionFailure("Expected unsettled assistant row")
+      }
+      cmdController.stopGroupGenerationForTesting(groupId: cmdGroup.id)
+      _ = await cmdController.waitForGroupTasksForTesting(groupId: cmdGroup.id, timeoutMs: 10_000)
+
+      _ = try await dvRetry.webView.evaluateJavaScript(
+        """
+        window.__testMode = 'passive';
+        window.__testResetS6Counters();
+        true
+        """
+      )
+      _ = try await cmdController.retryGroupMessageForTesting(groupId: cmdGroup.id, messageId: unsettledRowId)
+      let unsettledRetryDrained = await cmdController.waitForGroupTasksForTesting(groupId: cmdGroup.id, timeoutMs: 20_000)
+      let unsettledRetryInputs = try await evalIntOn(dvRetry.webView, "window.__testRawInputEvents")
+      let unsettledRetryFills = try await evalIntOn(dvRetry.webView, "window.__testComposerFills")
+      let unsettledRetrySends = try await evalIntOn(dvRetry.webView, "window.__testSendClicks")
+      let mvAfterUnsettledIn = try await evalIntOn(mvRetry.webView, "window.__testRawInputEvents")
+      let mvAfterUnsettledSend = try await evalIntOn(mvRetry.webView, "window.__testSendClicks")
+      let mvAfterUnsettledIntact = try await evalBoolOn(
+        mvRetry.webView,
+        "window.__testVerifyMainDraftAndAttachment('主聊草稿_成员1', 'main-spec-1.png')"
+      )
+      let cmdDiskUnsettledRetry = try JSONDecoder().decode(MuseStoreFile.self, from: Data(contentsOf: cmdController.storeFileUrlForTesting))
+      let unsettledRowAfterRetry = cmdDiskUnsettledRetry.groupChats
+        .first(where: { $0.id == cmdGroup.id })?.messages
+        .first(where: { $0.id == unsettledRowId })
+      let unsettledLedgerRec = cmdDiskUnsettledRetry.groupThreadLedger.threads
+        .first(where: { $0.threadId == "side_cmd_1_topic1" })
+      precondition(
+        unsettledRetryDrained &&
+          cmdController.ensureAccountViewCallCountForTesting == 0 &&
+          unsettledRetryInputs == 0 &&
+          unsettledRetryFills == 0 &&
+          unsettledRetrySends == 0 &&
+          mvAfterUnsettledIn == 0 &&
+          mvAfterUnsettledSend == 0 &&
+          mvAfterUnsettledIntact &&
+          unsettledRowAfterRetry?.status == "error" &&
+          (unsettledRowAfterRetry?.error?.contains("上一轮发送回执未确认") == true) &&
+          unsettledLedgerRec?.pendingAttempt != nil,
+        "Expected retryGroupMessage on unsettled turn to reconcile read-only with 0 inputs, 0 resends, and preserved pendingAttempt"
+      )
+      print("PASS WKWebView 6B-3 (旁聊未确认报错+重试专用视图+回执未明不补发): unverified=0 sends, retry=1 side send, unsettled retry=0 inputs/0 resends, ensureAccountViewCalls=0")
+    }
+
+    // -------------------------------------------------------------------------
+    // 6C. Page-Switch Retry (`no_composer` -> route switch), Post-Fill Delayed
+    //     Click (`submitDelay` -> route switch), and Enter Fallbacks (450ms
+    //     post-first-click no-receipt + `attempt == 40` disabled-button Enter)
+    //     on NO-mode-arg, NO-env-var Candidate `AppController`:
+    //     0 main-chat inputs, 0 main-chat submits, 0 main-chat Enter events,
+    //     and main-chat draft + file attachment 100% unchanged!
+    // -------------------------------------------------------------------------
+    do {
+      #if MUSE_POC_CANDIDATE_BUILD
+      precondition(
+        ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_GROUP_WEBVIEW"] == nil,
+        "6C must run with MUSE_SWITCHER_POC_GROUP_WEBVIEW unset"
+      )
+      #endif
+      let s6cDir = tempRoot.appendingPathComponent("s6c-route-switch-hazards", isDirectory: true)
+      let s6cCtrl = AppController(userDataDir: s6cDir)
+      precondition(s6cCtrl.POC_GROUP_WEBVIEW_ENABLED, "Expected candidate default ON in 6C")
+      s6cCtrl.groupWakeSettleDelayNs = 10_000_000
+      s6cCtrl.groupSendRetryDelayNs = 12_000_000
+      s6cCtrl.groupPollIntervalNs = 25_000_000
+      s6cCtrl.groupCreatePollIntervalNs = 15_000_000
+
+      let s6cAcc = MuseAccountRecord(
+        id: "acc_s6c",
+        alias: "HazardGuardMuse",
+        email: nil,
+        displayName: "HazardGuardMuse",
+        note: "",
+        createdAtMs: 1_700_000_020_000,
+        autoAlias: false,
+        proxyUrl: nil,
+        timezone: nil,
+        avatarUrl: nil,
+        quotaText: nil,
+        quotaPercent: 80,
+        quotaDetail: nil,
+        authState: "authenticated",
+        cookieExpiresAtMs: nil,
+        cookieSessionOnly: true,
+        lastSyncedAtMs: nil
+      )
+      let s6cKey = MemberKey(kind: "muse", id: s6cAcc.id)
+      let s6cGroup = GroupChatRecord(
+        id: "g_s6c_hazards",
+        name: "Route Switch & Delayed Click/Enter Guard Group",
+        members: [s6cKey],
+        createdAtMs: 1_700_000_020_100,
+        messages: [],
+        sharedContext: "",
+        sharedSkills: [],
+        memberRoles: [],
+        workflowMode: "parallel",
+        maxRelayHops: 2,
+        threadBindings: []
+      )
+
+      let ded6C = WarmMuseView(
+        accountId: s6cAcc.id,
+        account: s6cAcc,
+        frame: viewFrame,
+        controller: s6cCtrl,
+        role: .group,
+        websiteDataStoreOverride: .nonPersistent(),
+        preInitUserScriptForTesting: s6FetchStubJs
+      )
+      let main6C = WarmMuseView(
+        accountId: s6cAcc.id,
+        account: s6cAcc,
+        frame: viewFrame,
+        controller: s6cCtrl,
+        role: .main,
+        websiteDataStoreOverride: .nonPersistent(),
+        preInitUserScriptForTesting: s6FetchStubJs
+      )
+      hostWindow.contentView?.addSubview(ded6C.webView)
+      hostWindow.contentView?.addSubview(main6C.webView)
+      let bridge6C = OfflineEventBridge()
+      ded6C.webView.configuration.userContentController.add(bridge6C, name: "offlineEvent")
+      defer {
+        ded6C.webView.configuration.userContentController.removeScriptMessageHandler(forName: "offlineEvent")
+        s6cCtrl.teardownOfflineViewsForTesting()
+      }
+
+      let mainDraftLong = "主聊超过二十字的重要长草稿_切页重试延迟点击回车均不可覆盖或提交"
+      let mainFileName = "main-draft-spec.png"
+
+      ded6C.webView.loadHTMLString(
+        makeS6PageHtml(allocTid: "side_s6c_base", initialMode: "official", replyPrefix: "基线旁聊确认"),
+        baseURL: URL(string: "https://muse.ai/thread/main_s6c_entry")!
+      )
+      main6C.webView.loadHTMLString(
+        makeS6PageHtml(allocTid: "main_unused_6c", initialMode: "passive"),
+        baseURL: URL(string: "https://muse.ai/thread/main_s6c")!
+      )
+      s6cCtrl.configureOfflineTestEnvironment(
+        account: s6cAcc,
+        group: s6cGroup,
+        dedicatedView: ded6C,
+        mainView: main6C
+      )
+      try await waitForOfflineViewReady(ded6C, on: s6cCtrl, expectSessionSource: true)
+      try await waitForOfflineViewReady(main6C, on: s6cCtrl, expectSessionSource: true)
+
+      _ = try await main6C.webView.evaluateJavaScript(
+        """
+        window.__testSeedMainDraftAndAttachment(\(jsQuoted(mainDraftLong)), \(jsQuoted(mainFileName)));
+        window.__testResetS6Counters();
+        true
+        """
+      )
+      var s6cFirstClickSwitched = false
+      bridge6C.onEvent = { [weak s6cCtrl, weak ded6C] body in
+        guard let s6cCtrl, let wv = ded6C?.webView else { return }
+        let evType = (body["type"] as? String) ?? ""
+        if evType == "s6_rows_mounted",
+           let expectedTail = body["tailId"] as? String,
+           let tid = body["threadId"] as? String {
+          Task { @MainActor in
+            for _ in 0..<250 {
+              let tail = s6cCtrl.ledgerSnapshotForTesting.threads
+                .first(where: { $0.threadId == tid })?.confirmedBoundary?.tailId
+              if tail == expectedTail { break }
+              try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            _ = try? await wv.evaluateJavaScript("window.__testAdvanceClock(25000); true")
+          }
+        } else if evType == "s6_unsettled_submitted" {
+          s6cFirstClickSwitched = true
+        }
+      }
+      s6cCtrl.resetEnsureAccountViewCallCountForTesting()
+
+      // Seed confirmed side chat `side_s6c_base` via normal Turn 1:
+      _ = try await s6cCtrl.sendGroupMessageForTesting(groupId: s6cGroup.id, content: "建立已确认旁聊基线")
+      let seed6CDrained = await s6cCtrl.waitForGroupTasksForTesting(groupId: s6cGroup.id, timeoutMs: 25_000)
+      precondition(seed6CDrained, "Failed to seed confirmed side chat in 6C")
+
+      func assertMainChatCompletelyUntouched(onDedMainTid dedMainTid: String, stepLabel: String) async throws {
+        let mvIn = try await evalIntOn(main6C.webView, "window.__testRawInputEvents")
+        let mvSend = try await evalIntOn(main6C.webView, "window.__testSendClicks")
+        let mvEnter = try await evalIntOn(main6C.webView, "window.__testEnterKeyEvents")
+        let mvFiles = try await evalIntOn(main6C.webView, "window.__testFileChanges")
+        let mvIntact = try await evalBoolOn(
+          main6C.webView,
+          "window.__testVerifyMainDraftAndAttachment(\(jsQuoted(mainDraftLong)), \(jsQuoted(mainFileName)))"
+        )
+        let dedMainIn = try await evalIntOn(ded6C.webView, "window.__testInputsForThread(\(jsQuoted(dedMainTid)))")
+        let dedMainSend = try await evalIntOn(ded6C.webView, "window.__testSubmitsForThread(\(jsQuoted(dedMainTid)))")
+        let dedMainEnter = try await evalIntOn(ded6C.webView, "window.__testEntersForThread(\(jsQuoted(dedMainTid)))")
+        let dedMainFiles = try await evalIntOn(ded6C.webView, "window.__testFileChangesForThread(\(jsQuoted(dedMainTid)))")
+        let dedMainIntact = try await evalBoolOn(
+          ded6C.webView,
+          "window.__testVerifyMainDraftAndAttachment(\(jsQuoted(mainDraftLong)), \(jsQuoted(mainFileName)))"
+        )
+        precondition(
+          s6cCtrl.ensureAccountViewCallCountForTesting == 0 &&
+            mvIn == 0 && mvSend == 0 && mvEnter == 0 && mvFiles == 0 && mvIntact &&
+            dedMainIn == 0 && dedMainSend == 0 && dedMainEnter == 0 && dedMainFiles == 0 && dedMainIntact,
+          "Main chat touched in \(stepLabel): mainWin=(in:\(mvIn),send:\(mvSend),enter:\(mvEnter),files:\(mvFiles),intact:\(mvIntact)), dedMain[\(dedMainTid)]=(in:\(dedMainIn),send:\(dedMainSend),enter:\(dedMainEnter),files:\(dedMainFiles),intact:\(dedMainIntact))"
+        )
+      }
+
+      // --- 6C-1: 切页重试 (`no_composer` on side chat -> route switches to `/thread/main_s6c` before retry) ---
+      _ = try await ded6C.webView.evaluateJavaScript(
+        """
+        document.getElementById('composer').style.display = 'none';
+        window.__sawNoComposerAttempt = false;
+        window.__hazardMainTid = 'main_s6c';
+        window.__hazardMainDraft = \(jsQuoted(mainDraftLong));
+        window.__hazardMainFile = \(jsQuoted(mainFileName));
+        window.__hazardMode = 'no_composer_then_switch';
+        window.__testResetS6Counters();
+        true
+        """
+      )
+      _ = try await s6cCtrl.sendGroupMessageForTesting(
+        groupId: s6cGroup.id,
+        content: "切页重试时绝不能覆盖主聊草稿或提交到主聊"
+      )
+      let drained6C1 = await s6cCtrl.waitForGroupTasksForTesting(groupId: s6cGroup.id, timeoutMs: 25_000)
+      let sawNoComp6C1 = try await evalBoolOn(ded6C.webView, "Boolean(window.__sawNoComposerAttempt)")
+      precondition(drained6C1 && sawNoComp6C1, "Expected 6C-1 no_composer retry path to execute and drain")
+      try await assertMainChatCompletelyUntouched(onDedMainTid: "main_s6c", stepLabel: "6C-1 (切页重试)")
+      print("PASS WKWebView 6C-1 (切页重试 no_composer->切主聊): mainInputs=0, mainSubmits=0, mainEnters=0, draft & attachment intact")
+
+      // --- 6C-2: 延迟点击 (Post-fill route switch during 360ms `submitDelay` before `trySubmit(0)` clicks Send) ---
+      let onePxPngDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+      _ = try await ded6C.webView.evaluateJavaScript(
+        """
+        history.pushState({}, '', '/thread/side_s6c_base');
+        document.getElementById('composer').style.display = 'inline-block';
+        window.__testSeedMainDraftAndAttachment('', 'placeholder-reset.png');
+        document.getElementById('file-in').value = '';
+        document.getElementById('att-chip').setAttribute('data-att-name', '');
+        document.getElementById('att-chip').textContent = '';
+        window.__hazardMainTid = 'main_s6c_delay';
+        window.__hazardMainDraft = \(jsQuoted(mainDraftLong));
+        window.__hazardMainFile = \(jsQuoted(mainFileName));
+        window.__hazardMode = 'switch_before_delayed_click';
+        window.__testResetS6Counters();
+        true
+        """
+      )
+      _ = try await s6cCtrl.sendGroupMessageForTesting(
+        groupId: s6cGroup.id,
+        content: "填入后在延迟点击前切回主聊不应误点主聊发送",
+        attachments: [
+          GroupChatAttachment(name: "group-chart.png", mimeType: "image/png", dataUrl: onePxPngDataUrl, sizeBytes: 68)
+        ]
+      )
+      // Wait > 360ms `submitDelay` (`520ms`) so `trySubmit(0)` definitely executes against the switched route:
+      try await Task.sleep(nanoseconds: 520_000_000)
+      s6cCtrl.stopGroupGenerationForTesting(groupId: s6cGroup.id)
+      _ = await s6cCtrl.waitForGroupTasksForTesting(groupId: s6cGroup.id, timeoutMs: 10_000)
+      let totalSends6C2 = try await evalIntOn(ded6C.webView, "window.__testSendClicks")
+      precondition(totalSends6C2 == 0, "Expected delayed click to cancel on route_changed with 0 send clicks, got \(totalSends6C2)")
+      try await assertMainChatCompletelyUntouched(onDedMainTid: "main_s6c_delay", stepLabel: "6C-2 (延迟点击)")
+      print("PASS WKWebView 6C-2 (填入后切页延迟点击拦截): delayed click cancelled (sendClicks=0), mainInputs=0, mainSubmits=0, draft & attachment intact")
+
+      // Reconcile 6C-2's unsubmitted job cleanly on `/thread/side_s6c_base` (`revoked_before_submit`), then test 6C-3a & 6C-3b:
+      _ = try await ded6C.webView.evaluateJavaScript(
+        """
+        history.pushState({}, '', '/thread/side_s6c_base');
+        window.__hazardMode = '';
+        window.__testMode = 'official';
+        true
+        """
+      )
+
+      // --- 6C-3a: 首次点击无回执后切页 -> 450ms 回车补发防护 (`strictGuard` disables post-click Enter fallback) ---
+      s6cFirstClickSwitched = false
+      _ = try await ded6C.webView.evaluateJavaScript(
+        """
+        window.__hazardMainTid = 'main_s6c_enter_450';
+        window.__hazardMainDraft = \(jsQuoted(mainDraftLong));
+        window.__hazardMainFile = \(jsQuoted(mainFileName));
+        window.__hazardMode = 'first_click_no_receipt_then_switch';
+        window.__testResetS6Counters();
+        true
+        """
+      )
+      _ = try await s6cCtrl.sendGroupMessageForTesting(
+        groupId: s6cGroup.id,
+        content: "首次点击无回执后切页绝不能在450ms后对主聊长草稿按回车"
+      )
+      for _ in 0..<150 {
+        if s6cFirstClickSwitched { break }
+        try await Task.sleep(nanoseconds: 15_000_000)
+      }
+      // Wait 620ms (> 450ms post-click fallback window!) after the first click switched route to `/thread/main_s6c_enter_450`:
+      try await Task.sleep(nanoseconds: 620_000_000)
+      s6cCtrl.stopGroupGenerationForTesting(groupId: s6cGroup.id)
+      _ = await s6cCtrl.waitForGroupTasksForTesting(groupId: s6cGroup.id, timeoutMs: 10_000)
+      precondition(s6cFirstClickSwitched, "Expected 6C-3a first click to occur on side chat before switching to main chat")
+      try await assertMainChatCompletelyUntouched(onDedMainTid: "main_s6c_enter_450", stepLabel: "6C-3a (首次点击无回执后切页450ms回车)")
+
+      // --- 6C-3b: 发送按钮不可用 -> `trySubmit(40)` 延迟回车回退切页拦截 (`strictGuard && submitBlockedReason()`) ---
+      try await s6cCtrl.startGroupNewTopicForTesting(groupId: s6cGroup.id)
+      _ = try await ded6C.webView.evaluateJavaScript(
+        """
+        history.pushState({}, '', '/thread/main_s6c_topic1_entry');
+        document.getElementById('feed').innerHTML = '';
+        window.__hazardMode = '';
+        window.__testMode = 'official';
+        window.__s6AllocThreadId = 'side_s6c_topic1';
+        window.__testNextCreatedTid = 'side_s6c_topic1';
+        window.__testResetS6Counters();
+        true
+        """
+      )
+      _ = try await s6cCtrl.sendGroupMessageForTesting(groupId: s6cGroup.id, content: "新话题旁聊首问确认")
+      let seed3bDrained = await s6cCtrl.waitForGroupTasksForTesting(groupId: s6cGroup.id, timeoutMs: 25_000)
+      precondition(seed3bDrained, "Failed to seed side_s6c_topic1 for 6C-3b")
+
+      _ = try await ded6C.webView.evaluateJavaScript(
+        """
+        document.getElementById('send').disabled = true;
+        window.__hazardMainTid = 'main_s6c_enter_fallback';
+        window.__hazardMainDraft = \(jsQuoted(mainDraftLong));
+        window.__hazardMainFile = \(jsQuoted(mainFileName));
+        window.__hazardMode = 'switch_before_enter_fallback';
+        window.__testResetS6Counters();
+        true
+        """
+      )
+      _ = try await s6cCtrl.sendGroupMessageForTesting(
+        groupId: s6cGroup.id,
+        content: "按钮禁用进入回车回退倒计时期间切页绝不能对主聊草稿按回车"
+      )
+      // Wait 4300ms (> 60ms submitDelay + 40 * 100ms = 4060ms) so `trySubmit(40)` Enter fallback timer fires:
+      try await Task.sleep(nanoseconds: 4_300_000_000)
+      s6cCtrl.stopGroupGenerationForTesting(groupId: s6cGroup.id)
+      _ = await s6cCtrl.waitForGroupTasksForTesting(groupId: s6cGroup.id, timeoutMs: 10_000)
+      let totalEnters6C3b = try await evalIntOn(ded6C.webView, "window.__testEnterKeyEvents")
+      let totalSends6C3b = try await evalIntOn(ded6C.webView, "window.__testSendClicks")
+      precondition(
+        totalEnters6C3b == 0 && totalSends6C3b == 0,
+        "Expected trySubmit(40) Enter fallback to cancel on route_changed with 0 Enter events and 0 clicks, got enters=\(totalEnters6C3b), sends=\(totalSends6C3b)"
+      )
+      try await assertMainChatCompletelyUntouched(onDedMainTid: "main_s6c_enter_fallback", stepLabel: "6C-3b (按钮不可用延迟回车回退)")
+      print("PASS WKWebView 6C-3 (首次点击无回执450ms回车与按钮不可用延迟回车回退): mainInputs=0, mainSubmits=0, mainEnters=0, draft & attachment intact")
     }
   }
 }

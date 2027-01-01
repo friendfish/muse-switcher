@@ -28,26 +28,38 @@ private let SPLIT_DIVIDER_WIDTH: CGFloat = 6
 private let MAX_WARM_VIEWS = 8
 
 // PoC (friendfish/muse-switcher#1): dedicated group-chat WKWebView per account.
-// Default OFF; enable with MUSE_SWITCHER_POC_GROUP_WEBVIEW=1 in the process
-// environment (e.g. `open --env MUSE_SWITCHER_POC_GROUP_WEBVIEW=1 "dist/Muse Switcher.app"`).
-// When off, group turns keep using the account's main warm-pool view exactly as before.
-private let ENV_POC_GROUP_WEBVIEW_ENABLED =
-  ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_GROUP_WEBVIEW"] == "1"
+// Release builds (`npm run build:app`) keep the global switch OFF by default; enable explicitly
+// with `MUSE_SWITCHER_POC_GROUP_WEBVIEW=1` (e.g. `open --env MUSE_SWITCHER_POC_GROUP_WEBVIEW=1 "dist/Muse Switcher.app"`).
+// Separate Candidate Builds (`-DMUSE_POC_CANDIDATE_BUILD`, `npm run build:app:candidate`) default
+// ordinary startup (no mode parameter, no environment variable) to the verified dedicated view,
+// while preserving explicit `MUSE_SWITCHER_POC_GROUP_WEBVIEW=0` (`false`/`no`) for baseline comparison.
+#if MUSE_POC_CANDIDATE_BUILD
+let IS_POC_CANDIDATE_BUILD = true
+#else
+let IS_POC_CANDIDATE_BUILD = false
+#endif
+
+func resolveDefaultPocGroupWebViewEnabled(
+  environment: [String: String] = ProcessInfo.processInfo.environment,
+  candidateBuildDefault: Bool = IS_POC_CANDIDATE_BUILD
+) -> Bool {
+  GroupSession.resolveDefaultPocGroupWebViewEnabled(
+    environment: environment,
+    candidateBuildDefault: candidateBuildDefault
+  )
+}
 
 // PoC P05b opt-in remote-stop experiment modes (effective only when POC_GROUP_WEBVIEW_ENABLED,
 // and authorized strictly per call on explicit stopGroupGeneration):
 // - unset / "none": fail-closed default, never clicks page stop button or aborts streams
 // - "current_turn": clicks only when a unique generation-specific stop control is inside the pinned turn's tail assistant row
 // - "abort_stream": aborts only a unique in-flight generation POST stream independently proven to match thread + current turn
-private let POC_GROUP_STOP_MODE: GroupSession.StopMode = {
-  guard ENV_POC_GROUP_WEBVIEW_ENABLED else { return .none }
-  switch ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_STOP_MODE"]?
-    .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-  case "current_turn": return .currentTurn
-  case "abort_stream": return .abortStream
-  default: return .none
-  }
-}()
+func resolveConfiguredPocStopMode(
+  pocEnabled: Bool,
+  environment: [String: String] = ProcessInfo.processInfo.environment
+) -> GroupSession.StopMode {
+  GroupSession.resolveConfiguredPocStopMode(pocEnabled: pocEnabled, environment: environment)
+}
 
 enum WarmMuseViewRole {
   case main
@@ -128,6 +140,7 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
     self.role = role
     self.controller = owningController
     let POC_GROUP_WEBVIEW_ENABLED = owningController.POC_GROUP_WEBVIEW_ENABLED
+    let POC_GROUP_STOP_MODE = owningController.effectivePocStopMode
     let store: WKWebsiteDataStore
     if let overrideStore = websiteDataStoreOverride {
       store = overrideStore
@@ -744,6 +757,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   var pocStopModeOverrideForTesting: GroupSession.StopMode?
   var pollFrameTimeoutOverrideNsForTesting: UInt64?
   var onPollFrameDispatchedForTesting: ((String) -> Void)?
+  var makeOfflineGroupViewForTesting: ((String, MuseAccountRecord) -> WarmMuseView)?
+  private(set) var ensureAccountViewCallCountForTesting: Int = 0
   private var observedMainChatThreadIds: [String: Set<String>] = [:]
   private var externalAgentGenerations: [String: Int] = [:]
   private var groupMemberEpochs: [String: Int] = [:]
@@ -799,12 +814,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
   let POC_GROUP_WEBVIEW_ENABLED: Bool
 
+  var effectivePocStopMode: GroupSession.StopMode {
+    pocStopModeOverrideForTesting ?? resolveConfiguredPocStopMode(pocEnabled: POC_GROUP_WEBVIEW_ENABLED)
+  }
+
   convenience override init() {
     let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
     self.init(userDataDir: appSupport.appendingPathComponent("MuseSwitcher", isDirectory: true))
   }
 
-  init(userDataDir: URL, pocGroupWebViewEnabled: Bool = ENV_POC_GROUP_WEBVIEW_ENABLED) {
+  init(
+    userDataDir: URL,
+    pocGroupWebViewEnabled: Bool = resolveDefaultPocGroupWebViewEnabled()
+  ) {
     self.POC_GROUP_WEBVIEW_ENABLED = pocGroupWebViewEnabled
     self.userDataDir = userDataDir
     self.storeUrl = userDataDir.appendingPathComponent("muse-switcher-store.json")
@@ -852,30 +874,114 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   var currentStoreForTesting: MuseStoreFile { store }
   var ledgerSnapshotForTesting: GroupThreadLedgerSnapshot { pendingTurnLedger.snapshot() }
 
+  func resetEnsureAccountViewCallCountForTesting() {
+    ensureAccountViewCallCountForTesting = 0
+  }
+
   func configureOfflineTestEnvironment(
     account: MuseAccountRecord,
     group: GroupChatRecord,
     dedicatedView: WarmMuseView? = nil,
     mainView: WarmMuseView? = nil
   ) {
-    store.accounts = [account]
+    var dedMap: [String: WarmMuseView] = [:]
+    if let dedicatedView { dedMap[account.id] = dedicatedView }
+    var mainMap: [String: WarmMuseView] = [:]
+    if let mainView { mainMap[account.id] = mainView }
+    configureOfflineMultiAccountTestEnvironment(
+      accounts: [account],
+      group: group,
+      dedicatedViews: dedMap,
+      mainViews: mainMap
+    )
+  }
+
+  func configureOfflineMultiAccountTestEnvironment(
+    accounts: [MuseAccountRecord],
+    group: GroupChatRecord,
+    dedicatedViews: [String: WarmMuseView] = [:],
+    mainViews: [String: WarmMuseView] = [:]
+  ) {
+    store.accounts = accounts
     store.groupChats = [group]
-    groupSessions[account.id] = GroupSession()
-    if let dedicatedView {
-      groupPool[account.id] = dedicatedView
-    } else {
-      groupPool.removeValue(forKey: account.id)
-    }
-    if let mainView {
-      warmPool[account.id] = mainView
-    } else {
-      warmPool.removeValue(forKey: account.id)
+    groupSessions.removeAll()
+    groupPool.removeAll()
+    warmPool.removeAll()
+    for (_, task) in groupPoolIdleTasks { task.cancel() }
+    groupPoolIdleTasks.removeAll()
+    for acc in accounts {
+      groupSessions[acc.id] = GroupSession()
+      if let ded = dedicatedViews[acc.id] {
+        groupPool[acc.id] = ded
+      }
+      if let main = mainViews[acc.id] {
+        warmPool[acc.id] = main
+      }
     }
     pendingTurnLedger = GroupSession.PendingTurnLedger(
       restoring: store.groupThreadLedger,
       existingGroups: store.groupChats
     )
     _ = StorePersistence.saveAtomic(store, to: storeUrl)
+  }
+
+  func teardownOfflineViewsForTesting() {
+    for (_, task) in groupPoolIdleTasks { task.cancel() }
+    groupPoolIdleTasks.removeAll()
+    for (_, entry) in groupPool {
+      entry.sessionObserver?.detach()
+      entry.suspendTask?.cancel()
+      entry.webView.stopLoading()
+      entry.webView.removeFromSuperview()
+    }
+    groupPool.removeAll()
+    for (_, entry) in warmPool {
+      entry.sessionObserver?.detach()
+      entry.suspendTask?.cancel()
+      entry.webView.stopLoading()
+      entry.webView.removeFromSuperview()
+    }
+    warmPool.removeAll()
+  }
+
+  @discardableResult
+  func sendGroupMessageForTesting(
+    groupId: String,
+    content: String,
+    targetMembers: [MemberKey]? = nil,
+    autoChannels: [String]? = nil,
+    attachments: [GroupChatAttachment]? = nil,
+    quote: GroupQuoteRef? = nil,
+    discussionRounds: Int = 1
+  ) async throws -> ManagerSnapshot {
+    try await sendGroupMessage(
+      groupId: groupId,
+      content: content,
+      targetMembers: targetMembers,
+      autoChannels: autoChannels,
+      attachments: attachments,
+      quote: quote,
+      discussionRounds: discussionRounds
+    )
+  }
+
+  @discardableResult
+  func retryGroupMessageForTesting(
+    groupId: String,
+    messageId: String
+  ) async throws -> ManagerSnapshot {
+    try await retryGroupMessage(groupId: groupId, messageId: messageId)
+  }
+
+  func waitForGroupTasksForTesting(groupId: String, timeoutMs: Int = 30_000) async -> Bool {
+    let checks = max(1, timeoutMs / 20)
+    for _ in 0..<checks {
+      if activeGroupTasks[groupId]?.isEmpty ?? true {
+        return true
+      }
+      try? await Task.sleep(nanoseconds: 20_000_000)
+    }
+    return activeGroupTasks[groupId]?.isEmpty ?? true
   }
 
   func attachOfflineViewsForTesting(
@@ -2289,6 +2395,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       existing.lastUsedMs = nowMs()
       return existing
     }
+    if let factory = makeOfflineGroupViewForTesting {
+      let entry = factory(accountId, acc)
+      groupPool[accountId] = entry
+      return entry
+    }
     let entry = WarmMuseView(accountId: accountId, account: acc, frame: currentStageFrame(), controller: self, role: .group)
     groupPool[accountId] = entry
     entry.webView.isHidden = false
@@ -2344,6 +2455,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     initialCookies: [CookieSpec]? = nil,
     clearBeforeImport: Bool = false
   ) async throws -> WarmMuseView {
+    ensureAccountViewCallCountForTesting += 1
     guard let acc = store.accounts.first(where: { $0.id == accountId }) else { throw AppError("账号不存在") }
     if let existing = warmPool[accountId], initialCookies == nil {
       existing.lastUsedMs = nowMs()
@@ -5502,7 +5614,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         $0.role == "assistant" && ($0.status == "sending" || $0.status == "streaming") && $0.sender?.kind == "muse"
       }
       let diagEnabled = ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_STOP_DIAGNOSTICS"] == "1"
-      let configuredStopMode = pocStopModeOverrideForTesting ?? POC_GROUP_STOP_MODE
+      let configuredStopMode = effectivePocStopMode
       let requestedMode: GroupSession.StopMode = allowExperimentalStop ? configuredStopMode : .none
       for accId in Set(activeMsgs.compactMap { $0.sender?.id }) {
         guard let entry = groupTurnView(forAccountId: accId) else { continue }
