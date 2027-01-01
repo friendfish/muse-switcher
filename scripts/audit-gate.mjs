@@ -536,14 +536,22 @@ assert(
 );
 
 const buildAppSh = read("scripts/build-app.sh");
+const buildDmgSh = read("scripts/build-dmg.sh");
 const testGroupSessionSh = read("scripts/test-group-session.sh");
 const pkgJson = read("package.json");
+const hasEmptyBashArray = [buildAppSh, buildDmgSh, testGroupSessionSh].some((sh) =>
+  /^[ \t]*[A-Za-z_][A-Za-z0-9_]*=\(\s*\)/m.test(sh)
+);
 assert(
-  pkgJson.includes('"build:app": "bash scripts/build-app.sh"') &&
+  !hasEmptyBashArray &&
+    pkgJson.includes('"build:app": "bash scripts/build-app.sh"') &&
     pkgJson.includes('"build:app:candidate": "bash scripts/build-app.sh --candidate"') &&
     buildAppSh.includes('if [[ "${1:-}" == "--candidate" ]]; then') &&
     buildAppSh.includes('OUT_ROOT="$ROOT_DIR/dist/candidate"') &&
-    buildAppSh.includes("SWIFT_EXTRA_FLAGS=(-DMUSE_POC_CANDIDATE_BUILD)") &&
+    buildAppSh.includes("SWIFT_FLAGS=(-O -DMUSE_POC_CANDIDATE_BUILD)") &&
+    buildAppSh.includes("SWIFT_FLAGS=(-O)") &&
+    buildAppSh.includes('swiftc "${SWIFT_FLAGS[@]}" \\') &&
+    !buildAppSh.includes("SWIFT_EXTRA_FLAGS") &&
     testGroupSessionSh.includes("-DMUSE_POC_CANDIDATE_BUILD") &&
     testGroupSessionSh.includes('env -u MUSE_SWITCHER_POC_GROUP_WEBVIEW "$BUILD_DIR/GroupControllerWebKitTests"') &&
     macGroupSession.includes("static func resolveDefaultPocGroupWebViewEnabled(") &&
@@ -553,7 +561,7 @@ assert(
     macGroupWebKitTests.includes("no_composer_then_switch") &&
     macGroupWebKitTests.includes("switch_before_delayed_click") &&
     macGroupWebKitTests.includes("switch_before_enter_fallback"),
-  "macOS candidate build defaults ordinary startup (no mode param, no env var) to verified dedicated group WebView while keeping release build default OFF and explicit MUSE_SWITCHER_POC_GROUP_WEBVIEW=0 comparison"
+  "macOS candidate & release build scripts stay Bash 3.2 set -u compatible (non-empty SWIFT_FLAGS, 0 empty arrays) while keeping release default OFF and candidate ordinary startup ON"
 );
 
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);

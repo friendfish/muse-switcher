@@ -9,11 +9,11 @@ if [[ "${1:-}" == "--candidate" ]]; then
 fi
 if [ "$CANDIDATE_BUILD" -eq 1 ]; then
   OUT_ROOT="$ROOT_DIR/dist/candidate"
-  SWIFT_EXTRA_FLAGS=(-DMUSE_POC_CANDIDATE_BUILD)
+  SWIFT_FLAGS=(-O -DMUSE_POC_CANDIDATE_BUILD)
   BUILD_LABEL="candidate (dedicated group WebView enabled by default; MUSE_SWITCHER_POC_GROUP_WEBVIEW=0 disables)"
 else
   OUT_ROOT="$ROOT_DIR/dist"
-  SWIFT_EXTRA_FLAGS=()
+  SWIFT_FLAGS=(-O)
   BUILD_LABEL="release (global PoC switch OFF by default)"
 fi
 APP_DIR="$OUT_ROOT/${APP_NAME}.app"
@@ -43,8 +43,7 @@ else
   SWIFT_TARGET="arm64-apple-macosx14.0"
 fi
 
-swiftc -O \
-  "${SWIFT_EXTRA_FLAGS[@]}" \
+swiftc "${SWIFT_FLAGS[@]}" \
   -target "$SWIFT_TARGET" \
   -framework AppKit \
   -framework WebKit \
