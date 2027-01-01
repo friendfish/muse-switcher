@@ -9,6 +9,8 @@ struct GroupSession {
     let generation: Int
   }
 
+  static let unverifiedHistoricalBindingError = "历史绑定缺少可复核的旁聊归属，未发送。请重新确认旁聊或开启新话题。"
+
   private(set) var generation = 0
   private(set) var awaitingRecovery = false
   private(set) var pendingLoginVerification = false
@@ -1392,7 +1394,7 @@ struct GroupSession {
         return allowKnownEmpty && requiredBoundary == nil
       }
       guard let boundary = requiredBoundary else {
-        return true
+        return false
       }
       guard isOrderedSubsequence(boundary.requiredBaselineIds, of: pageIds) else {
         return false
@@ -1490,6 +1492,7 @@ struct GroupSession {
     private var nextStopRequestSeq: Int = 1
 
     init(restoring snapshot: GroupThreadLedgerSnapshot = .empty(), existingGroups: [GroupChatRecord] = []) {
+      _ = existingGroups
       self.topicEpochsByGroup = snapshot.topicEpochs
       for rec in snapshot.threads {
         guard !rec.accountId.isEmpty, !Self.isPlaceholderSegment(rec.threadId) else { continue }
@@ -1513,6 +1516,7 @@ struct GroupSession {
             knownEmptyThread: $0.knownEmptyThread
           )
         }
+        guard rec.retired || boundary != nil || pending != nil else { continue }
         threadsByKey[key] = FormalThreadState(
           ownerGroupId: rec.ownerGroupId,
           ownerTopicEpoch: rec.ownerTopicEpoch,
@@ -1541,30 +1545,31 @@ struct GroupSession {
           observedAssistantIds: ph.observedAssistantIds ?? []
         )
       }
-      for g in existingGroups {
-        let epoch = topicEpochsByGroup[g.id] ?? 0
-        for b in g.threadBindings where b.member.kind == "muse" {
-          guard let tid = Self.formalThreadId(fromUrlOrPath: b.threadUrl) else { continue }
-          let key = FormalThreadKey(accountId: b.member.id, threadId: tid)
-          let slot = SlotKey(accountId: b.member.id, groupId: g.id, topicEpoch: epoch)
-          if threadsByKey[key] == nil && activeFormalThreadId(for: slot) == nil && placeholderBySlot[slot] == nil {
-            threadsByKey[key] = FormalThreadState(
-              ownerGroupId: g.id,
-              ownerTopicEpoch: epoch,
-              retired: false,
-              confirmedBoundary: nil,
-              pendingAttempt: nil
-            )
-          }
-        }
-      }
     }
 
     func snapshot() -> GroupThreadLedgerSnapshot {
       let persistedThreads = threadsByKey
         .sorted { ($0.key.accountId, $0.key.threadId) < ($1.key.accountId, $1.key.threadId) }
-        .map { key, state in
-          PersistedFormalThreadRecord(
+        .compactMap { key, state -> PersistedFormalThreadRecord? in
+          // Once storage recovers and saves a full snapshot, explicitly-unsubmitted attempts
+          // awaiting cleanup are excluded so reconstruction from disk preserves the cleanup fact
+          // while keeping `delivery_unknown` (`awaitingUnsubmittedCleanup == false`) unsettled.
+          let effectivePending: PersistedPendingAttempt? = (state.pendingAttempt?.awaitingUnsubmittedCleanup == true)
+            ? nil
+            : state.pendingAttempt.map {
+              PersistedPendingAttempt(
+                jobId: $0.jobId,
+                attemptSeq: $0.attemptSeq,
+                sessionGen: $0.sessionGen,
+                baselineIds: $0.baselineIds,
+                knownEmptyThread: $0.knownEmptyThread
+              )
+            }
+          // Never persist a bare URL without confirmed boundary, unsettled pending attempt, or retirement tombstone.
+          guard state.retired || state.confirmedBoundary != nil || effectivePending != nil else {
+            return nil
+          }
+          return PersistedFormalThreadRecord(
             accountId: key.accountId,
             threadId: key.threadId,
             ownerGroupId: state.ownerGroupId,
@@ -1580,20 +1585,7 @@ struct GroupSession {
                 assistantIds: $0.assistantChainIds.isEmpty ? nil : $0.assistantChainIds
               )
             },
-            // Once storage recovers and saves a full snapshot, explicitly-unsubmitted attempts
-            // awaiting cleanup are excluded so reconstruction from disk preserves the cleanup fact
-            // while keeping `delivery_unknown` (`awaitingUnsubmittedCleanup == false`) unsettled.
-            pendingAttempt: (state.pendingAttempt?.awaitingUnsubmittedCleanup == true)
-              ? nil
-              : state.pendingAttempt.map {
-                PersistedPendingAttempt(
-                  jobId: $0.jobId,
-                  attemptSeq: $0.attemptSeq,
-                  sessionGen: $0.sessionGen,
-                  baselineIds: $0.baselineIds,
-                  knownEmptyThread: $0.knownEmptyThread
-                )
-              }
+            pendingAttempt: effectivePending
           )
         }
       let persistedPlaceholders = placeholderBySlot
@@ -2085,7 +2077,7 @@ struct GroupSession {
             clearCreateAction(slot: slot, matching: operation)
             return .rejected(reason: "目标会话属于主聊、其他群聊或旧话题")
           }
-          guard _verifyOrBindFormalThread(
+          guard bindVerifiedNewFormalThread(
             slot: slot,
             threadId: newTid,
             mainChatThreadIds: mainChatThreadIds,
@@ -2175,36 +2167,7 @@ struct GroupSession {
       return threadsByKey[FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)] == nil
     }
 
-    mutating func verifyOrBindFormalThread(
-      slot: SlotKey,
-      threadId: String,
-      mainChatThreadIds: Set<String> = []
-    ) -> Bool {
-      _verifyOrBindFormalThread(
-        slot: slot,
-        threadId: threadId,
-        mainChatThreadIds: mainChatThreadIds,
-        isDurableWrite: false,
-        persist: { _ in true }
-      )
-    }
-
-    mutating func verifyOrBindFormalThread(
-      slot: SlotKey,
-      threadId: String,
-      mainChatThreadIds: Set<String> = [],
-      persist: (GroupThreadLedgerSnapshot) -> Bool
-    ) -> Bool {
-      _verifyOrBindFormalThread(
-        slot: slot,
-        threadId: threadId,
-        mainChatThreadIds: mainChatThreadIds,
-        isDurableWrite: true,
-        persist: persist
-      )
-    }
-
-    private mutating func _verifyOrBindFormalThread(
+    private mutating func bindVerifiedNewFormalThread(
       slot: SlotKey,
       threadId: String,
       mainChatThreadIds: Set<String>,
@@ -2237,10 +2200,52 @@ struct GroupSession {
       return true
     }
 
-    mutating func checkBeforeSend(
+    /// Unified side-chat reuse verification shared across all pre-navigation, pre-send,
+    /// reconciliation-completion, and send-attempt entry points: a formal thread may only
+    /// be reused for sending when it is actively owned by `(accountId, groupId, topicEpoch)`
+    /// without an unsettled pending attempt AND has either a confirmed turn boundary or a
+    /// live same-document `FirstSendPermit` from verified creation.
+    func canReuseFormalThreadForSend(
+      slot: SlotKey,
+      formalThreadId: String,
+      currentSource: Source?,
+      currentAccountGen: Int,
+      mainChatThreadIds: Set<String> = []
+    ) -> Bool {
+      let cleanTid = formalThreadId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !Self.isPlaceholderSegment(cleanTid),
+            !mainChatThreadIds.contains(cleanTid),
+            placeholderBySlot[slot] == nil else {
+        return false
+      }
+      if let existingBound = activeFormalThreadId(for: slot), existingBound != cleanTid {
+        return false
+      }
+      let key = FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)
+      guard let state = threadsByKey[key],
+            !state.retired,
+            state.ownerGroupId == slot.groupId,
+            state.ownerTopicEpoch == slot.topicEpoch,
+            state.pendingAttempt == nil else {
+        return false
+      }
+      if state.confirmedBoundary != nil {
+        return true
+      }
+      return hasValidFirstSendPermit(
+        slot: slot,
+        target: .directFormalThread(cleanTid),
+        currentSource: currentSource,
+        currentAccountGen: currentAccountGen
+      )
+    }
+
+    func checkBeforeSend(
       slot: SlotKey,
       boundFormalThreadId: String?,
-      mainChatThreadIds: Set<String> = []
+      mainChatThreadIds: Set<String> = [],
+      currentSource: Source? = nil,
+      currentAccountGen: Int = 0
     ) -> PreSendDecision {
       if let ph = placeholderBySlot[slot] {
         return .needsPlaceholderReconciliation(placeholder: ph)
@@ -2257,7 +2262,11 @@ struct GroupSession {
         if let existingOwned, existingOwned != cleanRequested {
           return .blockedOwnershipConflict(reason: "当前群聊话题已绑定另一正式旁聊，禁止自动换绑")
         }
-        if !verifyOrBindFormalThread(slot: slot, threadId: cleanRequested, mainChatThreadIds: mainChatThreadIds) {
+        let key = FormalThreadKey(accountId: slot.accountId, threadId: cleanRequested)
+        guard let state = threadsByKey[key] else {
+          return .blockedOwnershipConflict(reason: GroupSession.unverifiedHistoricalBindingError)
+        }
+        if state.retired || state.ownerGroupId != slot.groupId || state.ownerTopicEpoch != slot.topicEpoch {
           return .blockedOwnershipConflict(reason: "目标旁聊已被其他群聊或旧话题占用，禁止跨群绑定")
         }
       }
@@ -2271,6 +2280,15 @@ struct GroupSession {
         }
         if let pending = state.pendingAttempt {
           return .needsFormalReconciliation(formalThreadId: tid, pending: pending, confirmed: state.confirmedBoundary)
+        }
+        guard canReuseFormalThreadForSend(
+          slot: slot,
+          formalThreadId: tid,
+          currentSource: currentSource,
+          currentAccountGen: currentAccountGen,
+          mainChatThreadIds: mainChatThreadIds
+        ) else {
+          return .blockedOwnershipConflict(reason: GroupSession.unverifiedHistoricalBindingError)
         }
         return .allow(
           formalThreadId: tid,
@@ -2410,12 +2428,24 @@ struct GroupSession {
         }
         state.pendingAttempt = nil
         threadsByKey[key] = state
+        let reusable = canReuseFormalThreadForSend(
+          slot: slot,
+          formalThreadId: cleanTid,
+          currentSource: currentSource,
+          currentAccountGen: currentAccountGen
+        )
+        if !reusable && state.confirmedBoundary == nil {
+          threadsByKey.removeValue(forKey: key)
+        }
         guard commitLedgerMutation(persist: persist, isDurableWrite: true) else {
           threadsByKey = prevThreads
           return .blockedUnsettled
         }
         runtimeLeases.removeValue(forKey: lk)
         runtimeSentPrompts.removeValue(forKey: lk)
+        guard reusable else {
+          return .blockedOwnershipConflict(reason: GroupSession.unverifiedHistoricalBindingError)
+        }
         return .allow(
           formalThreadId: cleanTid,
           priorRowId: state.confirmedBoundary?.tailId ?? "",
@@ -2436,12 +2466,24 @@ struct GroupSession {
         }
         state.pendingAttempt = nil
         threadsByKey[key] = state
+        let reusable = canReuseFormalThreadForSend(
+          slot: slot,
+          formalThreadId: cleanTid,
+          currentSource: currentSource,
+          currentAccountGen: currentAccountGen
+        )
+        if !reusable && state.confirmedBoundary == nil {
+          threadsByKey.removeValue(forKey: key)
+        }
         guard commitLedgerMutation(persist: persist, isDurableWrite: isDurableWrite) else {
           threadsByKey = prevThreads
           return .blockedUnsettled
         }
         runtimeLeases.removeValue(forKey: lk)
         runtimeSentPrompts.removeValue(forKey: lk)
+        guard reusable else {
+          return .blockedOwnershipConflict(reason: GroupSession.unverifiedHistoricalBindingError)
+        }
         return .allow(
           formalThreadId: cleanTid,
           priorRowId: state.confirmedBoundary?.tailId ?? "",
@@ -2749,30 +2791,40 @@ struct GroupSession {
             let cleanBaseline = Self.sanitizePageOrderIds(baselineIds) else {
         return false
       }
-      let prevThreads = threadsByKey
-      guard verifyOrBindFormalThread(slot: slot, threadId: cleanTid, mainChatThreadIds: mainChatThreadIds) else {
-        threadsByKey = prevThreads
+      guard !Self.isPlaceholderSegment(cleanTid),
+            !mainChatThreadIds.contains(cleanTid),
+            placeholderBySlot[slot] == nil else {
         return false
       }
+      if let existingBound = activeFormalThreadId(for: slot), existingBound != cleanTid {
+        return false
+      }
+      let prevThreads = threadsByKey
       let key = FormalThreadKey(accountId: slot.accountId, threadId: cleanTid)
-      guard var state = threadsByKey[key] else {
-        threadsByKey = prevThreads
+      guard var state = threadsByKey[key],
+            !state.retired,
+            state.ownerGroupId == slot.groupId,
+            state.ownerTopicEpoch == slot.topicEpoch else {
         return false
       }
       if let existingPending = state.pendingAttempt,
          (existingPending.jobId != jobId || existingPending.awaitingUnsubmittedCleanup) {
-        threadsByKey = prevThreads
         return false
       }
       let permittedEmpty = knownEmptyThread &&
         cleanBaseline.isEmpty &&
         state.confirmedBoundary == nil &&
-        hasValidFirstSendPermit(
+        canReuseFormalThreadForSend(
           slot: slot,
-          target: .directFormalThread(cleanTid),
+          formalThreadId: cleanTid,
           currentSource: sendSource,
-          currentAccountGen: sessionGen
+          currentAccountGen: sessionGen,
+          mainChatThreadIds: mainChatThreadIds
         )
+      let hasConfirmedOwnership = state.confirmedBoundary != nil && !knownEmptyThread
+      guard hasConfirmedOwnership || permittedEmpty else {
+        return false
+      }
       // Preserve actual page order strictly; never prepend requiredBaselineIds onto baselineIds!
       state.pendingAttempt = PendingAttempt(
         jobId: jobId,

@@ -516,6 +516,22 @@ assert(
   "macOS Swift targets enforce CFBooleanGetTypeID strictInt, probe author-role parity, repeated-stop guard, unified in-flight poll/stop state machine, and LiveSiteEvidenceBook verifiedSource tests"
 );
 
+const macGroupWebKitTests = read("macos/Tests/GroupControllerWebKitTests.swift");
+assert(
+  macGroupSession.includes('static let unverifiedHistoricalBindingError = "历史绑定缺少可复核的旁聊归属，未发送。请重新确认旁聊或开启新话题。"') &&
+    macGroupSession.includes("func canReuseFormalThreadForSend(") &&
+    macGroupSession.includes("private mutating func bindVerifiedNewFormalThread(") &&
+    !macGroupSession.includes("func verifyOrBindFormalThread(") &&
+    !macGroupSession.includes("for b in g.threadBindings") &&
+    macGroupSession.includes("guard rec.retired || boundary != nil || pending != nil else { continue }") &&
+    macGroupSession.includes("guard state.retired || state.confirmedBoundary != nil || effectivePending != nil else {") &&
+    macApp.includes("currentSource: sessionSource(member.key.id, for: entry.webView)") &&
+    macGroupWebKitTests.includes("pocGroupWebViewEnabled: false") &&
+    macGroupWebKitTests.includes("MainWindowStartupCase.allCases") &&
+    macGroupWebKitTests.includes("GroupSession.unverifiedHistoricalBindingError"),
+  "macOS PoC forbids synthesizing or persisting bare URLs as confirmed side-chat ownership, unifies reuse gates on canReuseFormalThreadForSend, and covers legacy-to-PoC 3-state WebKit regression"
+);
+
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);
 if (errors.length > 0) {
   for (const e of errors) console.error("  " + e);

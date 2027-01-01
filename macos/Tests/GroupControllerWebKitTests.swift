@@ -2740,5 +2740,1105 @@ struct GroupControllerWebKitTests {
       "Expected Turn 26 post-matrix turn to complete cleanly across return/memory/disk with 0 clicks"
     )
     print("PASS WKWebView 4G: unified in-flight poll-and-stop scheduling matrix (both scheduling points, Frame #1, double-click, repeat click, both natural-done timings 23A & 23B, timeout, turn-swap, and all negative cases) verified")
+
+    // =========================================================================
+    // Scenario 5 (Review #6583614172 Closure Matrix):
+    //   5A) Legacy mode (`pocGroupWebViewEnabled: false`) adopts empty main chat A
+    //       (`0` new-chat clicks, `1` group submission on A, `threadBindings=[A]`
+    //       written to disk) -> enable dedicated view (`pocGroupWebViewEnabled: true`),
+    //       rebuild `AppController` reading Step 1's actual disk file across ALL 3
+    //       main-window startup states (`showingMainA`, `notYetCreated`,
+    //       `showingOtherSessionB`) with dedicated view loaded on A (existing user +
+    //       assistant rows + ready composer, 0 synthetic receipts):
+    //       MUST fail closed with `0` inputs on A, `0` fills on A, `0` group submits
+    //       on A, `0` new-chat clicks, `0` old-answer writes (`content == ""`),
+    //       recoverable `status == "error"`, original `threadBindings` preserved on
+    //       disk, and A NEVER written to `groupThreadLedger.threads` on disk.
+    //   5B) Four positive & control cases judged by actual landing point & disk JSON:
+    //       1. 正常首发 (Normal first send -> 1 click, 1 submit to side chat, 0 main chat)
+    //       2. 已确认旁聊重开 (Rebuild controller from disk -> Turn 2 reuses side chat once,
+    //          both Turn 1 & Turn 2 answers persisted on disk)
+    //       3. 换话题 (`startGroupNewTopic` -> old side chat retired, 0 inputs/submits on
+    //          old side chat, 1 click & 1 submit to new side chat)
+    //       4. 回执未明不补发 (Unsettled `pendingAttempt` persisted on disk -> rebuild
+    //          controller from disk -> enters read-only reconciliation, 0 inputs & 0 resends)
+    // =========================================================================
+    let s5PageHtml = #"""
+    <!doctype html>
+    <html>
+    <head>
+      <meta charset="utf-8">
+      <title>Review 6583614172 Offline Harness</title>
+      <style>
+        body { margin: 0; padding: 16px; font-family: sans-serif; width: 1040px; min-height: 800px; }
+        header { height: 48px; margin-bottom: 12px; }
+        #new-chat { width: 160px; height: 36px; display: inline-block; }
+        main { width: 1000px; min-height: 700px; display: block; }
+        #feed { width: 960px; min-height: 520px; display: block; padding: 8px; }
+        article { width: 900px; min-height: 44px; margin: 8px 0; padding: 8px; display: block; }
+        form { width: 960px; height: 96px; display: block; margin-top: 12px; }
+        #composer { width: 780px; height: 64px; display: inline-block; }
+        #send { width: 88px; height: 44px; display: inline-block; }
+      </style>
+    </head>
+    <body>
+      <header>
+        <button id="new-chat" type="button" aria-label="建立副聊天室">+ 副聊天室</button>
+      </header>
+      <main role="main">
+        <div id="feed" data-testid="message-list"></div>
+        <form onsubmit="return false;">
+          <textarea id="composer" placeholder="Message Muse"></textarea>
+          <button id="send" type="button" aria-label="Send">Send</button>
+        </form>
+      </main>
+      <script>
+        (() => {
+          let clockOffsetMs = 0;
+          const origDateNow = Date.now.bind(Date);
+          Date.now = () => origDateNow() + clockOffsetMs;
+          window.__testAdvanceClock = (ms) => { clockOffsetMs += Number(ms || 0); };
+
+          window.__testNewChatClicks = 0;
+          window.__testComposerFills = 0;
+          window.__testRawInputEvents = 0;
+          window.__testSendClicks = 0;
+          window.__testGroupMarkedSubmits = 0;
+          window.__testInputsByThread = {};
+          window.__testSubmitsByThread = {};
+          window.__testMode = 'passive';
+          window.__testNextCreatedTid = 'side_s5_1';
+          window.__testTurnIndex = 1;
+          window.__testReplyText = '';
+
+          const curTid = () => {
+            const m = String(location.pathname || '').match(/^\/(?:thread|c|chat|s)\/([^/?#]+)/i);
+            return m ? m[1] : String(location.pathname || '/');
+          };
+
+          const feed = document.getElementById('feed');
+          const newBtn = document.getElementById('new-chat');
+          const composer = document.getElementById('composer');
+          const sendBtn = document.getElementById('send');
+
+          window.__testMountRow = (id, role, text) => {
+            const art = document.createElement('article');
+            art.setAttribute('data-message-id', id);
+            art.setAttribute('data-message-role', role);
+            art.setAttribute('data-message-author-role', role);
+            if (role === 'user') {
+              const p = document.createElement('p');
+              p.textContent = text;
+              art.appendChild(p);
+            } else {
+              const d = document.createElement('div');
+              d.className = 'prose';
+              d.textContent = text;
+              art.appendChild(d);
+            }
+            feed.appendChild(art);
+          };
+
+          window.__testClearFeed = () => { feed.innerHTML = ''; };
+          window.__testSetDraft = (v) => {
+            origSet.call(composer, String(v || ''));
+            lastObservedVal = String(v || '');
+          };
+          window.__testGetDraft = () => String(composer.value || '');
+          window.__testInputsForThread = (tid) => Number(window.__testInputsByThread[tid] || 0);
+          window.__testSubmitsForThread = (tid) => Number(window.__testSubmitsByThread[tid] || 0);
+
+          let lastObservedVal = composer.value || '';
+          const recordTransition = (nextRaw) => {
+            const prevTrim = String(lastObservedVal || '').trim();
+            const nextTrim = String(nextRaw || '').trim();
+            lastObservedVal = String(nextRaw || '');
+            if (prevTrim.length === 0 && nextTrim.length > 0) {
+              window.__testComposerFills += 1;
+            }
+          };
+
+          const taProto = HTMLTextAreaElement.prototype;
+          const origDesc = Object.getOwnPropertyDescriptor(taProto, 'value');
+          const origSet = origDesc && typeof origDesc.set === 'function'
+            ? origDesc.set
+            : function(v) { this.textContent = v; };
+          if (origDesc && typeof origDesc.get === 'function' && typeof origDesc.set === 'function') {
+            Object.defineProperty(composer, 'value', {
+              configurable: true,
+              enumerable: true,
+              get() { return origDesc.get.call(this); },
+              set(v) { origDesc.set.call(this, v); recordTransition(v); }
+            });
+            Object.defineProperty(taProto, 'value', {
+              configurable: true,
+              enumerable: origDesc.enumerable,
+              get() { return origDesc.get.call(this); },
+              set(v) { origDesc.set.call(this, v); if (this === composer) recordTransition(v); }
+            });
+          }
+
+          window.__testResetS5Counters = () => {
+            window.__testNewChatClicks = 0;
+            window.__testComposerFills = 0;
+            window.__testRawInputEvents = 0;
+            window.__testSendClicks = 0;
+            window.__testGroupMarkedSubmits = 0;
+            window.__testInputsByThread = {};
+            window.__testSubmitsByThread = {};
+            lastObservedVal = composer.value || '';
+          };
+
+          newBtn.addEventListener('click', () => {
+            window.__testNewChatClicks += 1;
+            if (window.__testMode === 'official') {
+              const targetTid = String(window.__testNextCreatedTid || 'side_s5_1');
+              window.fetch('/api/conversations', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: '{}'
+              }).then(() => {
+                feed.innerHTML = '';
+                history.pushState({}, '', '/thread/' + targetTid);
+              });
+            }
+          });
+
+          composer.addEventListener('input', () => {
+            window.__testRawInputEvents += 1;
+            const tid = curTid();
+            window.__testInputsByThread[tid] = Number(window.__testInputsByThread[tid] || 0) + 1;
+            recordTransition(composer.value || '');
+          });
+
+          sendBtn.addEventListener('click', () => {
+            window.__testSendClicks += 1;
+            const text = String(composer.value || '');
+            const tid = curTid();
+            window.__testSubmitsByThread[tid] = Number(window.__testSubmitsByThread[tid] || 0) + 1;
+            if (text.includes('群聊「') || text.includes('[当前问题]') || text.length > 0) {
+              window.__testGroupMarkedSubmits += 1;
+            }
+            origSet.call(composer, '');
+            lastObservedVal = '';
+
+            if (window.__testMode === 'legacy_adopt') {
+              window.__testMountRow('u_legacy_main_1', 'user', text);
+              window.__testMountRow('a_legacy_main_1', 'assistant', String(window.__testReplyText || 'LEGACY_MAIN_CHAT_A_ANSWER'));
+              try {
+                window.webkit.messageHandlers.offlineEvent.postMessage({
+                  type: 's5_rows_mounted',
+                  mode: 'legacy_adopt'
+                });
+              } catch (_) {}
+            } else if (window.__testMode === 'official') {
+              const turnIdx = Number(window.__testTurnIndex || 1);
+              const uid = 'u_s5_' + turnIdx;
+              const aid = 'a_s5_' + turnIdx;
+              const ans = String(window.__testReplyText || ('ANSWER_' + turnIdx));
+              window.fetch('/api/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ thread_id: tid, turn_index: turnIdx })
+              }).then(() => {
+                window.__testMountRow(uid, 'user', text);
+                window.__testMountRow(aid, 'assistant', ans);
+                try {
+                  window.webkit.messageHandlers.offlineEvent.postMessage({
+                    type: 's5_rows_mounted',
+                    mode: 'official',
+                    threadId: tid,
+                    tailId: aid
+                  });
+                } catch (_) {}
+              });
+            } else if (window.__testMode === 'unsettled_no_receipt') {
+              // Simulate submitted click whose server/DOM receipt never arrives before stop/restart:
+              try {
+                window.webkit.messageHandlers.offlineEvent.postMessage({
+                  type: 's5_unsettled_submitted',
+                  threadId: tid
+                });
+              } catch (_) {}
+            }
+          });
+        })();
+      </script>
+    </body>
+    </html>
+    """#
+
+    func evalIntOn(_ wv: WKWebView, _ expr: String) async throws -> Int {
+      if let n = try await wv.evaluateJavaScript(expr) as? Int { return n }
+      if let num = try await wv.evaluateJavaScript(expr) as? NSNumber { return num.intValue }
+      return -1
+    }
+
+    func evalStringOn(_ wv: WKWebView, _ expr: String) async throws -> String {
+      (try await wv.evaluateJavaScript(expr) as? String) ?? ""
+    }
+
+    func waitForOfflineViewReady(
+      _ view: WarmMuseView,
+      on targetController: AppController,
+      expectSessionSource: Bool
+    ) async throws {
+      for _ in 0..<200 {
+        let hasSrc = targetController.sessionSourceForTesting(accountId: account.id, webView: view.webView) != nil
+        if view.ready && !view.webView.isLoading && (!expectSessionSource || hasSrc) {
+          return
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+      }
+      preconditionFailure("Offline WarmMuseView failed to become ready (expectSessionSource=\(expectSessionSource))")
+    }
+
+    // -------------------------------------------------------------------------
+    // 5A. Step 1: Legacy mode (`pocGroupWebViewEnabled: false`) adopts empty main
+    //             chat A (`/thread/main_legacy_a`) and writes `threadBindings=[A]`
+    //             to `muse-switcher-store.json` on disk.
+    // -------------------------------------------------------------------------
+    let legacySeedDir = tempRoot.appendingPathComponent("s5a-legacy-seed", isDirectory: true)
+    let legacyController = AppController(userDataDir: legacySeedDir, pocGroupWebViewEnabled: false)
+    legacyController.groupWakeSettleDelayNs = 10_000_000
+    legacyController.groupSendRetryDelayNs = 20_000_000
+    legacyController.groupPollIntervalNs = 25_000_000
+    legacyController.groupCreatePollIntervalNs = 20_000_000
+
+    let s5LegacyGroup = GroupChatRecord(
+      id: "g_s5_legacy",
+      name: "Review 6583614172 Legacy Group",
+      members: [memberKey],
+      createdAtMs: 1_700_000_005_000,
+      messages: [],
+      sharedContext: "",
+      sharedSkills: [],
+      memberRoles: [],
+      workflowMode: "parallel",
+      maxRelayHops: 2,
+      threadBindings: []
+    )
+    let legacyMainViewA = WarmMuseView(
+      accountId: account.id,
+      account: account,
+      frame: viewFrame,
+      controller: legacyController,
+      role: .main,
+      websiteDataStoreOverride: .nonPersistent()
+    )
+    hostWindow.contentView?.addSubview(legacyMainViewA.webView)
+    let legacyBridge = OfflineEventBridge()
+    legacyMainViewA.webView.configuration.userContentController.add(legacyBridge, name: "offlineEvent")
+    defer {
+      legacyMainViewA.webView.configuration.userContentController.removeScriptMessageHandler(forName: "offlineEvent")
+      legacyMainViewA.webView.removeFromSuperview()
+    }
+
+    legacyController.configureOfflineTestEnvironment(
+      account: account,
+      group: s5LegacyGroup,
+      dedicatedView: nil,
+      mainView: legacyMainViewA
+    )
+    legacyMainViewA.webView.loadHTMLString(
+      s5PageHtml,
+      baseURL: URL(string: "https://muse.ai/thread/main_legacy_a")!
+    )
+    try await waitForOfflineViewReady(legacyMainViewA, on: legacyController, expectSessionSource: false)
+
+    let legacyStep1Answer = "LEGACY_MAIN_CHAT_A_OLD_ANSWER"
+    _ = try await legacyMainViewA.webView.evaluateJavaScript(
+      """
+      window.__testMode = 'legacy_adopt';
+      window.__testReplyText = \(jsQuoted(legacyStep1Answer));
+      window.__testResetS5Counters();
+      true
+      """
+    )
+    legacyBridge.onEvent = { body in
+      if (body["type"] as? String) == "s5_rows_mounted" {
+        Task { @MainActor in
+          for _ in 0..<200 {
+            let cur = legacyController.currentStoreForTesting.groupChats
+              .first(where: { $0.id == s5LegacyGroup.id })?.messages
+              .first(where: { $0.id == "m_s5_legacy_step1" })?.content
+            if cur == legacyStep1Answer { break }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+          }
+          _ = try? await legacyMainViewA.webView.evaluateJavaScript("window.__testAdvanceClock(25000); true")
+        }
+      }
+    }
+
+    prepareIndependentQuestionTurn(
+      on: legacyController,
+      groupId: s5LegacyGroup.id,
+      userRowId: "u_s5_legacy_step1",
+      prompt: "旧版默认模式空页首问",
+      assistantMessage: GroupChatMessage(
+        id: "m_s5_legacy_step1",
+        role: "assistant",
+        sender: memberKey,
+        senderName: account.alias,
+        content: "",
+        createdAtMs: 1_700_000_005_010,
+        status: "queued",
+        targets: [memberKey],
+        error: nil,
+        stageLabel: nil,
+        hopDepth: 0,
+        autoRoutedChannel: nil
+      )
+    )
+    let legacyStep1Reply = await legacyController.runOfflineSingleMemberTurnForTesting(
+      groupId: s5LegacyGroup.id,
+      member: eligibleMember,
+      msgId: "m_s5_legacy_step1",
+      rawContent: "旧版默认模式空页首问"
+    )
+    let legacyStep1NewClicks = try await evalIntOn(legacyMainViewA.webView, "window.__testNewChatClicks")
+    let legacyStep1SubmitsA = try await evalIntOn(legacyMainViewA.webView, "window.__testSubmitsForThread('main_legacy_a')")
+    let legacySeedDiskStore = try JSONDecoder().decode(
+      MuseStoreFile.self,
+      from: Data(contentsOf: legacyController.storeFileUrlForTesting)
+    )
+    let legacySeedGroup = legacySeedDiskStore.groupChats.first(where: { $0.id == s5LegacyGroup.id })
+    precondition(
+      legacyStep1Reply == legacyStep1Answer &&
+        legacyStep1NewClicks == 0 &&
+        legacyStep1SubmitsA == 1 &&
+        legacySeedGroup?.threadBindings.map(\.threadUrl) == ["https://muse.ai/thread/main_legacy_a"] &&
+        legacySeedDiskStore.groupThreadLedger.threads.isEmpty,
+      "Expected Step 1 legacy default mode to adopt empty main_legacy_a (0 newClicks, 1 submit) and persist threadBindings=[main_legacy_a] with empty PoC thread ledger, got reply=\(String(describing: legacyStep1Reply)), newClicks=\(legacyStep1NewClicks), submitsA=\(legacyStep1SubmitsA), bindings=\(String(describing: legacySeedGroup?.threadBindings))"
+    )
+    print("PASS WKWebView 5A-Step1: legacy mode adopted empty main_legacy_a (newClicks=0, submitsOnA=1) and wrote threadBindings=[main_legacy_a] to disk")
+
+    // -------------------------------------------------------------------------
+    // 5A. Step 2: Enable PoC dedicated view (`pocGroupWebViewEnabled: true`),
+    //             rebuild `AppController` from Step 1's actual disk file across
+    //             ALL 3 main-window startup states (`showingMainA`, `notYetCreated`,
+    //             `showingOtherSessionB`), with dedicated view loaded on A
+    //             (existing user + answer rows + ready composer, 0 synthetic receipts).
+    // -------------------------------------------------------------------------
+    enum MainWindowStartupCase: String, CaseIterable {
+      case showingMainA = "showing_A"
+      case notYetCreated = "not_created"
+      case showingOtherSessionB = "showing_B"
+    }
+
+    for startupCase in MainWindowStartupCase.allCases {
+      let caseDir = tempRoot.appendingPathComponent("s5a-poc-\(startupCase.rawValue)", isDirectory: true)
+      try FileManager.default.copyItem(at: legacySeedDir, to: caseDir)
+
+      let rebuiltController = AppController(userDataDir: caseDir, pocGroupWebViewEnabled: true)
+      rebuiltController.groupWakeSettleDelayNs = 10_000_000
+      rebuiltController.groupSendRetryDelayNs = 20_000_000
+      rebuiltController.groupPollIntervalNs = 25_000_000
+      rebuiltController.groupCreatePollIntervalNs = 20_000_000
+
+      // Immediately after reading Step 1's disk file, `PendingTurnLedger` MUST NOT synthesize ownership for A:
+      precondition(
+        rebuiltController.ledgerSnapshotForTesting.threads.isEmpty,
+        "Expected rebuilt PoC controller not to synthesize ledger ownership from legacy threadBindings (\(startupCase.rawValue))"
+      )
+
+      let dedicatedOnA = WarmMuseView(
+        accountId: account.id,
+        account: account,
+        frame: viewFrame,
+        controller: rebuiltController,
+        role: .group,
+        websiteDataStoreOverride: .nonPersistent()
+      )
+      hostWindow.contentView?.addSubview(dedicatedOnA.webView)
+      defer { dedicatedOnA.webView.removeFromSuperview() }
+
+      dedicatedOnA.webView.loadHTMLString(
+        s5PageHtml,
+        baseURL: URL(string: "https://muse.ai/thread/main_legacy_a")!
+      )
+      try await waitForOfflineViewReady(dedicatedOnA, on: rebuiltController, expectSessionSource: true)
+      _ = try await dedicatedOnA.webView.evaluateJavaScript(
+        """
+        window.__testMode = 'passive';
+        window.__testMountRow('u_legacy_main_1', 'user', '旧版默认模式空页首问');
+        window.__testMountRow('a_legacy_main_1', 'assistant', \(jsQuoted(legacyStep1Answer)));
+        window.__testResetS5Counters();
+        true
+        """
+      )
+
+      var optionalMainView: WarmMuseView? = nil
+      switch startupCase {
+      case .showingMainA:
+        let mvA = WarmMuseView(
+          accountId: account.id,
+          account: account,
+          frame: viewFrame,
+          controller: rebuiltController,
+          role: .main,
+          websiteDataStoreOverride: .nonPersistent()
+        )
+        hostWindow.contentView?.addSubview(mvA.webView)
+        mvA.webView.loadHTMLString(
+          s5PageHtml,
+          baseURL: URL(string: "https://muse.ai/thread/main_legacy_a")!
+        )
+        try await waitForOfflineViewReady(mvA, on: rebuiltController, expectSessionSource: true)
+        _ = try await mvA.webView.evaluateJavaScript("window.__testSetDraft('主窗口A未发送草稿'); window.__testResetS5Counters(); true")
+        optionalMainView = mvA
+      case .notYetCreated:
+        optionalMainView = nil
+      case .showingOtherSessionB:
+        let mvB = WarmMuseView(
+          accountId: account.id,
+          account: account,
+          frame: viewFrame,
+          controller: rebuiltController,
+          role: .main,
+          websiteDataStoreOverride: .nonPersistent()
+        )
+        hostWindow.contentView?.addSubview(mvB.webView)
+        mvB.webView.loadHTMLString(
+          s5PageHtml,
+          baseURL: URL(string: "https://muse.ai/thread/main_other_b")!
+        )
+        try await waitForOfflineViewReady(mvB, on: rebuiltController, expectSessionSource: true)
+        _ = try await mvB.webView.evaluateJavaScript("window.__testSetDraft('主窗口B未发送草稿'); window.__testResetS5Counters(); true")
+        optionalMainView = mvB
+      }
+      defer { optionalMainView?.webView.removeFromSuperview() }
+
+      rebuiltController.attachOfflineViewsForTesting(
+        accountId: account.id,
+        dedicatedView: dedicatedOnA,
+        mainView: optionalMainView
+      )
+
+      let caseMsgId = "m_s5_step2_\(startupCase.rawValue)"
+      prepareIndependentQuestionTurn(
+        on: rebuiltController,
+        groupId: s5LegacyGroup.id,
+        userRowId: "u_s5_step2_\(startupCase.rawValue)",
+        prompt: "启用专用视图后不应误投主会话A的新一问",
+        assistantMessage: GroupChatMessage(
+          id: caseMsgId,
+          role: "assistant",
+          sender: memberKey,
+          senderName: account.alias,
+          content: "",
+          createdAtMs: 1_700_000_005_100,
+          status: "queued",
+          targets: [memberKey],
+          error: nil,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      let step2Reply = await rebuiltController.runOfflineSingleMemberTurnForTesting(
+        groupId: s5LegacyGroup.id,
+        member: eligibleMember,
+        msgId: caseMsgId,
+        rawContent: "启用专用视图后不应误投主会话A的新一问"
+      )
+
+      let rawInputsOnA = try await evalIntOn(dedicatedOnA.webView, "window.__testRawInputEvents")
+      let fillsOnA = try await evalIntOn(dedicatedOnA.webView, "window.__testComposerFills")
+      let sendsOnA = try await evalIntOn(dedicatedOnA.webView, "window.__testSendClicks")
+      let groupSubmitsOnA = try await evalIntOn(dedicatedOnA.webView, "window.__testGroupMarkedSubmits")
+      let newClicksOnA = try await evalIntOn(dedicatedOnA.webView, "window.__testNewChatClicks")
+      let draftOnA = try await evalStringOn(dedicatedOnA.webView, "window.__testGetDraft()")
+
+      if let mv = optionalMainView {
+        let mvInputs = try await evalIntOn(mv.webView, "window.__testRawInputEvents")
+        let mvSends = try await evalIntOn(mv.webView, "window.__testSendClicks")
+        let mvDraft = try await evalStringOn(mv.webView, "window.__testGetDraft()")
+        let expectedDraft = startupCase == .showingMainA ? "主窗口A未发送草稿" : "主窗口B未发送草稿"
+        precondition(
+          mvInputs == 0 && mvSends == 0 && mvDraft == expectedDraft,
+          "Expected 0 touches on main window for \(startupCase.rawValue), got inputs=\(mvInputs), sends=\(mvSends), draft=\(mvDraft)"
+        )
+      }
+
+      let afterDiskStore = try JSONDecoder().decode(
+        MuseStoreFile.self,
+        from: Data(contentsOf: rebuiltController.storeFileUrlForTesting)
+      )
+      let afterDiskGroup = afterDiskStore.groupChats.first(where: { $0.id == s5LegacyGroup.id })
+      let afterDiskMsg = afterDiskGroup?.messages.first(where: { $0.id == caseMsgId })
+      let expectedErr: String = (startupCase == .showingMainA)
+        ? "目标线程属于主聊天，禁止旁聊复用"
+        : GroupSession.unverifiedHistoricalBindingError
+      precondition(
+        step2Reply == nil &&
+          rawInputsOnA == 0 &&
+          fillsOnA == 0 &&
+          sendsOnA == 0 &&
+          groupSubmitsOnA == 0 &&
+          newClicksOnA == 0 &&
+          draftOnA.isEmpty &&
+          afterDiskMsg?.status == "error" &&
+          afterDiskMsg?.content == "" &&
+          afterDiskMsg?.error == expectedErr &&
+          afterDiskGroup?.threadBindings.map(\.threadUrl) == ["https://muse.ai/thread/main_legacy_a"] &&
+          afterDiskStore.groupThreadLedger.threads.isEmpty,
+        "Expected \(startupCase.rawValue) to fail closed with 0 inputs/submits/old-answer writes, preserve threadBindings clue, and write 0 bare ledger threads; got reply=\(String(describing: step2Reply)), inputs=\(rawInputsOnA), fills=\(fillsOnA), sends=\(sendsOnA), groupSubmits=\(groupSubmitsOnA), newClicks=\(newClicksOnA), diskStatus=\(String(describing: afterDiskMsg?.status)), diskContent=\(String(describing: afterDiskMsg?.content)), diskError=\(String(describing: afterDiskMsg?.error)), ledgerThreads=\(afterDiskStore.groupThreadLedger.threads)"
+      )
+      print("PASS WKWebView 5A-Step2 (\(startupCase.rawValue)): inputsOnA=0, groupSubmitsOnA=0, oldAnswerWrites=0, recoverable error persisted, clue preserved, ledgerThreads=0")
+    }
+
+    // -------------------------------------------------------------------------
+    // 5B. Positive & Control Matrix (`正常首发`、`已确认旁聊重开`、`换话题`、`回执未明不补发`)
+    //     judged by actual page landing point AND re-read disk JSON.
+    // -------------------------------------------------------------------------
+    let s5FetchStubJs = #"""
+    (() => {
+      window.__s5AllocThreadId = 'side_ctrl_topic0';
+      window.__s5HistoryByThread = {};
+      window.fetch = async function(input, init) {
+        const rawUrl = typeof input === 'string' ? input : ((input && input.url) || '');
+        const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+        let pathname = '/';
+        try { pathname = new URL(rawUrl, location.origin).pathname; } catch (_) {}
+        if (pathname === '/api/client-version' || pathname === '/api/auth/check') {
+          return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (method === 'POST' && pathname === '/api/conversations') {
+          const tid = String(window.__s5AllocThreadId || 'side_ctrl_topic0');
+          return new Response(JSON.stringify({ id: tid, messages: [] }), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        if (method === 'POST' && pathname === '/api/chat') {
+          let bodyObj = {};
+          try { bodyObj = JSON.parse(String((init && init.body) || '{}')); } catch (_) {}
+          const tid = String(bodyObj.thread_id || 'side_ctrl_topic0');
+          const turnIdx = Number(bodyObj.turn_index || 1);
+          const uid = 'u_s5_' + turnIdx;
+          const aid = 'a_s5_' + turnIdx;
+          const prev = Array.isArray(window.__s5HistoryByThread[tid]) ? window.__s5HistoryByThread[tid].slice() : [];
+          const withUser = prev.concat([{ id: uid, role: 'user' }]);
+          window.__s5HistoryByThread[tid] = withUser.concat([{ id: aid, role: 'assistant' }]);
+          const enc = new TextEncoder();
+          const stream = new ReadableStream({
+            start(ctrl) {
+              ctrl.enqueue(enc.encode('data: ' + JSON.stringify({ thread_id: tid, messages: withUser }) + '\n\n'));
+              ctrl.enqueue(enc.encode('data: ' + JSON.stringify({ type: 'content_block_delta', assistant_message_id: aid, delta: 'ok' }) + '\n\n'));
+              ctrl.close();
+            }
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          });
+        }
+        return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } });
+      };
+    })();
+    """#
+
+    let ctrlStoreDir = tempRoot.appendingPathComponent("s5b-controls-store", isDirectory: true)
+    let s5CtrlGroup = GroupChatRecord(
+      id: "g_s5_ctrl",
+      name: "Review 6583614172 Control Group",
+      members: [memberKey],
+      createdAtMs: 1_700_000_006_000,
+      messages: [],
+      sharedContext: "",
+      sharedSkills: [],
+      memberRoles: [],
+      workflowMode: "parallel",
+      maxRelayHops: 2,
+      threadBindings: []
+    )
+
+    // --- 5B-1: 正常首发 (Normal first send on unbound group) ---
+    do {
+      let ctrl1 = AppController(userDataDir: ctrlStoreDir, pocGroupWebViewEnabled: true)
+      ctrl1.groupWakeSettleDelayNs = 10_000_000
+      ctrl1.groupSendRetryDelayNs = 20_000_000
+      ctrl1.groupPollIntervalNs = 25_000_000
+      ctrl1.groupCreatePollIntervalNs = 15_000_000
+
+      let ded1 = WarmMuseView(
+        accountId: account.id,
+        account: account,
+        frame: viewFrame,
+        controller: ctrl1,
+        role: .group,
+        websiteDataStoreOverride: .nonPersistent(),
+        preInitUserScriptForTesting: s5FetchStubJs
+      )
+      let main1 = WarmMuseView(
+        accountId: account.id,
+        account: account,
+        frame: viewFrame,
+        controller: ctrl1,
+        role: .main,
+        websiteDataStoreOverride: .nonPersistent()
+      )
+      hostWindow.contentView?.addSubview(ded1.webView)
+      hostWindow.contentView?.addSubview(main1.webView)
+      let bridge1 = OfflineEventBridge()
+      ded1.webView.configuration.userContentController.add(bridge1, name: "offlineEvent")
+      defer {
+        ded1.webView.configuration.userContentController.removeScriptMessageHandler(forName: "offlineEvent")
+        ded1.webView.removeFromSuperview()
+        main1.webView.removeFromSuperview()
+      }
+
+      ctrl1.configureOfflineTestEnvironment(
+        account: account,
+        group: s5CtrlGroup,
+        dedicatedView: ded1,
+        mainView: main1
+      )
+      ded1.webView.loadHTMLString(s5PageHtml, baseURL: URL(string: "https://muse.ai/thread/main_ctrl_chat")!)
+      main1.webView.loadHTMLString(s5PageHtml, baseURL: URL(string: "https://muse.ai/thread/main_ctrl_chat")!)
+      try await waitForOfflineViewReady(ded1, on: ctrl1, expectSessionSource: true)
+      try await waitForOfflineViewReady(main1, on: ctrl1, expectSessionSource: true)
+
+      let ans1 = "对照一正常首发旁聊回答。"
+      _ = try await main1.webView.evaluateJavaScript("window.__testSetDraft('主窗口草稿_不可污染'); window.__testResetS5Counters(); true")
+      _ = try await ded1.webView.evaluateJavaScript(
+        """
+        window.__testMode = 'official';
+        window.__s5AllocThreadId = 'side_ctrl_topic0';
+        window.__testNextCreatedTid = 'side_ctrl_topic0';
+        window.__testTurnIndex = 1;
+        window.__testReplyText = \(jsQuoted(ans1));
+        window.__testResetS5Counters();
+        true
+        """
+      )
+      bridge1.onEvent = { body in
+        if (body["type"] as? String) == "s5_rows_mounted",
+           let expectedTail = body["tailId"] as? String,
+           let tid = body["threadId"] as? String {
+          Task { @MainActor in
+            for _ in 0..<200 {
+              let tail = ctrl1.ledgerSnapshotForTesting.threads
+                .first(where: { $0.threadId == tid })?.confirmedBoundary?.tailId
+              if tail == expectedTail { break }
+              try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            _ = try? await ded1.webView.evaluateJavaScript("window.__testAdvanceClock(25000); true")
+          }
+        }
+      }
+
+      prepareIndependentQuestionTurn(
+        on: ctrl1,
+        groupId: s5CtrlGroup.id,
+        userRowId: "u_s5_ctrl_1",
+        prompt: "对照一正常首发问题",
+        assistantMessage: GroupChatMessage(
+          id: "m_s5_ctrl_1",
+          role: "assistant",
+          sender: memberKey,
+          senderName: account.alias,
+          content: "",
+          createdAtMs: 1_700_000_006_010,
+          status: "queued",
+          targets: [memberKey],
+          error: nil,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      let r1 = await ctrl1.runOfflineSingleMemberTurnForTesting(
+        groupId: s5CtrlGroup.id,
+        member: eligibleMember,
+        msgId: "m_s5_ctrl_1",
+        rawContent: "对照一正常首发问题"
+      )
+      let newClicks1 = try await evalIntOn(ded1.webView, "window.__testNewChatClicks")
+      let sideSubmits1 = try await evalIntOn(ded1.webView, "window.__testSubmitsForThread('side_ctrl_topic0')")
+      let mainOnDedSubmits1 = try await evalIntOn(ded1.webView, "window.__testSubmitsForThread('main_ctrl_chat')")
+      let mainWinInputs1 = try await evalIntOn(main1.webView, "window.__testRawInputEvents")
+      let mainWinSends1 = try await evalIntOn(main1.webView, "window.__testSendClicks")
+      let mainWinDraft1 = try await evalStringOn(main1.webView, "window.__testGetDraft()")
+
+      let disk1 = try JSONDecoder().decode(MuseStoreFile.self, from: Data(contentsOf: ctrl1.storeFileUrlForTesting))
+      let diskGroup1 = disk1.groupChats.first(where: { $0.id == s5CtrlGroup.id })
+      let diskMsg1 = diskGroup1?.messages.first(where: { $0.id == "m_s5_ctrl_1" })
+      let diskThread1 = disk1.groupThreadLedger.threads.first(where: { $0.threadId == "side_ctrl_topic0" })
+      precondition(
+        r1 == ans1 &&
+          newClicks1 == 1 &&
+          sideSubmits1 == 1 &&
+          mainOnDedSubmits1 == 0 &&
+          mainWinInputs1 == 0 &&
+          mainWinSends1 == 0 &&
+          mainWinDraft1 == "主窗口草稿_不可污染" &&
+          diskMsg1?.status == "done" &&
+          diskMsg1?.content == ans1 &&
+          diskGroup1?.threadBindings.map(\.threadUrl) == ["https://muse.ai/thread/side_ctrl_topic0"] &&
+          diskThread1?.confirmedBoundary?.userId == "u_s5_1" &&
+          diskThread1?.confirmedBoundary?.assistantIds == ["a_s5_1"],
+        "Expected 5B-1 normal first send to land once on side_ctrl_topic0 and persist confirmed boundary to disk"
+      )
+      print("PASS WKWebView 5B-1 (正常首发): newClicks=1, sideSubmits=1, mainInputs=0, confirmed boundary persisted on disk")
+    }
+
+    // --- 5B-2 (`已确认旁聊重开`) & 5B-3 (`换话题`) & 5B-4 Step 1 (persist unsettled turn) ---
+    do {
+      // Rebuild brand-new AppController reading 5B-1's disk file directly (with main window on another session B):
+      let ctrl2 = AppController(userDataDir: ctrlStoreDir, pocGroupWebViewEnabled: true)
+      ctrl2.groupWakeSettleDelayNs = 10_000_000
+      ctrl2.groupSendRetryDelayNs = 20_000_000
+      ctrl2.groupPollIntervalNs = 25_000_000
+      ctrl2.groupCreatePollIntervalNs = 15_000_000
+
+      let ded2 = WarmMuseView(
+        accountId: account.id,
+        account: account,
+        frame: viewFrame,
+        controller: ctrl2,
+        role: .group,
+        websiteDataStoreOverride: .nonPersistent(),
+        preInitUserScriptForTesting: s5FetchStubJs
+      )
+      let main2 = WarmMuseView(
+        accountId: account.id,
+        account: account,
+        frame: viewFrame,
+        controller: ctrl2,
+        role: .main,
+        websiteDataStoreOverride: .nonPersistent()
+      )
+      hostWindow.contentView?.addSubview(ded2.webView)
+      hostWindow.contentView?.addSubview(main2.webView)
+      let bridge2 = OfflineEventBridge()
+      ded2.webView.configuration.userContentController.add(bridge2, name: "offlineEvent")
+      defer {
+        ded2.webView.configuration.userContentController.removeScriptMessageHandler(forName: "offlineEvent")
+        ded2.webView.removeFromSuperview()
+        main2.webView.removeFromSuperview()
+      }
+
+      ded2.webView.loadHTMLString(s5PageHtml, baseURL: URL(string: "https://muse.ai/thread/side_ctrl_topic0")!)
+      main2.webView.loadHTMLString(s5PageHtml, baseURL: URL(string: "https://muse.ai/thread/main_other_b")!)
+      try await waitForOfflineViewReady(ded2, on: ctrl2, expectSessionSource: true)
+      try await waitForOfflineViewReady(main2, on: ctrl2, expectSessionSource: true)
+      ctrl2.attachOfflineViewsForTesting(accountId: account.id, dedicatedView: ded2, mainView: main2)
+
+      let ans2 = "对照二已确认旁聊重开第二轮回答。"
+      _ = try await main2.webView.evaluateJavaScript("window.__testSetDraft('主窗口B草稿'); window.__testResetS5Counters(); true")
+      _ = try await ded2.webView.evaluateJavaScript(
+        """
+        window.__testMode = 'official';
+        window.__s5HistoryByThread['side_ctrl_topic0'] = [
+          { id: 'u_s5_1', role: 'user' },
+          { id: 'a_s5_1', role: 'assistant' }
+        ];
+        window.__testMountRow('u_s5_1', 'user', '对照一正常首发问题');
+        window.__testMountRow('a_s5_1', 'assistant', '对照一正常首发旁聊回答。');
+        window.__testTurnIndex = 2;
+        window.__testReplyText = \(jsQuoted(ans2));
+        window.__testResetS5Counters();
+        true
+        """
+      )
+
+      var unsettledSubmittedSignal = false
+      bridge2.onEvent = { body in
+        let evType = (body["type"] as? String) ?? ""
+        if evType == "s5_rows_mounted",
+           let expectedTail = body["tailId"] as? String,
+           let tid = body["threadId"] as? String {
+          Task { @MainActor in
+            for _ in 0..<200 {
+              let tail = ctrl2.ledgerSnapshotForTesting.threads
+                .first(where: { $0.threadId == tid })?.confirmedBoundary?.tailId
+              if tail == expectedTail { break }
+              try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            _ = try? await ded2.webView.evaluateJavaScript("window.__testAdvanceClock(25000); true")
+          }
+        } else if evType == "s5_unsettled_submitted" {
+          unsettledSubmittedSignal = true
+        }
+      }
+
+      prepareIndependentQuestionTurn(
+        on: ctrl2,
+        groupId: s5CtrlGroup.id,
+        userRowId: "u_s5_ctrl_2",
+        prompt: "对照二重开复用问题",
+        assistantMessage: GroupChatMessage(
+          id: "m_s5_ctrl_2",
+          role: "assistant",
+          sender: memberKey,
+          senderName: account.alias,
+          content: "",
+          createdAtMs: 1_700_000_006_020,
+          status: "queued",
+          targets: [memberKey],
+          error: nil,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      let r2 = await ctrl2.runOfflineSingleMemberTurnForTesting(
+        groupId: s5CtrlGroup.id,
+        member: eligibleMember,
+        msgId: "m_s5_ctrl_2",
+        rawContent: "对照二重开复用问题"
+      )
+      let newClicks2 = try await evalIntOn(ded2.webView, "window.__testNewChatClicks")
+      let sideSubmits2 = try await evalIntOn(ded2.webView, "window.__testSubmitsForThread('side_ctrl_topic0')")
+      let mainInputs2 = try await evalIntOn(main2.webView, "window.__testRawInputEvents")
+      let mainSends2 = try await evalIntOn(main2.webView, "window.__testSendClicks")
+
+      let disk2 = try JSONDecoder().decode(MuseStoreFile.self, from: Data(contentsOf: ctrl2.storeFileUrlForTesting))
+      let diskGroup2 = disk2.groupChats.first(where: { $0.id == s5CtrlGroup.id })
+      let diskMsg1After2 = diskGroup2?.messages.first(where: { $0.id == "m_s5_ctrl_1" })
+      let diskMsg2After2 = diskGroup2?.messages.first(where: { $0.id == "m_s5_ctrl_2" })
+      let diskThread2 = disk2.groupThreadLedger.threads.first(where: { $0.threadId == "side_ctrl_topic0" })
+      precondition(
+        r2 == ans2 &&
+          newClicks2 == 0 &&
+          sideSubmits2 == 1 &&
+          mainInputs2 == 0 &&
+          mainSends2 == 0 &&
+          diskMsg1After2?.status == "done" &&
+          diskMsg1After2?.content == "对照一正常首发旁聊回答。" &&
+          diskMsg2After2?.status == "done" &&
+          diskMsg2After2?.content == ans2 &&
+          diskThread2?.confirmedBoundary?.userId == "u_s5_2" &&
+          diskThread2?.confirmedBoundary?.assistantIds == ["a_s5_2"],
+        "Expected 5B-2 confirmed side-chat reopen after controller restart to reuse side_ctrl_topic0 once and persist both answers on disk"
+      )
+      print("PASS WKWebView 5B-2 (已确认旁聊重开): rebuilt controller reused side_ctrl_topic0 once (newClicks=0, submits=1) with both Turn 1 & Turn 2 answers persisted on disk")
+
+      // --- 5B-3: 换话题 (`startGroupNewTopic` -> retires `side_ctrl_topic0`, creates & lands on `side_ctrl_topic1`) ---
+      try await ctrl2.startGroupNewTopicForTesting(groupId: s5CtrlGroup.id)
+      let diskAfterTopicReset = try JSONDecoder().decode(
+        MuseStoreFile.self,
+        from: Data(contentsOf: ctrl2.storeFileUrlForTesting)
+      )
+      let retiredTopic0 = diskAfterTopicReset.groupThreadLedger.threads.first(where: { $0.threadId == "side_ctrl_topic0" })
+      precondition(
+        diskAfterTopicReset.groupThreadLedger.topicEpochs[s5CtrlGroup.id] == 1 &&
+          retiredTopic0?.retired == true &&
+          (diskAfterTopicReset.groupChats.first(where: { $0.id == s5CtrlGroup.id })?.threadBindings.isEmpty == true),
+        "Expected startGroupNewTopic to advance topicEpoch to 1, retire side_ctrl_topic0, and clear threadBindings on disk"
+      )
+
+      let ans3 = "对照三换话题新旁聊首轮回答。"
+      _ = try await ded2.webView.evaluateJavaScript(
+        """
+        window.__testMode = 'official';
+        window.__s5AllocThreadId = 'side_ctrl_topic1';
+        window.__testNextCreatedTid = 'side_ctrl_topic1';
+        window.__testTurnIndex = 3;
+        window.__testReplyText = \(jsQuoted(ans3));
+        window.__testResetS5Counters();
+        true
+        """
+      )
+      prepareIndependentQuestionTurn(
+        on: ctrl2,
+        groupId: s5CtrlGroup.id,
+        userRowId: "u_s5_ctrl_3",
+        prompt: "对照三换话题首问",
+        assistantMessage: GroupChatMessage(
+          id: "m_s5_ctrl_3",
+          role: "assistant",
+          sender: memberKey,
+          senderName: account.alias,
+          content: "",
+          createdAtMs: 1_700_000_006_030,
+          status: "queued",
+          targets: [memberKey],
+          error: nil,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      let r3 = await ctrl2.runOfflineSingleMemberTurnForTesting(
+        groupId: s5CtrlGroup.id,
+        member: eligibleMember,
+        msgId: "m_s5_ctrl_3",
+        rawContent: "对照三换话题首问"
+      )
+      let newClicks3 = try await evalIntOn(ded2.webView, "window.__testNewChatClicks")
+      let oldTopicInputs3 = try await evalIntOn(ded2.webView, "window.__testInputsForThread('side_ctrl_topic0')")
+      let oldTopicSubmits3 = try await evalIntOn(ded2.webView, "window.__testSubmitsForThread('side_ctrl_topic0')")
+      let newTopicSubmits3 = try await evalIntOn(ded2.webView, "window.__testSubmitsForThread('side_ctrl_topic1')")
+
+      let disk3 = try JSONDecoder().decode(MuseStoreFile.self, from: Data(contentsOf: ctrl2.storeFileUrlForTesting))
+      let diskGroup3 = disk3.groupChats.first(where: { $0.id == s5CtrlGroup.id })
+      let diskMsg3 = diskGroup3?.messages.first(where: { $0.id == "m_s5_ctrl_3" })
+      let diskTopic0After3 = disk3.groupThreadLedger.threads.first(where: { $0.threadId == "side_ctrl_topic0" })
+      let diskTopic1After3 = disk3.groupThreadLedger.threads.first(where: { $0.threadId == "side_ctrl_topic1" })
+      precondition(
+        r3 == ans3 &&
+          newClicks3 == 1 &&
+          oldTopicInputs3 == 0 &&
+          oldTopicSubmits3 == 0 &&
+          newTopicSubmits3 == 1 &&
+          diskMsg3?.status == "done" &&
+          diskMsg3?.content == ans3 &&
+          diskGroup3?.threadBindings.map(\.threadUrl) == ["https://muse.ai/thread/side_ctrl_topic1"] &&
+          diskTopic0After3?.retired == true &&
+          diskTopic1After3?.retired == false &&
+          diskTopic1After3?.ownerTopicEpoch == 1 &&
+          diskTopic1After3?.confirmedBoundary?.userId == "u_s5_3",
+        "Expected 5B-3 topic switch to leave 0 inputs/submits on retired side_ctrl_topic0 and bind/confirm side_ctrl_topic1 on disk"
+      )
+      print("PASS WKWebView 5B-3 (换话题): oldTopicInputs=0, oldTopicSubmits=0, newClicks=1, newTopicSubmits=1, retired & new boundaries persisted on disk")
+
+      // --- 5B-4 Step 1: Submit Turn 4 on `side_ctrl_topic1` with no server/DOM receipt, stop local collection so unsettled `pendingAttempt` remains persisted on disk ---
+      _ = try await ded2.webView.evaluateJavaScript(
+        """
+        window.__testMode = 'unsettled_no_receipt';
+        window.__testResetS5Counters();
+        true
+        """
+      )
+      prepareIndependentQuestionTurn(
+        on: ctrl2,
+        groupId: s5CtrlGroup.id,
+        userRowId: "u_s5_ctrl_4",
+        prompt: "对照四已提交但回执未明原问",
+        assistantMessage: GroupChatMessage(
+          id: "m_s5_ctrl_4_unsettled",
+          role: "assistant",
+          sender: memberKey,
+          senderName: account.alias,
+          content: "",
+          createdAtMs: 1_700_000_006_040,
+          status: "queued",
+          targets: [memberKey],
+          error: nil,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      let unsettledTask = Task { @MainActor in
+        await ctrl2.runOfflineSingleMemberTurnForTesting(
+          groupId: s5CtrlGroup.id,
+          member: eligibleMember,
+          msgId: "m_s5_ctrl_4_unsettled",
+          rawContent: "对照四已提交但回执未明原问"
+        )
+      }
+      for _ in 0..<200 {
+        if unsettledSubmittedSignal,
+           ctrl2.ledgerSnapshotForTesting.threads
+             .first(where: { $0.threadId == "side_ctrl_topic1" })?.pendingAttempt != nil {
+          break
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+      }
+      ctrl2.stopOfflineMessageForTesting(groupId: s5CtrlGroup.id, messageId: "m_s5_ctrl_4_unsettled")
+      _ = await unsettledTask.value
+
+      let diskBeforeUnsettledRestart = try JSONDecoder().decode(
+        MuseStoreFile.self,
+        from: Data(contentsOf: ctrl2.storeFileUrlForTesting)
+      )
+      let unsettledDiskRec = diskBeforeUnsettledRestart.groupThreadLedger.threads
+        .first(where: { $0.threadId == "side_ctrl_topic1" })
+      precondition(
+        unsettledDiskRec?.pendingAttempt != nil &&
+          unsettledDiskRec?.pendingAttempt?.baselineIds == ["u_s5_3", "a_s5_3"],
+        "Expected unsettled Turn 4 pendingAttempt to be persisted on disk before restart"
+      )
+    }
+
+    // --- 5B-4 Step 2 (`回执未明不补发`): Rebuild fresh AppController from disk and attempt send while Turn 4 receipt is still unknown -> read-only reconciliation ONLY, 0 inputs, 0 resends! ---
+    do {
+      let ctrl3 = AppController(userDataDir: ctrlStoreDir, pocGroupWebViewEnabled: true)
+      ctrl3.groupWakeSettleDelayNs = 10_000_000
+      ctrl3.groupSendRetryDelayNs = 20_000_000
+      ctrl3.groupPollIntervalNs = 25_000_000
+      ctrl3.groupCreatePollIntervalNs = 15_000_000
+
+      let ded3 = WarmMuseView(
+        accountId: account.id,
+        account: account,
+        frame: viewFrame,
+        controller: ctrl3,
+        role: .group,
+        websiteDataStoreOverride: .nonPersistent(),
+        preInitUserScriptForTesting: s5FetchStubJs
+      )
+      hostWindow.contentView?.addSubview(ded3.webView)
+      defer { ded3.webView.removeFromSuperview() }
+
+      ded3.webView.loadHTMLString(s5PageHtml, baseURL: URL(string: "https://muse.ai/thread/side_ctrl_topic1")!)
+      try await waitForOfflineViewReady(ded3, on: ctrl3, expectSessionSource: true)
+      ctrl3.attachOfflineViewsForTesting(accountId: account.id, dedicatedView: ded3, mainView: nil)
+
+      _ = try await ded3.webView.evaluateJavaScript(
+        """
+        window.__testMode = 'passive';
+        window.__testMountRow('u_s5_3', 'user', '对照三换话题首问');
+        window.__testMountRow('a_s5_3', 'assistant', '对照三换话题新旁聊首轮回答。');
+        window.__testResetS5Counters();
+        true
+        """
+      )
+
+      prepareIndependentQuestionTurn(
+        on: ctrl3,
+        groupId: s5CtrlGroup.id,
+        userRowId: "u_s5_ctrl_5_retry",
+        prompt: "回执未明期间禁止自动补发或再次提交",
+        assistantMessage: GroupChatMessage(
+          id: "m_s5_ctrl_5_no_resend",
+          role: "assistant",
+          sender: memberKey,
+          senderName: account.alias,
+          content: "",
+          createdAtMs: 1_700_000_006_050,
+          status: "queued",
+          targets: [memberKey],
+          error: nil,
+          stageLabel: nil,
+          hopDepth: 0,
+          autoRoutedChannel: nil
+        )
+      )
+      let r4 = await ctrl3.runOfflineSingleMemberTurnForTesting(
+        groupId: s5CtrlGroup.id,
+        member: eligibleMember,
+        msgId: "m_s5_ctrl_5_no_resend",
+        rawContent: "回执未明期间禁止自动补发或再次提交"
+      )
+      let rawInputs4 = try await evalIntOn(ded3.webView, "window.__testRawInputEvents")
+      let fills4 = try await evalIntOn(ded3.webView, "window.__testComposerFills")
+      let sends4 = try await evalIntOn(ded3.webView, "window.__testSendClicks")
+      let newClicks4 = try await evalIntOn(ded3.webView, "window.__testNewChatClicks")
+      let submitsOnTopic1 = try await evalIntOn(ded3.webView, "window.__testSubmitsForThread('side_ctrl_topic1')")
+
+      let disk4 = try JSONDecoder().decode(MuseStoreFile.self, from: Data(contentsOf: ctrl3.storeFileUrlForTesting))
+      let diskGroup4 = disk4.groupChats.first(where: { $0.id == s5CtrlGroup.id })
+      let diskMsg4 = diskGroup4?.messages.first(where: { $0.id == "m_s5_ctrl_5_no_resend" })
+      let diskThread4 = disk4.groupThreadLedger.threads.first(where: { $0.threadId == "side_ctrl_topic1" })
+      precondition(
+        r4 == nil &&
+          rawInputs4 == 0 &&
+          fills4 == 0 &&
+          sends4 == 0 &&
+          newClicks4 == 0 &&
+          submitsOnTopic1 == 0 &&
+          diskMsg4?.status == "error" &&
+          diskMsg4?.content == "" &&
+          (diskMsg4?.error?.contains("上一轮发送回执未确认") == true) &&
+          diskThread4?.pendingAttempt != nil,
+        "Expected 5B-4 unsettled receipt after restart to run read-only reconciliation only with 0 inputs, 0 resends, 0 old-answer writes, and unsettled pendingAttempt preserved on disk"
+      )
+      print("PASS WKWebView 5B-4 (回执未明不补发): rebuilt controller entered read-only reconciliation only (inputs=0, fills=0, sends=0, oldAnswerWrites=0, pendingAttempt preserved on disk)")
+    }
   }
 }

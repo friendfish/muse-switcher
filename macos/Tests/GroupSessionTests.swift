@@ -613,6 +613,131 @@ enum GroupSessionTests {
       queue.finishInFlight(runGen2)
     }
 
+    var nextSeedSeq = 1
+    func seedVerifiedEmptyFormalThread(
+      ledger: inout GroupSession.PendingTurnLedger,
+      slot: GroupSession.PendingTurnLedger.SlotKey,
+      threadId: String,
+      source: GroupSession.Source,
+      sessionGen: Int,
+      book: GroupSession.MockSiteEvidenceBook? = nil,
+      persist: ((GroupThreadLedgerSnapshot) -> Bool)? = nil
+    ) throws {
+      let localBook = book ?? GroupSession.MockSiteEvidenceBook()
+      let actId = "seed_create_\(nextSeedSeq)"
+      nextSeedSeq += 1
+      let createOp = GroupSession.CreateOperationKey(
+        accountId: slot.accountId,
+        groupId: slot.groupId,
+        topicEpoch: slot.topicEpoch,
+        sessionGen: sessionGen,
+        createActionId: actId,
+        source: source
+      )
+      localBook.recordDirectCreation(operation: createOp, formalThreadId: threadId)
+      let decision: GroupSession.PendingTurnLedger.CreationGateDecision
+      if let persist {
+        decision = ledger.evaluateCreationGate(
+          slot: slot,
+          operation: createOp,
+          currentSource: source,
+          currentAccountGen: sessionGen,
+          currentPathname: "/thread/\(threadId)",
+          candidateFormalThreadId: threadId,
+          beforeThreadId: nil,
+          evidenceProvider: localBook.provider,
+          persist: persist
+        )
+      } else {
+        decision = ledger.evaluateCreationGate(
+          slot: slot,
+          operation: createOp,
+          currentSource: source,
+          currentAccountGen: sessionGen,
+          currentPathname: "/thread/\(threadId)",
+          candidateFormalThreadId: threadId,
+          beforeThreadId: nil,
+          evidenceProvider: localBook.provider
+        )
+      }
+      try check(decision == .boundDirectFormalThread(threadId: threadId))
+    }
+
+    func seedConfirmedFormalThread(
+      ledger: inout GroupSession.PendingTurnLedger,
+      slot: GroupSession.PendingTurnLedger.SlotKey,
+      threadId: String,
+      source: GroupSession.Source,
+      sessionGen: Int,
+      seedUserId: String,
+      seedAssistantId: String,
+      persist: ((GroupThreadLedgerSnapshot) -> Bool)? = nil
+    ) throws {
+      let seedBook = GroupSession.MockSiteEvidenceBook()
+      try seedVerifiedEmptyFormalThread(
+        ledger: &ledger,
+        slot: slot,
+        threadId: threadId,
+        source: source,
+        sessionGen: sessionGen,
+        book: seedBook,
+        persist: persist
+      )
+      let seedJobId = "job_seed_\(nextSeedSeq)"
+      nextSeedSeq += 1
+      let persistFn = persist ?? { _ in true }
+      try check(ledger.beginFormalSendAttempt(
+        slot: slot,
+        formalThreadId: threadId,
+        jobId: seedJobId,
+        attemptSeq: 0,
+        sessionGen: sessionGen,
+        baselineIds: [],
+        knownEmptyThread: true,
+        sendSource: source,
+        persist: persistFn
+      ))
+      let seedOp = GroupSession.SubmitOperationKey(
+        accountId: slot.accountId,
+        groupId: slot.groupId,
+        topicEpoch: slot.topicEpoch,
+        sessionGen: sessionGen,
+        jobId: seedJobId,
+        attemptSeq: 0
+      )
+      seedBook.recordSubmission(operation: seedOp, formalThreadId: threadId, userId: seedUserId)
+      if let persist {
+        try check(ledger.notePollConfirmed(
+          slot: slot,
+          formalThreadId: threadId,
+          operation: seedOp,
+          currentSource: source,
+          currentAccountGen: sessionGen,
+          pinnedUserId: seedUserId,
+          firstAssistantId: seedAssistantId,
+          tailRowId: seedAssistantId,
+          tailRowRole: "assistant",
+          turnAssistantIds: [seedAssistantId],
+          evidenceProvider: seedBook.provider,
+          persist: persist
+        ))
+      } else {
+        try check(ledger.notePollConfirmed(
+          slot: slot,
+          formalThreadId: threadId,
+          operation: seedOp,
+          currentSource: source,
+          currentAccountGen: sessionGen,
+          pinnedUserId: seedUserId,
+          firstAssistantId: seedAssistantId,
+          tailRowId: seedAssistantId,
+          tailRowRole: "assistant",
+          turnAssistantIds: [seedAssistantId],
+          evidenceProvider: seedBook.provider
+        ))
+      }
+    }
+
     test("P04/P05b pending turn ledger blocks unsettled retries across stop and reload, accepts same-document pre-submit revocation, and promotes confirmed user rows into required baseline") {
       var ledger = GroupSession.PendingTurnLedger()
       let session = GroupSession()
@@ -626,14 +751,22 @@ enum GroupSessionTests {
       let src1 = session.source(view: view, document: doc1)
       let src2 = session.source(view: view, document: doc2)
 
-      try check(ledger.verifyOrBindFormalThread(slot: slot, threadId: "side_1"))
+      try seedConfirmedFormalThread(
+        ledger: &ledger,
+        slot: slot,
+        threadId: "side_1",
+        source: src1,
+        sessionGen: session.generation,
+        seedUserId: "hq",
+        seedAssistantId: "ha"
+      )
 
-      // Initial state allows sending with empty prior boundary
+      // Confirmed side-chat allows sending with verified prior boundary ["hq", "ha"]
       try check(ledger.checkBeforeSend(slot: slot, boundFormalThreadId: "side_1") == .allow(
         formalThreadId: "side_1",
-        priorRowId: "",
-        priorRowRole: "",
-        requiredBaselineIds: []
+        priorRowId: "ha",
+        priorRowRole: "assistant",
+        requiredBaselineIds: ["hq", "ha"]
       ))
 
       // 1. Revoked before submit on the SAME document source -> allowed immediately
@@ -669,7 +802,7 @@ enum GroupSessionTests {
         observation: .revokedBeforeSubmit,
         currentSource: src1,
         currentAccountGen: session.generation
-      ) == .allow(formalThreadId: "side_1", priorRowId: "", priorRowRole: "", requiredBaselineIds: []))
+      ) == .allow(formalThreadId: "side_1", priorRowId: "ha", priorRowRole: "assistant", requiredBaselineIds: ["hq", "ha"]))
 
       // 2. Submitted turn whose user row has not appeared yet (迟到 / 一直缺失) -> stays blocked until oldq is confirmed
       try check(ledger.beginFormalSendAttempt(
@@ -999,8 +1132,16 @@ enum GroupSessionTests {
       ))
 
       // Dedicated view switches to Group B's formal side chat "side_b": breaks Group A's runtime creation lease!
+      let srcB = session.source(view: view, document: UUID())
       ledger.noteDedicatedViewAcquired(accountId: "acc1", groupId: "groupB", topicEpoch: 0)
-      try check(ledger.verifyOrBindFormalThread(slot: slotB, threadId: "side_b"))
+      try seedVerifiedEmptyFormalThread(
+        ledger: &ledger,
+        slot: slotB,
+        threadId: "side_b",
+        source: srcB,
+        sessionGen: session.generation,
+        book: evidenceBook
+      )
 
       // Group A retries: checkBeforeSend demands placeholder reconciliation and refuses to adopt Group B's thread or clear the unsettled creation!
       guard case .needsPlaceholderReconciliation(let phA) = ledger.checkBeforeSend(slot: slotA, boundFormalThreadId: nil) else {
@@ -1026,7 +1167,8 @@ enum GroupSessionTests {
         tailRowRole: "user",
         evidenceProvider: evidenceBook.provider
       ))
-      try check(!ledger.verifyOrBindFormalThread(slot: slotA, threadId: "side_b"))
+      try check(!ledger.canClaimNewFormalThread(slot: slotA, threadId: "side_b", beforeThreadId: nil))
+      try check(!ledger.canReuseFormalThreadForSend(slot: slotA, formalThreadId: "side_b", currentSource: srcA, currentAccountGen: session.generation))
       try check(ledger.activeFormalThreadId(for: slotA) == nil)
 
       // Positive: Group A advances to a new topic (epoch 1) and completes a normal first send under unbroken lease + verified evidence -> claims "side_a_epoch1"
@@ -1091,8 +1233,11 @@ enum GroupSessionTests {
         evidenceProvider: evidenceBook.provider
       ))
       try check(ledger.activeFormalThreadId(for: slotA1) == "side_a_epoch1")
-      // Group B cannot steal Group A's newly claimed thread:
-      try check(!ledger.verifyOrBindFormalThread(slot: slotB, threadId: "side_a_epoch1"))
+      // Group B (or any other unbound group C) cannot steal Group A's newly claimed thread:
+      try check(!ledger.canClaimNewFormalThread(slot: slotB, threadId: "side_a_epoch1", beforeThreadId: nil))
+      try check(ledger.checkBeforeSend(slot: slotB, boundFormalThreadId: "side_a_epoch1", currentSource: srcB, currentAccountGen: session.generation) == .blockedOwnershipConflict(reason: "当前群聊话题已绑定另一正式旁聊，禁止自动换绑"))
+      let slotC = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "groupC", topicEpoch: 0)
+      try check(ledger.checkBeforeSend(slot: slotC, boundFormalThreadId: "side_a_epoch1", currentSource: srcB, currentAccountGen: session.generation) == .blockedOwnershipConflict(reason: "目标旁聊已被其他群聊或旧话题占用，禁止跨群绑定"))
     }
 
     test("P04/P05b Row 2: notePollConfirmed strictly locks user/assistant IDs with independent submission evidence and rejects assistant -> user tail regression on partial reload") {
@@ -1110,6 +1255,14 @@ enum GroupSessionTests {
         attemptSeq: 0
       )
 
+      try seedVerifiedEmptyFormalThread(
+        ledger: &ledger,
+        slot: slot,
+        threadId: "side_1",
+        source: src,
+        sessionGen: session.generation,
+        book: evidenceBook
+      )
       try check(ledger.beginFormalSendAttempt(
         slot: slot,
         formalThreadId: "side_1",
@@ -1212,7 +1365,40 @@ enum GroupSessionTests {
         return StorePersistence.saveAtomic(store, to: storeFileUrl)
       }
 
-      // 1. Atomic save failure BEFORE send stops immediately and rolls back ledger state:
+      // 1. Atomic save failure during creation gate OR before send stops immediately and rolls back ledger state:
+      let failCreateOp = GroupSession.CreateOperationKey(
+        accountId: "acc1",
+        groupId: "g1",
+        topicEpoch: 0,
+        sessionGen: session.generation,
+        createActionId: "act_fail_save",
+        source: src1
+      )
+      evidenceBook.recordDirectCreation(operation: failCreateOp, formalThreadId: "side_persist")
+      if case .rejected = ledger.evaluateCreationGate(
+        slot: slot,
+        operation: failCreateOp,
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        currentPathname: "/thread/side_persist",
+        candidateFormalThreadId: "side_persist",
+        beforeThreadId: nil,
+        evidenceProvider: evidenceBook.provider,
+        persist: { _ in false }
+      ) {
+        try check(ledger.threadState(accountId: "acc1", threadId: "side_persist") == nil)
+      } else {
+        throw Failure(line: #line)
+      }
+      try seedVerifiedEmptyFormalThread(
+        ledger: &ledger,
+        slot: slot,
+        threadId: "side_persist",
+        source: src1,
+        sessionGen: session.generation,
+        book: evidenceBook,
+        persist: persistOk
+      )
       try check(!ledger.beginFormalSendAttempt(
         slot: slot,
         formalThreadId: "side_persist",
@@ -1224,7 +1410,7 @@ enum GroupSessionTests {
         sendSource: src1,
         persist: { _ in false }
       ))
-      try check(ledger.threadState(accountId: "acc1", threadId: "side_persist") == nil)
+      try check(ledger.threadState(accountId: "acc1", threadId: "side_persist")?.pendingAttempt == nil)
 
       // 2. Establish Turn 1 confirmed boundary (u1, a1) on disk:
       let opT1 = GroupSession.SubmitOperationKey(
@@ -1504,7 +1690,15 @@ enum GroupSessionTests {
       let evidenceBook = GroupSession.MockSiteEvidenceBook()
       let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gCtx", topicEpoch: 0)
       let src = session.source(view: view, document: UUID())
-      try check(ledger.verifyOrBindFormalThread(slot: slot, threadId: "side_ctx"))
+      try seedConfirmedFormalThread(
+        ledger: &ledger,
+        slot: slot,
+        threadId: "side_ctx",
+        source: src,
+        sessionGen: session.generation,
+        seedUserId: "hQ",
+        seedAssistantId: "hA"
+      )
 
       let prompt134 = "[共享上下文]\n测试背景A\n\n[当前问题]\n同一问\n\n（请直接回答「当前问题」，不要复述上方方括号标题）"
       let retryPrompt9 = "同一问"
@@ -1598,6 +1792,16 @@ enum GroupSessionTests {
       }
 
       // Turn 1 confirms [u1, a1] after existing history [hQ, hA]:
+      try seedConfirmedFormalThread(
+        ledger: &ledger,
+        slot: slot,
+        threadId: "side_order",
+        source: src,
+        sessionGen: session.generation,
+        seedUserId: "hQ",
+        seedAssistantId: "hA",
+        persist: persistToDisk
+      )
       let op1 = GroupSession.SubmitOperationKey(
         accountId: "acc1", groupId: "gOrder", topicEpoch: 0,
         sessionGen: session.generation, jobId: "job_o1", attemptSeq: 0
@@ -1655,6 +1859,14 @@ enum GroupSessionTests {
       let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gChain", topicEpoch: 0)
       let src = session.source(view: view, document: UUID())
 
+      try seedVerifiedEmptyFormalThread(
+        ledger: &ledger,
+        slot: slot,
+        threadId: "side_chain",
+        source: src,
+        sessionGen: session.generation,
+        book: evidenceBook
+      )
       let op1 = GroupSession.SubmitOperationKey(
         accountId: "acc1", groupId: "gChain", topicEpoch: 0,
         sessionGen: session.generation, jobId: "job_c1", attemptSeq: 0
@@ -1662,7 +1874,7 @@ enum GroupSessionTests {
       evidenceBook.recordSubmission(operation: op1, formalThreadId: "side_chain", userId: "u1")
       try check(ledger.beginFormalSendAttempt(
         slot: slot, formalThreadId: "side_chain", jobId: "job_c1", attemptSeq: 0,
-        sessionGen: session.generation, baselineIds: [], knownEmptyThread: false,
+        sessionGen: session.generation, baselineIds: [], knownEmptyThread: true,
         sendSource: src, persist: { _ in true }
       ))
       try check(ledger.notePollConfirmed(
@@ -1722,6 +1934,14 @@ enum GroupSessionTests {
       let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gMid", topicEpoch: 0)
       let src = session.source(view: view, document: UUID())
 
+      try seedVerifiedEmptyFormalThread(
+        ledger: &ledger,
+        slot: slot,
+        threadId: "side_mid",
+        source: src,
+        sessionGen: session.generation,
+        book: evidenceBook
+      )
       let op1 = GroupSession.SubmitOperationKey(
         accountId: "acc1", groupId: "gMid", topicEpoch: 0,
         sessionGen: session.generation, jobId: "job_m1", attemptSeq: 0
@@ -1729,7 +1949,7 @@ enum GroupSessionTests {
       evidenceBook.recordSubmission(operation: op1, formalThreadId: "side_mid", userId: "u1")
       try check(ledger.beginFormalSendAttempt(
         slot: slot, formalThreadId: "side_mid", jobId: "job_m1", attemptSeq: 0,
-        sessionGen: session.generation, baselineIds: [], knownEmptyThread: false,
+        sessionGen: session.generation, baselineIds: [], knownEmptyThread: true,
         sendSource: src, persist: { _ in true }
       ))
       try check(ledger.notePollConfirmed(
@@ -1945,6 +2165,15 @@ enum GroupSessionTests {
       // 2. Review #6559232149 & #6559607645: pure in-memory mutations on other groups (e.g. `advanceTopicEpoch(forGroup: "gOtherMem")`
       //    without writing a file) and failed writes MUST preserve `hasPendingUnsubmittedCleanup == true` on `side_latch`!
       let slotUnknown = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gUnknownCtrl", topicEpoch: 0)
+      try seedConfirmedFormalThread(
+        ledger: &ledger,
+        slot: slotUnknown,
+        threadId: "side_unknown_ctrl",
+        source: src1,
+        sessionGen: session.generation,
+        seedUserId: "hu1",
+        seedAssistantId: "ha1"
+      )
       try check(ledger.beginFormalSendAttempt(
         slot: slotUnknown, formalThreadId: "side_unknown_ctrl", jobId: "job_unk_0", attemptSeq: 0,
         sessionGen: session.generation, baselineIds: ["hu1", "ha1"], knownEmptyThread: false,
@@ -1967,7 +2196,13 @@ enum GroupSessionTests {
       try check(ledger.advanceTopicEpoch(forGroup: "gOtherInMemory"))
       try check(ledger.hasPendingUnsubmittedCleanup(slot: slot, formalThreadId: "side_latch"))
       let slotOtherMem = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc1", groupId: "gOtherInMemory", topicEpoch: 1)
-      try check(ledger.verifyOrBindFormalThread(slot: slotOtherMem, threadId: "side_other_mem"))
+      try seedVerifiedEmptyFormalThread(
+        ledger: &ledger,
+        slot: slotOtherMem,
+        threadId: "side_other_mem",
+        source: src1,
+        sessionGen: session.generation
+      )
       try check(ledger.hasPendingUnsubmittedCleanup(slot: slot, formalThreadId: "side_latch"))
       try check(ledger.applyFormalReconciliation(
         slot: slot, formalThreadId: "side_latch", jobId: "job_turn2_unsub",
@@ -2294,7 +2529,16 @@ enum GroupSessionTests {
       let provider = liveBook.provider
       let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc_seq", groupId: "g_seq", topicEpoch: 0)
 
-      try check(ledger.verifyOrBindFormalThread(slot: slot, threadId: "side_seq", persist: { _ in true }))
+      try seedConfirmedFormalThread(
+        ledger: &ledger,
+        slot: slot,
+        threadId: "side_seq",
+        source: src,
+        sessionGen: session.generation,
+        seedUserId: "hQ",
+        seedAssistantId: "hA",
+        persist: { _ in true }
+      )
 
       let prompt134 = String(repeating: "a", count: 125) + "同一问"
       let retryPrompt9 = "同一问"
@@ -2909,7 +3153,16 @@ enum GroupSessionTests {
       let provider = book.provider
       let slot = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc_stop", groupId: "g_stop", topicEpoch: 0)
 
-      try check(ledger.verifyOrBindFormalThread(slot: slot, threadId: "side_stop", persist: { _ in true }))
+      try seedConfirmedFormalThread(
+        ledger: &ledger,
+        slot: slot,
+        threadId: "side_stop",
+        source: src1,
+        sessionGen: session.generation,
+        seedUserId: "hq",
+        seedAssistantId: "ha",
+        persist: { _ in true }
+      )
       let op1 = GroupSession.SubmitOperationKey(
         accountId: "acc_stop",
         groupId: "g_stop",
@@ -3630,6 +3883,236 @@ enum GroupSessionTests {
       } else {
         try check(false)
       }
+    }
+
+    test("Review #6583614172: restore and snapshot never synthesize or persist bare URLs as confirmed ownership, all reuse entry points share canReuseFormalThreadForSend, and unsettled Turn 1 still enters read-only reconciliation") {
+      let session = GroupSession()
+      let doc1 = UUID()
+      let doc2 = UUID()
+      let src1 = session.source(view: view, document: doc1)
+      let src2 = session.source(view: view, document: doc2)
+      let member = MemberKey(kind: "muse", id: "acc_legacy")
+      let legacyBinding = GroupThreadBinding(
+        member: member,
+        threadUrl: "https://muse.ai/thread/main_legacy_a",
+        updatedAtMs: 1_700_000_000_000
+      )
+      let legacyGroup = GroupChatRecord(
+        id: "g_legacy",
+        name: "Legacy Group",
+        members: [member],
+        createdAtMs: 1_700_000_000_000,
+        messages: [],
+        sharedContext: "",
+        sharedSkills: [],
+        memberRoles: [],
+        workflowMode: "parallel",
+        maxRelayHops: 2,
+        threadBindings: [legacyBinding]
+      )
+      let pollutedSnapshot = GroupThreadLedgerSnapshot(
+        topicEpochs: ["g_legacy": 0, "g_unsettled_t1": 0, "g_confirmed": 0, "g_retired": 1],
+        threads: [
+          // Bare unverified non-retired record (confirmedBoundary == nil && pendingAttempt == nil) MUST be dropped:
+          PersistedFormalThreadRecord(
+            accountId: "acc_legacy",
+            threadId: "bare_polluted_url",
+            ownerGroupId: "g_legacy",
+            ownerTopicEpoch: 0,
+            retired: false,
+            confirmedBoundary: nil,
+            pendingAttempt: nil
+          ),
+          // Unsettled Turn 1 (confirmedBoundary == nil && pendingAttempt != nil) MUST be preserved for read-only reconciliation:
+          PersistedFormalThreadRecord(
+            accountId: "acc_legacy",
+            threadId: "side_unsettled_t1",
+            ownerGroupId: "g_unsettled_t1",
+            ownerTopicEpoch: 0,
+            retired: false,
+            confirmedBoundary: nil,
+            pendingAttempt: PersistedPendingAttempt(
+              jobId: "job_t1_unknown",
+              attemptSeq: 0,
+              sessionGen: 0,
+              baselineIds: [],
+              knownEmptyThread: true
+            )
+          ),
+          // Confirmed side chat MUST be preserved:
+          PersistedFormalThreadRecord(
+            accountId: "acc_legacy",
+            threadId: "side_confirmed_ok",
+            ownerGroupId: "g_confirmed",
+            ownerTopicEpoch: 0,
+            retired: false,
+            confirmedBoundary: PersistedConfirmedBoundary(
+              jobId: "job_ok_1",
+              userId: "u_ok_1",
+              firstAssistantId: "a_ok_1",
+              tailId: "a_ok_1",
+              tailRole: "assistant",
+              assistantIds: ["a_ok_1"]
+            ),
+            pendingAttempt: nil
+          ),
+          // Retired tombstone MUST be preserved:
+          PersistedFormalThreadRecord(
+            accountId: "acc_legacy",
+            threadId: "side_retired_old",
+            ownerGroupId: "g_retired",
+            ownerTopicEpoch: 0,
+            retired: true,
+            confirmedBoundary: nil,
+            pendingAttempt: nil
+          )
+        ],
+        placeholders: []
+      )
+
+      var restored = GroupSession.PendingTurnLedger(
+        restoring: pollutedSnapshot,
+        existingGroups: [legacyGroup]
+      )
+      let slotLegacy = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc_legacy", groupId: "g_legacy", topicEpoch: 0)
+      let slotUnsettledT1 = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc_legacy", groupId: "g_unsettled_t1", topicEpoch: 0)
+      let slotConfirmed = GroupSession.PendingTurnLedger.SlotKey(accountId: "acc_legacy", groupId: "g_confirmed", topicEpoch: 0)
+
+      // 1. Neither `existingGroups.threadBindings` (`main_legacy_a`) nor bare polluted record (`bare_polluted_url`) is owned or re-persisted:
+      try check(restored.threadState(accountId: "acc_legacy", threadId: "main_legacy_a") == nil)
+      try check(restored.threadState(accountId: "acc_legacy", threadId: "bare_polluted_url") == nil)
+      try check(restored.activeFormalThreadId(for: slotLegacy) == nil)
+      let savedIds = Set(restored.snapshot().threads.map(\.threadId))
+      try check(savedIds == ["side_unsettled_t1", "side_confirmed_ok", "side_retired_old"])
+
+      // 2. Across all 3 main-window states (showing A, uncreated `[]`, showing B), `checkBeforeSend` & `beginFormalSendAttempt` block `main_legacy_a`:
+      try check(restored.checkBeforeSend(
+        slot: slotLegacy,
+        boundFormalThreadId: "main_legacy_a",
+        mainChatThreadIds: ["main_legacy_a"],
+        currentSource: src1,
+        currentAccountGen: session.generation
+      ) == .blockedOwnershipConflict(reason: "目标线程属于主聊天，禁止旁聊复用"))
+      try check(restored.checkBeforeSend(
+        slot: slotLegacy,
+        boundFormalThreadId: "main_legacy_a",
+        mainChatThreadIds: [],
+        currentSource: src1,
+        currentAccountGen: session.generation
+      ) == .blockedOwnershipConflict(reason: GroupSession.unverifiedHistoricalBindingError))
+      try check(restored.checkBeforeSend(
+        slot: slotLegacy,
+        boundFormalThreadId: "main_legacy_a",
+        mainChatThreadIds: ["main_other_b"],
+        currentSource: src1,
+        currentAccountGen: session.generation
+      ) == .blockedOwnershipConflict(reason: GroupSession.unverifiedHistoricalBindingError))
+      try check(!restored.canReuseFormalThreadForSend(
+        slot: slotLegacy,
+        formalThreadId: "main_legacy_a",
+        currentSource: src1,
+        currentAccountGen: session.generation,
+        mainChatThreadIds: []
+      ))
+      try check(!restored.beginFormalSendAttempt(
+        slot: slotLegacy,
+        formalThreadId: "main_legacy_a",
+        jobId: "job_legacy_blocked",
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        baselineIds: ["u_main", "a_main"],
+        knownEmptyThread: false,
+        sendSource: src1,
+        persist: { _ in true }
+      ))
+      // Still 0 ownership synthesized after rejected checks:
+      try check(restored.threadState(accountId: "acc_legacy", threadId: "main_legacy_a") == nil)
+
+      // 3. `validatePreSendDomHistory` rejects non-empty pre-existing DOM rows whenever `requiredBoundary == nil`:
+      typealias Row = GroupSession.PendingTurnLedger.DomRow
+      try check(!GroupSession.PendingTurnLedger.validatePreSendDomHistory(
+        rows: [Row(id: "u_main", role: "user"), Row(id: "a_main", role: "assistant")],
+        requiredBoundary: nil,
+        allowKnownEmpty: false
+      ))
+      try check(!GroupSession.PendingTurnLedger.validatePreSendDomHistory(
+        rows: [Row(id: "u_main", role: "user"), Row(id: "a_main", role: "assistant")],
+        requiredBoundary: nil,
+        allowKnownEmpty: true
+      ))
+
+      // 4. Unsettled Turn 1 (`confirmedBoundary == nil && pendingAttempt != nil`) STILL goes to `.needsFormalReconciliation` (0 resends):
+      if case .needsFormalReconciliation(let tidUnk, let pUnk, let cUnk) = restored.checkBeforeSend(
+        slot: slotUnsettledT1,
+        boundFormalThreadId: "side_unsettled_t1",
+        mainChatThreadIds: [],
+        currentSource: src1,
+        currentAccountGen: session.generation
+      ) {
+        try check(tidUnk == "side_unsettled_t1" && pUnk.jobId == "job_t1_unknown" && cUnk == nil)
+        try check(restored.applyFormalReconciliation(
+          slot: slotUnsettledT1,
+          formalThreadId: "side_unsettled_t1",
+          jobId: "job_t1_unknown",
+          observation: .unsettled,
+          currentSource: src1,
+          currentAccountGen: session.generation
+        ) == .blockedUnsettled)
+      } else {
+        throw Failure(line: #line)
+      }
+
+      // 5. Confirmed side chat (`side_confirmed_ok`) reopens cleanly after restart even when main window is uncreated or on B:
+      try check(restored.checkBeforeSend(
+        slot: slotConfirmed,
+        boundFormalThreadId: "side_confirmed_ok",
+        mainChatThreadIds: ["main_other_b"],
+        currentSource: src1,
+        currentAccountGen: session.generation
+      ) == .allow(
+        formalThreadId: "side_confirmed_ok",
+        priorRowId: "a_ok_1",
+        priorRowRole: "assistant",
+        requiredBaselineIds: ["u_ok_1", "a_ok_1"]
+      ))
+
+      // 6. Newly created direct formal thread is NOT persisted as bare URL in `snapshot().threads` before Turn 1 send,
+      //    allows Turn 1 on same `src1`, and blocks with `unverifiedHistoricalBindingError` if document reloads to `src2` before send:
+      let createBook = GroupSession.MockSiteEvidenceBook()
+      try seedVerifiedEmptyFormalThread(
+        ledger: &restored,
+        slot: slotLegacy,
+        threadId: "side_fresh_new",
+        source: src1,
+        sessionGen: session.generation,
+        book: createBook
+      )
+      try check(!restored.snapshot().threads.contains { $0.threadId == "side_fresh_new" })
+      try check(restored.checkBeforeSend(
+        slot: slotLegacy,
+        boundFormalThreadId: "side_fresh_new",
+        mainChatThreadIds: [],
+        currentSource: src1,
+        currentAccountGen: session.generation
+      ) == .allow(formalThreadId: "side_fresh_new", priorRowId: "", priorRowRole: "", requiredBaselineIds: []))
+      try check(restored.checkBeforeSend(
+        slot: slotLegacy,
+        boundFormalThreadId: "side_fresh_new",
+        mainChatThreadIds: [],
+        currentSource: src2,
+        currentAccountGen: session.generation
+      ) == .blockedOwnershipConflict(reason: GroupSession.unverifiedHistoricalBindingError))
+      try check(!restored.beginFormalSendAttempt(
+        slot: slotLegacy,
+        formalThreadId: "side_fresh_new",
+        jobId: "job_wrong_src",
+        attemptSeq: 0,
+        sessionGen: session.generation,
+        baselineIds: [],
+        knownEmptyThread: true,
+        sendSource: src2,
+        persist: { _ in true }
+      ))
     }
 
     print("GroupSession: \(total - failed)/\(total) passed")

@@ -31,7 +31,7 @@ private let MAX_WARM_VIEWS = 8
 // Default OFF; enable with MUSE_SWITCHER_POC_GROUP_WEBVIEW=1 in the process
 // environment (e.g. `open --env MUSE_SWITCHER_POC_GROUP_WEBVIEW=1 "dist/Muse Switcher.app"`).
 // When off, group turns keep using the account's main warm-pool view exactly as before.
-private let POC_GROUP_WEBVIEW_ENABLED =
+private let ENV_POC_GROUP_WEBVIEW_ENABLED =
   ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_GROUP_WEBVIEW"] == "1"
 
 // PoC P05b opt-in remote-stop experiment modes (effective only when POC_GROUP_WEBVIEW_ENABLED,
@@ -40,7 +40,7 @@ private let POC_GROUP_WEBVIEW_ENABLED =
 // - "current_turn": clicks only when a unique generation-specific stop control is inside the pinned turn's tail assistant row
 // - "abort_stream": aborts only a unique in-flight generation POST stream independently proven to match thread + current turn
 private let POC_GROUP_STOP_MODE: GroupSession.StopMode = {
-  guard POC_GROUP_WEBVIEW_ENABLED else { return .none }
+  guard ENV_POC_GROUP_WEBVIEW_ENABLED else { return .none }
   switch ProcessInfo.processInfo.environment["MUSE_SWITCHER_POC_STOP_MODE"]?
     .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
   case "current_turn": return .currentTurn
@@ -119,14 +119,15 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
     accountId: String,
     account: MuseAccountRecord,
     frame: NSRect,
-    controller: AppController,
+    controller owningController: AppController,
     role: WarmMuseViewRole = .main,
     websiteDataStoreOverride: WKWebsiteDataStore? = nil,
     preInitUserScriptForTesting: String? = nil
   ) {
     self.accountId = accountId
     self.role = role
-    self.controller = controller
+    self.controller = owningController
+    let POC_GROUP_WEBVIEW_ENABLED = owningController.POC_GROUP_WEBVIEW_ENABLED
     let store: WKWebsiteDataStore
     if let overrideStore = websiteDataStoreOverride {
       store = overrideStore
@@ -159,7 +160,7 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
       ucc.addUserScript(WKUserScript(source: MuseScripts.groupSessionInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
       if role == .group, POC_GROUP_WEBVIEW_ENABLED {
         ucc.addUserScript(WKUserScript(source: MuseScripts.groupSiteEvidenceInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        ucc.add(WeakGroupEvidenceBridgeHandler(accountId: accountId, controller: controller), name: "museGroupEvidence")
+        ucc.add(WeakGroupEvidenceBridgeHandler(accountId: accountId, controller: owningController), name: "museGroupEvidence")
       }
       if role == .group && POC_GROUP_STOP_MODE == .abortStream {
         ucc.addUserScript(WKUserScript(source: MuseScripts.groupStreamTrackerInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -169,15 +170,15 @@ final class WarmMuseView: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
     ucc.addUserScript(WKUserScript(source: MuseScripts.runtimeInitJs, injectionTime: .atDocumentStart, forMainFrameOnly: true))
     if role == .main {
       ucc.addUserScript(WKUserScript(source: MuseScripts.spaceChildFrameBridgeJs(accountId: accountId), injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: .defaultClient))
-      ucc.add(WeakSpaceBridgeHandler(controller: controller), contentWorld: .defaultClient, name: "museSpaceBridge")
+      ucc.add(WeakSpaceBridgeHandler(controller: owningController), contentWorld: .defaultClient, name: "museSpaceBridge")
     }
     cfg.userContentController = ucc
 
     self.webView = WKWebView(frame: frame, configuration: cfg)
     super.init()
     if POC_GROUP_WEBVIEW_ENABLED {
-      sessionObserver = GroupSessionObserver(view: webView) { [weak controller] observer in
-        controller?.sessionExpired(accountId, from: observer)
+      sessionObserver = GroupSessionObserver(view: webView) { [weak owningController] observer in
+        owningController?.sessionExpired(accountId, from: observer)
       }
     }
     self.webView.navigationDelegate = self
@@ -796,12 +797,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   private var lastWindowMouseDown: NSEvent?
   private var isQuitting = false
 
+  let POC_GROUP_WEBVIEW_ENABLED: Bool
+
   convenience override init() {
     let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
     self.init(userDataDir: appSupport.appendingPathComponent("MuseSwitcher", isDirectory: true))
   }
 
-  init(userDataDir: URL) {
+  init(userDataDir: URL, pocGroupWebViewEnabled: Bool = ENV_POC_GROUP_WEBVIEW_ENABLED) {
+    self.POC_GROUP_WEBVIEW_ENABLED = pocGroupWebViewEnabled
     self.userDataDir = userDataDir
     self.storeUrl = userDataDir.appendingPathComponent("muse-switcher-store.json")
     self.skillsDir = userDataDir.appendingPathComponent("skills", isDirectory: true)
@@ -851,17 +855,51 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
   func configureOfflineTestEnvironment(
     account: MuseAccountRecord,
     group: GroupChatRecord,
-    dedicatedView: WarmMuseView
+    dedicatedView: WarmMuseView? = nil,
+    mainView: WarmMuseView? = nil
   ) {
     store.accounts = [account]
     store.groupChats = [group]
     groupSessions[account.id] = GroupSession()
-    groupPool[account.id] = dedicatedView
+    if let dedicatedView {
+      groupPool[account.id] = dedicatedView
+    } else {
+      groupPool.removeValue(forKey: account.id)
+    }
+    if let mainView {
+      warmPool[account.id] = mainView
+    } else {
+      warmPool.removeValue(forKey: account.id)
+    }
     pendingTurnLedger = GroupSession.PendingTurnLedger(
       restoring: store.groupThreadLedger,
       existingGroups: store.groupChats
     )
     _ = StorePersistence.saveAtomic(store, to: storeUrl)
+  }
+
+  func attachOfflineViewsForTesting(
+    accountId: String,
+    dedicatedView: WarmMuseView?,
+    mainView: WarmMuseView? = nil
+  ) {
+    if groupSessions[accountId] == nil {
+      groupSessions[accountId] = GroupSession()
+    }
+    if let dedicatedView {
+      groupPool[accountId] = dedicatedView
+    } else {
+      groupPool.removeValue(forKey: accountId)
+    }
+    if let mainView {
+      warmPool[accountId] = mainView
+    } else {
+      warmPool.removeValue(forKey: accountId)
+    }
+  }
+
+  func startGroupNewTopicForTesting(groupId: String, keepSharedContext: Bool = true) async throws {
+    _ = try await dispatch(method: "startGroupNewTopic", args: [groupId, keepSharedContext])
   }
 
   func prepareOfflineTurnRowForTesting(groupId: String, message: GroupChatMessage) {
@@ -7286,7 +7324,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         let preNavDecision = pendingTurnLedger.checkBeforeSend(
           slot: turnSlot,
           boundFormalThreadId: boundFormalTid,
-          mainChatThreadIds: knownMainChatThreadIds(for: member.key.id)
+          mainChatThreadIds: knownMainChatThreadIds(for: member.key.id),
+          currentSource: sessionSource(member.key.id, for: entry.webView),
+          currentAccountGen: generation(member.key.id)
         )
         switch preNavDecision {
         case .blockedOwnershipConflict(let reason):
@@ -7702,7 +7742,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
         var decision = pendingTurnLedger.checkBeforeSend(
           slot: turnSlot,
           boundFormalThreadId: boundFormalTid,
-          mainChatThreadIds: knownMainChatThreadIds(for: member.key.id)
+          mainChatThreadIds: knownMainChatThreadIds(for: member.key.id),
+          currentSource: sessionSource(member.key.id, for: entry.webView),
+          currentAccountGen: generation(member.key.id)
         )
         if case .needsPlaceholderReconciliation(let ph) = decision {
           decision = await reconcilePlaceholderIfNeeded(ph)
