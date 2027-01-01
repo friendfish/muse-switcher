@@ -3582,7 +3582,7 @@ enum GroupSessionTests {
         attemptSeq: 2
       )
       try check(
-        book.provider.submissionEvidence(
+        book.provider.readSubmission(
           GroupSession.SubmissionEvidenceQuery(
             operation: conflictOp,
             expectedFormalThreadId: "side_ns_0",
@@ -3619,7 +3619,7 @@ enum GroupSessionTests {
         jobId: "job_ns_1",
         attemptSeq: 2
       )
-      if case .verified(let vSub) = book.provider.submissionEvidence(
+      if case .verified(let vSub) = book.provider.readSubmission(
         GroupSession.SubmissionEvidenceQuery(
           operation: validOp,
           expectedFormalThreadId: "side_ns_1",
