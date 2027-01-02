@@ -3093,7 +3093,7 @@ function renderGroupStage(): string {
       msg.role === "assistant"
         ? msg.content
           ? `<div class="msg-body rich" data-no-i18n="1">${renderGroupRichMarkdown(msg.content, darkNow)}</div>`
-          : `<div class="msg-body">${esc(msg.status === "streaming" ? bi("正在等待回复…", "Waiting for reply…") : msg.status === "stopped" ? bi("已手动停止生成", "Generation stopped") : "")}</div>`
+          : `<div class="msg-body">${esc(msg.status === "streaming" ? bi("正在等待回复…", "Waiting for reply…") : msg.status === "stopped" && !msg.error ? bi("已手动停止生成", "Generation stopped") : "")}</div>`
         : msg.content
           ? `<div class="msg-body" data-no-i18n="1">${esc(msg.content)}</div>`
           : "";

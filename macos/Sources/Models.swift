@@ -1075,6 +1075,80 @@ struct MuseCodeTestResult: Codable, Equatable {
   var message: String
 }
 
+struct PersistedConfirmedBoundary: Codable, Equatable {
+  var jobId: String
+  var userId: String
+  var firstAssistantId: String?
+  var tailId: String
+  var tailRole: String
+  var assistantIds: [String]? = nil
+}
+
+struct PersistedPendingAttempt: Codable, Equatable {
+  var jobId: String
+  var attemptSeq: Int
+  var sessionGen: Int
+  var baselineIds: [String]
+  var knownEmptyThread: Bool
+}
+
+struct PersistedFormalThreadRecord: Codable, Equatable {
+  var accountId: String
+  var threadId: String
+  var ownerGroupId: String
+  var ownerTopicEpoch: Int
+  var retired: Bool
+  var confirmedBoundary: PersistedConfirmedBoundary?
+  var pendingAttempt: PersistedPendingAttempt?
+}
+
+struct PersistedPlaceholderCreateRecord: Codable, Equatable {
+  var accountId: String
+  var groupId: String
+  var topicEpoch: Int
+  var createActionId: String? = nil
+  var jobId: String
+  var attemptSeq: Int
+  var sessionGen: Int
+  var beforeThreadId: String?
+  var observedUserId: String?
+  var observedFirstAssistantId: String?
+  var observedTailId: String?
+  var observedTailRole: String?
+  var observedAssistantIds: [String]? = nil
+}
+
+struct GroupThreadLedgerSnapshot: Codable, Equatable {
+  var topicEpochs: [String: Int]
+  var threads: [PersistedFormalThreadRecord]
+  var placeholders: [PersistedPlaceholderCreateRecord]
+
+  enum CodingKeys: String, CodingKey {
+    case topicEpochs, threads, placeholders
+  }
+
+  init(
+    topicEpochs: [String: Int] = [:],
+    threads: [PersistedFormalThreadRecord] = [],
+    placeholders: [PersistedPlaceholderCreateRecord] = []
+  ) {
+    self.topicEpochs = topicEpochs
+    self.threads = threads
+    self.placeholders = placeholders
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    topicEpochs = (try? c.decodeIfPresent([String: Int].self, forKey: .topicEpochs)) ?? [:]
+    threads = (try? c.decodeIfPresent([PersistedFormalThreadRecord].self, forKey: .threads)) ?? []
+    placeholders = (try? c.decodeIfPresent([PersistedPlaceholderCreateRecord].self, forKey: .placeholders)) ?? []
+  }
+
+  static func empty() -> GroupThreadLedgerSnapshot {
+    GroupThreadLedgerSnapshot()
+  }
+}
+
 struct MuseStoreFile: Codable {
   var version: Int
   var accounts: [MuseAccountRecord]
@@ -1093,12 +1167,13 @@ struct MuseStoreFile: Codable {
   var quickPrompts: [QuickPromptRecord]
   var siteAdapterOverrides: [SiteAdapterConfig]
   var settings: AppSettings
+  var groupThreadLedger: GroupThreadLedgerSnapshot = .empty()
 
   enum CodingKeys: String, CodingKey {
     case version, accounts, lastActiveAccountId, groupChats, externalAgents
     case museCodeProviders, activeMuseCodeProviderId, museCodeProxyEnabled, museCodeProxyPort
     case mcpGatewayEnabled, mcpGatewayPort, mcpGatewayToken
-    case skills, plugins, quickPrompts, siteAdapterOverrides, settings
+    case skills, plugins, quickPrompts, siteAdapterOverrides, settings, groupThreadLedger
   }
 
   init(
@@ -1108,7 +1183,8 @@ struct MuseStoreFile: Codable {
     museCodeProxyEnabled: Bool = true, museCodeProxyPort: Int = 18421,
     mcpGatewayEnabled: Bool = false, mcpGatewayPort: Int = 18422, mcpGatewayToken: String = "",
     skills: [SkillRecord], plugins: [PluginRecord], quickPrompts: [QuickPromptRecord] = defaultQuickPrompts(),
-    siteAdapterOverrides: [SiteAdapterConfig], settings: AppSettings
+    siteAdapterOverrides: [SiteAdapterConfig], settings: AppSettings,
+    groupThreadLedger: GroupThreadLedgerSnapshot = .empty()
   ) {
     self.version = version; self.accounts = accounts; self.lastActiveAccountId = lastActiveAccountId
     self.groupChats = groupChats; self.externalAgents = externalAgents
@@ -1117,6 +1193,7 @@ struct MuseStoreFile: Codable {
     self.mcpGatewayEnabled = mcpGatewayEnabled; self.mcpGatewayPort = mcpGatewayPort; self.mcpGatewayToken = mcpGatewayToken
     self.skills = skills; self.plugins = plugins; self.quickPrompts = quickPrompts
     self.siteAdapterOverrides = siteAdapterOverrides; self.settings = settings
+    self.groupThreadLedger = groupThreadLedger
   }
 
   init(from decoder: Decoder) throws {
@@ -1138,6 +1215,7 @@ struct MuseStoreFile: Codable {
     quickPrompts = try c.decodeIfPresent([QuickPromptRecord].self, forKey: .quickPrompts) ?? defaultQuickPrompts()
     siteAdapterOverrides = try c.decodeIfPresent([SiteAdapterConfig].self, forKey: .siteAdapterOverrides) ?? []
     settings = try c.decodeIfPresent(AppSettings.self, forKey: .settings) ?? defaultSettings()
+    groupThreadLedger = (try? c.decodeIfPresent(GroupThreadLedgerSnapshot.self, forKey: .groupThreadLedger)) ?? .empty()
   }
 }
 
@@ -1536,14 +1614,15 @@ enum StorePersistence {
     return parsed
   }
 
-  static func saveAtomic(_ store: MuseStoreFile, to url: URL) {
+  @discardableResult
+  static func saveAtomic(_ store: MuseStoreFile, to url: URL) -> Bool {
     let dir = url.deletingLastPathComponent()
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    guard let data = try? encoder.encode(store) else { return }
+    guard let data = try? encoder.encode(store) else { return false }
     let tmp = dir.appendingPathComponent(".muse-store.tmp.\(UUID().uuidString)")
     do {
+      try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
       try data.write(to: tmp, options: .atomic)
       try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
       if FileManager.default.fileExists(atPath: url.path) {
@@ -1552,8 +1631,10 @@ enum StorePersistence {
         try FileManager.default.moveItem(at: tmp, to: url)
       }
       try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+      return true
     } catch {
       try? FileManager.default.removeItem(at: tmp)
+      return false
     }
   }
 }
