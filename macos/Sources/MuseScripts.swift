@@ -534,6 +534,19 @@ enum MuseScripts {
     let inflightCreateCount = 0;
     let inflightSubmitCount = 0;
     const retiredCreateIds = new Set();
+    // Review #6587823773: category/count-only diagnostics for the single armed creation.
+    // Never stores request/response bodies, paths, thread ids or labels.
+    let lastCreationDiag = null;
+    const newCreationDiag = () => ({
+      createPost: 0,
+      createRscGet: 0,
+      resp2xx: 0,
+      respNon2xx: 0,
+      unclassifiedPost: 0,
+      unclassifiedRscGet: 0,
+      deniedPost: 0,
+      outcome: 'pending'
+    });
 
     const syncEpochState = () => {
       const curEpoch = window.__museGroupSession ? window.__museGroupSession.epoch : -1;
@@ -544,6 +557,7 @@ enum MuseScripts {
         inflightCreateCount = 0;
         inflightSubmitCount = 0;
         retiredCreateIds.clear();
+        lastCreationDiag = null;
       }
     };
 
@@ -570,6 +584,7 @@ enum MuseScripts {
       if (!op) return;
       op.mismatched = true;
       op.resolved = true;
+      if (op.diag) op.diag.outcome = 'mismatch';
       if (!isOpLive(op)) return;
       postBridge({
         kind: 'creation_mismatch',
@@ -585,6 +600,7 @@ enum MuseScripts {
     const emitCreationVerified = (op, targetKind, formalThreadId) => {
       if (!op || op.mismatched || retiredCreateIds.has(op.createActionId) || !isOpLive(op)) return;
       op.resolved = true;
+      if (op.diag) op.diag.outcome = targetKind === 'direct_formal' ? 'verified_direct' : 'verified_placeholder';
       postBridge({
         kind: 'creation_verified',
         accountId: op.accountId,
@@ -670,9 +686,33 @@ enum MuseScripts {
           beforeThreadId: String(spec.beforeThreadId || '').trim(),
           reqBound: false,
           resolved: false,
-          mismatched: false
+          mismatched: false,
+          diag: newCreationDiag()
         };
+        lastCreationDiag = { id: createActionId, diag: activeCreation.diag };
         return true;
+      },
+
+      // Read-only, category/count-only snapshot for the given creation action (review #6587823773).
+      // Never returns bodies, paths, thread ids or labels, and never changes any creation state.
+      creationDiag(createActionId) {
+        syncEpochState();
+        const clean = String(createActionId || '').trim();
+        if (!clean || !lastCreationDiag || lastCreationDiag.id !== clean) return { available: false };
+        const d = lastCreationDiag.diag;
+        return {
+          available: true,
+          armed: Boolean(activeCreation && activeCreation.createActionId === clean &&
+            !retiredCreateIds.has(clean) && isOpLive(activeCreation)),
+          createPost: d.createPost,
+          createRscGet: d.createRscGet,
+          resp2xx: d.resp2xx,
+          respNon2xx: d.respNon2xx,
+          unclassifiedPost: d.unclassifiedPost,
+          unclassifiedRscGet: d.unclassifiedRscGet,
+          deniedPost: d.deniedPost,
+          outcome: d.outcome
+        };
       },
 
       retireCreation(createActionId) {
@@ -784,7 +824,10 @@ enum MuseScripts {
 
     const finalizeCreationFromResponse = (op, method, reqPath, status, hdrs, bodyText) => {
       if (!op || op.mismatched || op.resolved || retiredCreateIds.has(op.createActionId) || !isOpLive(op)) return;
-      if (status < 200 || status >= 300) return;
+      if (status < 200 || status >= 300) {
+        if (op.diag && op.diag.outcome === 'pending') op.diag.outcome = 'non_2xx';
+        return;
+      }
 
       const threadIds = [];
       let sawPlaceholderRedirect = false;
@@ -823,6 +866,10 @@ enum MuseScripts {
       }
       if (method === 'POST' && !env.sawErrorOnly && (sawPlaceholderRedirect || env.sawPlaceholderRoute || env.sawExplicitDraftId)) {
         emitCreationVerified(op, 'dedicated_placeholder', '');
+      }
+      if (op.diag && (op.diag.outcome === 'pending' || op.diag.outcome === 'non_2xx' ||
+          op.diag.outcome === 'no_marker_post' || op.diag.outcome === 'no_marker_get') && !op.resolved) {
+        op.diag.outcome = method === 'POST' ? 'no_marker_post' : 'no_marker_get';
       }
     };
 
@@ -903,8 +950,15 @@ enum MuseScripts {
       syncEpochState();
       if (!u || u.origin !== location.origin) return null;
       const pathname = u.pathname || '/';
-      if (DENY_NON_CHAT_PATH_RE.test(pathname)) return null;
-      if (isKnownNonChatAction(nextActionHdr)) return null;
+      // Observational only (review #6587823773): counts categories while one creation is armed and
+      // unresolved. Classification below is unchanged; counters never confirm or relax anything.
+      const creationDiagLive = (activeCreation && activeCreation.diag && isOpLive(activeCreation) &&
+        !retiredCreateIds.has(activeCreation.createActionId) && !activeCreation.mismatched &&
+        !activeCreation.resolved) ? activeCreation.diag : null;
+      if (DENY_NON_CHAT_PATH_RE.test(pathname) || isKnownNonChatAction(nextActionHdr)) {
+        if (creationDiagLive && method === 'POST') creationDiagLive.deniedPost++;
+        return null;
+      }
 
       if (activeSubmission && isOpLive(activeSubmission) && !activeSubmission.mismatched && !activeSubmission.resolved) {
         const isGraphql = /^\/(?:api\/)?graphql\/?$/i.test(pathname);
@@ -938,12 +992,24 @@ enum MuseScripts {
           }
           activeCreation.reqBound = true;
           inflightCreateCount++;
+          if (activeCreation.diag) activeCreation.diag.createPost++;
           return { role: 'create_post', op: activeCreation, epoch: activeCreation.epoch };
         } else if (method === 'GET' && Boolean(rscHdr) && PLACEHOLDER_ROUTE_PATH_RE.test(pathname)) {
+          if (activeCreation.diag) activeCreation.diag.createRscGet++;
           return { role: 'create_rsc_get', op: activeCreation, epoch: activeCreation.epoch };
         }
       }
+      if (creationDiagLive) {
+        if (method === 'POST') creationDiagLive.unclassifiedPost++;
+        else if (method === 'GET' && Boolean(rscHdr)) creationDiagLive.unclassifiedRscGet++;
+      }
       return null;
+    };
+
+    const noteCreationResponse = (tx, status) => {
+      if (!tx || (tx.role !== 'create_post' && tx.role !== 'create_rsc_get') || !tx.op || !tx.op.diag) return;
+      if (status >= 200 && status < 300) tx.op.diag.resp2xx++;
+      else tx.op.diag.respNon2xx++;
     };
 
     if (typeof window.fetch === 'function') {
@@ -996,7 +1062,14 @@ enum MuseScripts {
           try {
             if (!res || !res.headers || !isOpLive(tx.op)) return;
             const status = res.status || 0;
-            if (status < 200 || status >= 300) return;
+            noteCreationResponse(tx, status);
+            if (status < 200 || status >= 300) {
+              if ((tx.role === 'create_post' || tx.role === 'create_rsc_get') && tx.op.diag &&
+                  tx.op.diag.outcome === 'pending' && !tx.op.resolved) {
+                tx.op.diag.outcome = 'non_2xx';
+              }
+              return;
+            }
             const hdrs = readRespHeaders((k) => res.headers.get(k));
             const resolvedReqTexts = await reqBodyPromise;
 
@@ -1106,6 +1179,13 @@ enum MuseScripts {
           this.addEventListener('loadend', () => {
             try {
               const status = this.status || 0;
+              if (isOpLive(tx.op)) {
+                noteCreationResponse(tx, status);
+                if ((status < 200 || status >= 300) && (tx.role === 'create_post' || tx.role === 'create_rsc_get') &&
+                    tx.op.diag && tx.op.diag.outcome === 'pending' && !tx.op.resolved) {
+                  tx.op.diag.outcome = 'non_2xx';
+                }
+              }
               if (status >= 200 && status < 300 && isOpLive(tx.op)) {
                 const hdrs = readRespHeaders((k) => this.getResponseHeader(k));
                 const txt = typeof this.responseText === 'string' ? this.responseText : '';
@@ -3584,7 +3664,7 @@ enum MuseScripts {
         if (createSpec && createSpec.createActionId && window.__museGroupEvidence &&
             typeof window.__museGroupEvidence.armCreation === 'function') {
           if (window.__museGroupEvidence.armCreation(createSpec) === false) {
-            return JSON.stringify({ ok: false, clicked: false, beforeUrl, error: '当前页面已存在未决创建或会话来源已变化' });
+            return JSON.stringify({ ok: false, clicked: false, armRejected: true, beforeUrl, error: '当前页面已存在未决创建或会话来源已变化' });
           }
         }
         const label = labelOf(target) || ariaOf(target);
@@ -3633,6 +3713,12 @@ enum MuseScripts {
       }
     })();
 """#.replacingOccurrences(of: "__PAYLOAD__", with: payloadJson)
+  }
+
+  /// Read-only snapshot of the category/count-only creation diagnostics for one create action
+  /// (review #6587823773). Never returns bodies, paths, thread ids or labels.
+  static func buildGroupCreationDiagJs(createActionId: String) -> String {
+    "(() => { try { const ev = window.__museGroupEvidence; return JSON.stringify((ev && typeof ev.creationDiag === 'function') ? ev.creationDiag(\(jsonString(createActionId))) : { available: false }); } catch (_) { return JSON.stringify({ available: false }); } })()"
   }
 
   static func buildGroupSendJs(adapter: SiteAdapterConfig, jobId: String, promptText: String, attachments: [GroupChatAttachment] = [], recoverOnly: Bool = false, recoverLastText: String = "", strictGuard: Bool = false, expectedPath: String = "", sessionGen: Int = 0, baselineMessageIdsOverride: [String]? = nil, expectedBaselineRows: [[String: String]]? = nil, confirmedNewThreadPath: String = "", priorRowId: String = "", priorRowRole: String = "", requiredBaselineIds: [String] = [], recoverPinnedUserId: String = "", recoverFirstAssistantId: String = "", recoverTailRowId: String = "", recoverTailRowRole: String = "", recoverAssistantIds: [String] = [], submitAccountId: String = "", submitGroupId: String = "", submitTopicEpoch: Int = 0, submitAttemptSeq: Int = 0, submitDocumentBinding: String = "", submitExpectedThreadId: String = "", submitCreateActionId: String = "") -> String {

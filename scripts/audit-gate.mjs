@@ -564,6 +564,40 @@ assert(
   "macOS candidate & release build scripts stay Bash 3.2 set -u compatible (non-empty SWIFT_FLAGS, 0 empty arrays) while keeping release default OFF and candidate ordinary startup ON"
 );
 
+const siteEvidenceTest = read("src/tests/group-site-evidence.test.ts");
+const creationGateBody = macGroupSession.slice(
+  macGroupSession.indexOf("private mutating func _evaluateCreationGate("),
+  macGroupSession.indexOf("func evaluateSubmissionEvidence(")
+);
+const creationDiagJsStart = macScripts.indexOf("creationDiag(createActionId) {");
+const creationDiagJsBody =
+  creationDiagJsStart >= 0 ? macScripts.slice(creationDiagJsStart, macScripts.indexOf("retireCreation(createActionId) {", creationDiagJsStart)) : "";
+assert(
+  macGroupSession.includes("struct CreationWaitDiagnostics") &&
+    macGroupSession.includes('"read_but_unconfirmed"') &&
+    macGroupSession.includes('"page_unreadable"') &&
+    macGroupSession.includes("停在「读取页面」") &&
+    macGroupSession.includes("停在「确认新建」") &&
+    macGroupSession.includes("零绑定、零输入、零发送") &&
+    creationGateBody.length > 0 &&
+    !creationGateBody.includes("CreationWaitDiagnostics") &&
+    !creationGateBody.includes("creationDiag") &&
+    macApp.includes("createDiag.recordGate(gateDecision)") &&
+    macApp.includes("createDiag.probeOk += 1") &&
+    macApp.includes("createDiag.probeFail += 1") &&
+    macApp.includes("MuseScripts.buildGroupCreationDiagJs(createActionId: createActionId)") &&
+    macApp.includes("createDiag.clickResult = .armRejected") &&
+    macScripts.includes("armRejected: true") &&
+    macScripts.includes("lastCreationDiag = null;") &&
+    creationDiagJsBody.length > 0 &&
+    !creationDiagJsBody.includes("formalThreadId") &&
+    !creationDiagJsBody.includes("beforeThreadId") &&
+    !creationDiagJsBody.includes("pathname") &&
+    macGroupSessionTests.includes("Review #6587823773") &&
+    siteEvidenceTest.includes("creationDiag"),
+  "macOS PoC P03 creation wait reports stage-specific, category/count-only diagnostics (page unreadable vs read-but-unconfirmed vs arm rejected) without feeding them into the creation gate or relaxing confirmation"
+);
+
 console.log(`[audit:gate] ${checks.length} passed, ${errors.length} failed.`);
 if (errors.length > 0) {
   for (const e of errors) console.error("  " + e);

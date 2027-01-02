@@ -217,6 +217,177 @@ struct GroupSession {
     let candidateFormalThreadId: String?
   }
 
+  /// Category/count-only diagnostics for ONE dedicated side-chat creation wait (review #6587823773).
+  /// Records which step stopped the first send, how many page reads succeeded, the last gate
+  /// decision and in-page creation transaction categories. Never stores prompt text, thread ids,
+  /// URLs, labels or request bodies. Purely observational: it never confirms or relaxes a creation.
+  struct CreationWaitDiagnostics: Equatable {
+    enum ClickResult: String, Equatable {
+      case none
+      case clicked
+      case indeterminate
+      case armRejected = "arm_rejected"
+      case notFound = "not_found"
+    }
+
+    enum LastGate: String, Equatable {
+      case none
+      case waitReadOnly = "wait_read_only"
+      case rejected
+      case boundDirect = "bound_direct"
+      case permittedPlaceholder = "permitted_placeholder"
+    }
+
+    enum Stage: String, Equatable {
+      case clickNotTriggered = "click_not_triggered"
+      case armRejected = "arm_rejected"
+      case pageUnreadable = "page_unreadable"
+      case readButUnconfirmed = "read_but_unconfirmed"
+      case explicitStop = "explicit_stop"
+      case confirmed
+    }
+
+    /// In-page creation transaction categories reported by `__museGroupEvidence.creationDiag`.
+    struct SiteCreationDiag: Equatable {
+      static let allowedOutcomes: Set<String> = [
+        "pending", "verified_direct", "verified_placeholder", "mismatch",
+        "non_2xx", "no_marker_post", "no_marker_get"
+      ]
+      var armed = false
+      var createPost = 0
+      var createRscGet = 0
+      var resp2xx = 0
+      var respNon2xx = 0
+      var unclassifiedPost = 0
+      var unclassifiedRscGet = 0
+      var deniedPost = 0
+      var outcome = "pending"
+
+      init() {}
+
+      /// Parses the in-page snapshot; returns nil when unavailable. Unknown outcome strings are
+      /// coerced to `pending` so no free-form page text can reach logs or the error message.
+      init?(json: [String: Any]?) {
+        guard let json, (json["available"] as? Bool) == true else { return nil }
+        func count(_ key: String) -> Int {
+          let raw = (json[key] as? Int) ?? (json[key] as? NSNumber)?.intValue ?? 0
+          return max(0, min(raw, 9_999))
+        }
+        armed = (json["armed"] as? Bool) == true
+        createPost = count("createPost")
+        createRscGet = count("createRscGet")
+        resp2xx = count("resp2xx")
+        respNon2xx = count("respNon2xx")
+        unclassifiedPost = count("unclassifiedPost")
+        unclassifiedRscGet = count("unclassifiedRscGet")
+        deniedPost = count("deniedPost")
+        let rawOutcome = (json["outcome"] as? String) ?? "pending"
+        outcome = Self.allowedOutcomes.contains(rawOutcome) ? rawOutcome : "pending"
+      }
+
+      var outcomeLabel: String {
+        switch outcome {
+        case "verified_direct": return "已验证新正式旁聊"
+        case "verified_placeholder": return "已验证专属占位"
+        case "mismatch": return "与本次操作不匹配"
+        case "non_2xx": return "非成功响应"
+        case "no_marker_post": return "POST 响应无新建标记"
+        case "no_marker_get": return "新建页 RSC 响应无新建标记"
+        default: return "未收到新建响应"
+        }
+      }
+    }
+
+    var clickAttempts = 0
+    var clickResult: ClickResult = .none
+    var polls = 0
+    var probeOk = 0
+    var probeFail = 0
+    var placeholderPathReads = 0
+    var formalCandidateReads = 0
+    var lastGate: LastGate = .none
+    var site: SiteCreationDiag?
+
+    init() {}
+
+    var clickTriggered: Bool {
+      clickResult == .clicked || clickResult == .indeterminate
+    }
+
+    mutating func recordGate(_ decision: PendingTurnLedger.CreationGateDecision) {
+      switch decision {
+      case .boundDirectFormalThread: lastGate = .boundDirect
+      case .permittedDedicatedPlaceholder: lastGate = .permittedPlaceholder
+      case .waitReadOnly: lastGate = .waitReadOnly
+      case .rejected: lastGate = .rejected
+      }
+    }
+
+    func stage(hasExplicitReason: Bool) -> Stage {
+      if lastGate == .boundDirect || lastGate == .permittedPlaceholder { return .confirmed }
+      // Explicit ledger/source rejections are always kept verbatim.
+      if hasExplicitReason || lastGate == .rejected { return .explicitStop }
+      if clickResult == .armRejected { return .armRejected }
+      if !clickTriggered { return .clickNotTriggered }
+      if probeOk == 0 { return .pageUnreadable }
+      return .readButUnconfirmed
+    }
+
+    private var siteSummary: String {
+      guard let s = site else { return "站点侧诊断不可读" }
+      return "站点侧：登记\(s.armed ? "有效" : "已失效")、创建请求 \(s.createPost)、新建页 RSC \(s.createRscGet)、成功响应 \(s.resp2xx)、非成功响应 \(s.respNon2xx)、未归类同源 POST \(s.unclassifiedPost)、未归类 RSC \(s.unclassifiedRscGet)、已排除遥测/非聊天 POST \(s.deniedPost)、结果「\(s.outcomeLabel)」"
+    }
+
+    /// User-facing stop reason for the stages that have no explicit ledger/source rejection.
+    /// Returns nil for `.confirmed` and `.explicitStop` (the explicit reason must be kept verbatim).
+    func failureReason(hasExplicitReason: Bool) -> String? {
+      let tail = "已阻止绑定、输入与发送（零绑定、零输入、零发送），主聊天未受影响"
+      switch stage(hasExplicitReason: hasExplicitReason) {
+      case .confirmed, .explicitStop:
+        return nil
+      case .armRejected:
+        return "专属副聊天室创建未开始（PoC）：停在「登记新建」，页面拒绝登记本次新建（会话来源已变化或已有未决创建），未点击新建；\(tail)"
+      case .clickNotTriggered:
+        let clickPart = clickResult == .notFound
+          ? "\(clickAttempts) 次尝试均未找到可用的新建入口"
+          : "\(clickAttempts) 次尝试均未触发新建入口"
+        return "专属副聊天室创建未开始（PoC）：停在「点击新建」，\(clickPart)；\(tail)"
+      case .pageUnreadable:
+        return "专属副聊天室创建凭据未确认（PoC）：停在「读取页面」，点击新建后 \(polls) 次页面读取均未成功，无法判断是否已新建；\(siteSummary)；\(tail)"
+      case .readButUnconfirmed:
+        let clickPart = clickResult == .indeterminate ? "（点击结果不确定，未重复点击）" : ""
+        return "专属副聊天室创建凭据未确认（PoC）：停在「确认新建」\(clickPart)，已成功读取页面 \(probeOk)/\(polls) 次，但未收到本次新建的站点凭据（最后判定：等待只读；占位路径 \(placeholderPathReads) 次、新正式路径 \(formalCandidateReads) 次）；\(siteSummary)；空白页、占位路径或等待时长均不放行，\(tail)"
+      }
+    }
+
+    /// Single desensitized Console line (categories and counts only).
+    func logLine(hasExplicitReason: Bool) -> String {
+      let s = site
+      return [
+        "MuseGroupPoC create_wait",
+        "stage=\(stage(hasExplicitReason: hasExplicitReason).rawValue)",
+        "click_attempts=\(clickAttempts)",
+        "click_result=\(clickResult.rawValue)",
+        "polls=\(polls)",
+        "probe_ok=\(probeOk)",
+        "probe_fail=\(probeFail)",
+        "placeholder_reads=\(placeholderPathReads)",
+        "formal_reads=\(formalCandidateReads)",
+        "last_gate=\(lastGate.rawValue)",
+        "site=\(s == nil ? "unavailable" : "available")",
+        "site_armed=\(s?.armed == true ? 1 : 0)",
+        "site_create_post=\(s?.createPost ?? 0)",
+        "site_create_rsc_get=\(s?.createRscGet ?? 0)",
+        "site_2xx=\(s?.resp2xx ?? 0)",
+        "site_non2xx=\(s?.respNon2xx ?? 0)",
+        "site_unclassified_post=\(s?.unclassifiedPost ?? 0)",
+        "site_unclassified_rsc_get=\(s?.unclassifiedRscGet ?? 0)",
+        "site_denied_post=\(s?.deniedPost ?? 0)",
+        "site_outcome=\(s?.outcome ?? "unavailable")"
+      ].joined(separator: " ")
+    }
+  }
+
   /// Original submission operation key:
   /// `(account, group, topicEpoch, originalSessionGen, jobId, attemptSeq)`.
   struct SubmitOperationKey: Hashable, Equatable {

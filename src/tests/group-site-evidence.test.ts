@@ -743,5 +743,157 @@ describe("Official-site protocol evidence correlation (groupSiteEvidenceInitJs)"
       { id: "no_role_row", role: "" },
     ]);
   });
+  it("9. creationDiag (review #6587823773): category/count-only snapshot never confirms, never leaks ids/paths, and is scoped to the armed action + session epoch", async () => {
+    const DIAG_KEYS = [
+      "armed",
+      "available",
+      "createPost",
+      "createRscGet",
+      "deniedPost",
+      "outcome",
+      "resp2xx",
+      "respNon2xx",
+      "unclassifiedPost",
+      "unclassifiedRscGet",
+    ];
+    const spec = (id: string) => ({
+      accountId: "acc1",
+      groupId: "g1",
+      topicEpoch: 0,
+      sessionGen: 1,
+      createActionId: id,
+      documentBinding: "doc-uuid-1",
+      beforeThreadId: "main_1",
+    });
+
+    // (a) Client-side route to /thread/new with only telemetry, an unrelated POST and a marker-less RSC GET:
+    // counters move, but NOTHING is confirmed (zero bridge messages) and the outcome stays non-verified.
+    {
+      const env = createPageEnv((url) => {
+        if (url.includes("/thread/new")) {
+          return { status: 200, headers: { "content-type": "text/x-component" }, body: '0:["$","div",null,{}]\n' };
+        }
+        return { status: 200, headers: { "content-type": "application/json" }, body: '{"ok":true}' };
+      });
+      const ev = env.window.__museGroupEvidence;
+      assert.deepEqual(JSON.parse(JSON.stringify(ev.creationDiag("create_diag_a"))), { available: false });
+      assert.equal(ev.armCreation(spec("create_diag_a")), true);
+      const before = JSON.parse(JSON.stringify(ev.creationDiag("create_diag_a")));
+      assert.equal(before.available, true);
+      assert.equal(before.armed, true);
+      assert.equal(before.outcome, "pending");
+
+      await env.window.fetch("/api/falco", { method: "POST", body: '{"event":"click"}' });
+      await env.window.fetch("/api/other", { method: "POST", body: "{}" });
+      await env.window.fetch("/thread/new", { method: "GET", headers: { RSC: "1" } });
+      await env.flush();
+
+      assert.equal(env.bridgeMessages.length, 0, "diagnostic counters must never confirm a creation");
+      const snap = JSON.parse(JSON.stringify(ev.creationDiag("create_diag_a")));
+      assert.deepEqual(Object.keys(snap).sort(), DIAG_KEYS);
+      assert.equal(snap.deniedPost, 1);
+      assert.equal(snap.unclassifiedPost, 1);
+      assert.equal(snap.createPost, 0);
+      assert.equal(snap.createRscGet, 1);
+      assert.equal(snap.resp2xx, 1);
+      assert.equal(snap.respNon2xx, 0);
+      assert.equal(snap.outcome, "no_marker_get");
+      const raw = JSON.stringify(snap);
+      for (const leak of ["main_1", "/thread", "thread/new", "doc-uuid-1", "acc1", "g1", "create_diag_a", "falco", "/api"]) {
+        assert.equal(raw.includes(leak), false, `snapshot must not contain ${leak}`);
+      }
+
+      // Unknown id -> unavailable; after retire the snapshot stays readable but is no longer armed.
+      assert.deepEqual(JSON.parse(JSON.stringify(ev.creationDiag("create_other"))), { available: false });
+      ev.retireCreation("create_diag_a");
+      const retired = JSON.parse(JSON.stringify(ev.creationDiag("create_diag_a")));
+      assert.equal(retired.available, true);
+      assert.equal(retired.armed, false);
+      assert.equal(retired.createRscGet, 1);
+
+      // Requests after retire are not counted.
+      await env.window.fetch("/api/other", { method: "POST", body: "{}" });
+      await env.flush();
+      assert.equal(JSON.parse(JSON.stringify(ev.creationDiag("create_diag_a"))).unclassifiedPost, 1);
+      assert.equal(env.bridgeMessages.length, 0);
+
+      // Session epoch change (rebind) drops the snapshot entirely.
+      env.window.__museGroupSession.bind("doc-uuid-2");
+      assert.deepEqual(JSON.parse(JSON.stringify(ev.creationDiag("create_diag_a"))), { available: false });
+    }
+
+    // (b) Create POST answered non-2xx -> respNon2xx + outcome non_2xx, still zero confirmation.
+    {
+      const env = createPageEnv(() => ({ status: 500, headers: { "content-type": "application/json" }, body: '{"error":"x"}' }));
+      const ev = env.window.__museGroupEvidence;
+      assert.equal(ev.armCreation(spec("create_diag_b")), true);
+      await env.window.fetch("/api/conversations", { method: "POST", body: "{}" });
+      await env.flush();
+      const snap = JSON.parse(JSON.stringify(ev.creationDiag("create_diag_b")));
+      assert.equal(snap.createPost, 1);
+      assert.equal(snap.respNon2xx, 1);
+      assert.equal(snap.resp2xx, 0);
+      assert.equal(snap.outcome, "non_2xx");
+      assert.equal(env.bridgeMessages.length, 0);
+    }
+
+    // (c) Create POST 2xx without any thread id / placeholder marker -> no_marker_post, zero confirmation.
+    {
+      const env = createPageEnv(() => ({ status: 200, headers: { "content-type": "application/json" }, body: '{"ok":true}' }));
+      const ev = env.window.__museGroupEvidence;
+      assert.equal(ev.armCreation(spec("create_diag_c")), true);
+      await env.window.fetch("/api/conversations", { method: "POST", body: "{}" });
+      await env.flush();
+      const snap = JSON.parse(JSON.stringify(ev.creationDiag("create_diag_c")));
+      assert.equal(snap.createPost, 1);
+      assert.equal(snap.resp2xx, 1);
+      assert.equal(snap.outcome, "no_marker_post");
+      assert.equal(env.bridgeMessages.length, 0);
+    }
+
+    // (d) Direct formal creation still verifies exactly as before; the diagnostic only mirrors the outcome.
+    {
+      const env = createPageEnv(() => ({
+        status: 201,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: "side_diag_d", parent_thread_id: "main_1", messages: [] }),
+      }));
+      const ev = env.window.__museGroupEvidence;
+      assert.equal(ev.armCreation(spec("create_diag_d")), true);
+      await env.window.fetch("/api/conversations", { method: "POST", body: '{"parent_thread_id":"main_1"}' });
+      await env.flush();
+      assert.equal(env.bridgeMessages.length, 1);
+      assert.deepEqual(env.bridgeMessages[0], {
+        kind: "creation_verified",
+        accountId: "acc1",
+        groupId: "g1",
+        topicEpoch: 0,
+        sessionGen: 1,
+        createActionId: "create_diag_d",
+        documentBinding: "doc-uuid-1",
+        targetKind: "direct_formal",
+        formalThreadId: "side_diag_d",
+      });
+      const snap = JSON.parse(JSON.stringify(ev.creationDiag("create_diag_d")));
+      assert.equal(snap.outcome, "verified_direct");
+      assert.equal(JSON.stringify(snap).includes("side_diag_d"), false);
+    }
+
+    // (e) XHR parity for the non-2xx path.
+    {
+      const env = createPageEnv(() => ({ status: 403, headers: { "content-type": "application/json" }, body: "{}" }));
+      const ev = env.window.__museGroupEvidence;
+      assert.equal(ev.armCreation(spec("create_diag_e")), true);
+      const xhr = new env.window.XMLHttpRequest();
+      xhr.open("POST", "/api/threads");
+      xhr.send("{}");
+      await env.flush();
+      const snap = JSON.parse(JSON.stringify(ev.creationDiag("create_diag_e")));
+      assert.equal(snap.createPost, 1);
+      assert.equal(snap.respNon2xx, 1);
+      assert.equal(snap.outcome, "non_2xx");
+      assert.equal(env.bridgeMessages.length, 0);
+    }
+  });
 });
 

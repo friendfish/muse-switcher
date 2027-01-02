@@ -4153,6 +4153,89 @@ enum GroupSessionTests {
       ) == .none)
     }
 
+    test("Review #6587823773: creation-wait diagnostics name the stopping stage, keep explicit rejections verbatim and stay category/count-only") {
+      typealias Diag = GroupSession.CreationWaitDiagnostics
+
+      // 1. Page refused to arm -> never clicked, explicit stage, zero bind/input/send wording.
+      var armed = Diag()
+      armed.clickAttempts = 1
+      armed.clickResult = .armRejected
+      try check(armed.stage(hasExplicitReason: false) == .armRejected)
+      try check(armed.failureReason(hasExplicitReason: false)?.contains("停在「登记新建」") == true)
+      try check(armed.failureReason(hasExplicitReason: false)?.contains("零绑定、零输入、零发送") == true)
+
+      // 2. New-chat entry never found.
+      var notFound = Diag()
+      notFound.clickAttempts = 8
+      notFound.clickResult = .notFound
+      try check(notFound.stage(hasExplicitReason: false) == .clickNotTriggered)
+      try check(notFound.failureReason(hasExplicitReason: false)?.contains("停在「点击新建」") == true)
+
+      // 3. Clicked, but no page read ever succeeded -> "page unreadable" (distinct from "read but unconfirmed").
+      var unreadable = Diag()
+      unreadable.clickAttempts = 1
+      unreadable.clickResult = .clicked
+      unreadable.polls = 12
+      unreadable.probeFail = 12
+      try check(unreadable.stage(hasExplicitReason: false) == .pageUnreadable)
+      let unreadableReason = unreadable.failureReason(hasExplicitReason: false) ?? ""
+      try check(unreadableReason.contains("停在「读取页面」") && unreadableReason.contains("12 次页面读取均未成功"))
+      try check(unreadableReason.contains("站点侧诊断不可读"))
+
+      // 4. Clicked, pages read, gate kept waiting -> "read but unconfirmed" with site categories.
+      var waiting = Diag()
+      waiting.clickAttempts = 1
+      waiting.clickResult = .clicked
+      waiting.polls = 12
+      waiting.probeOk = 12
+      waiting.placeholderPathReads = 11
+      waiting.recordGate(.waitReadOnly)
+      waiting.site = Diag.SiteCreationDiag(json: [
+        "available": true, "armed": true, "createPost": 0, "createRscGet": 1, "resp2xx": 1,
+        "respNon2xx": 0, "unclassifiedPost": 2, "unclassifiedRscGet": 0, "deniedPost": 3,
+        "outcome": "no_marker_get"
+      ])
+      try check(waiting.stage(hasExplicitReason: false) == .readButUnconfirmed)
+      let waitingReason = waiting.failureReason(hasExplicitReason: false) ?? ""
+      try check(waitingReason.contains("停在「确认新建」") && waitingReason.contains("12/12"))
+      try check(waitingReason.contains("占位路径 11 次") && waitingReason.contains("新建页 RSC 1"))
+      try check(waitingReason.contains("未归类同源 POST 2") && waitingReason.contains("新建页 RSC 响应无新建标记"))
+      try check(waitingReason.contains("零绑定、零输入、零发送"))
+      let line = waiting.logLine(hasExplicitReason: false)
+      try check(line.hasPrefix("MuseGroupPoC create_wait stage=read_but_unconfirmed "))
+      try check(line.contains("probe_ok=12") && line.contains("last_gate=wait_read_only") && line.contains("site_outcome=no_marker_get"))
+
+      // 5. Explicit ledger/source rejection is kept verbatim (no stage override).
+      var rejected = Diag()
+      rejected.clickResult = .clicked
+      rejected.probeOk = 3
+      rejected.recordGate(.rejected(reason: "站点创建凭据与当前操作不匹配"))
+      try check(rejected.stage(hasExplicitReason: true) == .explicitStop)
+      try check(rejected.failureReason(hasExplicitReason: true) == nil)
+      var sourceChanged = Diag()
+      sourceChanged.clickResult = .clicked
+      try check(sourceChanged.failureReason(hasExplicitReason: true) == nil)
+
+      // 6. Confirmed creation produces no failure reason.
+      var confirmed = Diag()
+      confirmed.clickResult = .clicked
+      confirmed.recordGate(.permittedDedicatedPlaceholder(createActionId: "create_x"))
+      try check(confirmed.stage(hasExplicitReason: false) == .confirmed)
+      try check(confirmed.failureReason(hasExplicitReason: false) == nil)
+
+      // 7. Site snapshot is whitelisted: unknown/free-form outcome text and ids never reach output.
+      let hostile = Diag.SiteCreationDiag(json: [
+        "available": true, "outcome": "thread_secret_123 /thread/abc", "createPost": -5, "resp2xx": 99_999
+      ])
+      try check(hostile?.outcome == "pending" && hostile?.createPost == 0 && hostile?.resp2xx == 9_999)
+      try check(Diag.SiteCreationDiag(json: ["available": false]) == nil)
+      try check(Diag.SiteCreationDiag(json: nil) == nil)
+      var leak = waiting
+      leak.site = hostile
+      let leakText = leak.logLine(hasExplicitReason: false) + (leak.failureReason(hasExplicitReason: false) ?? "")
+      try check(!leakText.contains("thread_secret_123") && !leakText.contains("/thread/abc"))
+    }
+
     print("GroupSession: \(total - failed)/\(total) passed")
     if failed > 0 { exit(1) }
   }

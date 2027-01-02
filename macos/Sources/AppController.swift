@@ -7641,6 +7641,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
 
                 if sideChatFailReason.isEmpty {
                   var clickTriggered = false
+                  // Review #6587823773: category/count-only wait diagnostics (no text, ids or URLs).
+                  var createDiag = GroupSession.CreationWaitDiagnostics()
                   for attempt in 0..<4 {
                     if abortIfCancelledOrDisqualified(nil) {
                       pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
@@ -7672,6 +7674,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                     }
 
                     var clickRes = await evalJsonObj(pocNewClickJs)
+                    createDiag.clickAttempts += 1
+                    if (clickRes?["armRejected"] as? Bool) == true {
+                      // The page refused to arm this creation and returned BEFORE dispatching any click:
+                      // definitively not clicked. Stop here (no re-click, no wait) with an explicit stage.
+                      createDiag.clickResult = .armRejected
+                      break
+                    }
                     var explicitlyUntriggered = (clickRes?["ok"] as? Bool) == true && (clickRes?["clicked"] as? Bool) == false
                     if explicitlyUntriggered {
                       _ = await evalJsonObj(MuseScripts.relayOpenSideChatsJs)
@@ -7689,15 +7698,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                         break
                       }
                       clickRes = await evalJsonObj(pocNewClickJs)
+                      createDiag.clickAttempts += 1
+                      if (clickRes?["armRejected"] as? Bool) == true {
+                        createDiag.clickResult = .armRejected
+                        break
+                      }
                       explicitlyUntriggered = (clickRes?["ok"] as? Bool) == true && (clickRes?["clicked"] as? Bool) == false
                     }
 
                     if !explicitlyUntriggered {
                       // Once triggered (or indeterminate return), NEVER re-click new-chat; only wait read-only on this single action.
+                      createDiag.clickResult = (clickRes?["clicked"] as? Bool) == true ? .clicked : .indeterminate
                       clickTriggered = true
                       expectedNewThread = true
                       break
                     }
+                    createDiag.clickResult = .notFound
                     try? await Task.sleep(nanoseconds: 700_000_000)
                   }
 
@@ -7723,7 +7739,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                         sideChatFailReason = "等待新建旁聊凭据期间页面文档来源或会话代次已变化（PoC），已停止绑定与发送"
                         break
                       }
+                      createDiag.polls += 1
                       guard let p2 = await evalJsonObj(probeJs), (p2["ok"] as? Bool) == true else {
+                        createDiag.probeFail += 1
                         if sessionSource(member.key.id, for: entry.webView) != initialCreateSrc ||
                            generation(member.key.id) != sessionGenAtStart {
                           pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
@@ -7733,12 +7751,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                         }
                         continue
                       }
+                      createDiag.probeOk += 1
                       let afterFormal = GroupThreadHelper.probeThreadUrl(probe: p2, patterns: adapter.threadUrlPatterns)
                       let curPath = ((p2["pathname"] as? String) ?? "").lowercased()
                       let rawCandidateTid = afterFormal.flatMap { GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: $0) }
                         ?? GroupSession.PendingTurnLedger.formalThreadId(fromUrlOrPath: curPath)
                       // Ignore pre-transition `beforeFormalTid` while SPA route is still updating.
                       let candidateTid = (rawCandidateTid != nil && rawCandidateTid == beforeFormalTid) ? nil : rawCandidateTid
+                      if GroupSession.PendingTurnLedger.isPlaceholderRoutePath(curPath) { createDiag.placeholderPathReads += 1 }
+                      if candidateTid != nil { createDiag.formalCandidateReads += 1 }
 
                       let gateDecision = pendingTurnLedger.evaluateCreationGate(
                         slot: turnSlot,
@@ -7752,6 +7773,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                         evidenceProvider: siteEvidenceProvider,
                         persist: persistThreadLedger
                       )
+                      createDiag.recordGate(gateDecision)
                       var abortedCreationWait = false
                       switch gateDecision {
                       case .boundDirectFormalThread(let tid):
@@ -7777,6 +7799,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                   }
                   if !sideChatConfirmed {
                     pendingTurnLedger.clearCreateAction(slot: turnSlot, matching: createOp)
+                    // Read-only, category/count-only snapshot; never confirms or relaxes the creation.
+                    createDiag.site = GroupSession.CreationWaitDiagnostics.SiteCreationDiag(
+                      json: await evalJsonObj(MuseScripts.buildGroupCreationDiagJs(createActionId: createActionId))
+                    )
+                    let hasExplicitReason = !sideChatFailReason.isEmpty
+                    if let stageReason = createDiag.failureReason(hasExplicitReason: hasExplicitReason) {
+                      sideChatFailReason = stageReason
+                    }
+                    NSLog("%@", createDiag.logLine(hasExplicitReason: hasExplicitReason) as NSString)
                   }
                   retireInPageCreateAction()
                 }
